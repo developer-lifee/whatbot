@@ -1178,12 +1178,37 @@ async function adjustDurationToMatchAmount(stateData, paidAmount, userId) {
         }
 
         // 1.4 DETECCIÓN MIXTA: 1 Renovación + 1 Compra Nueva (ej. Caso Julian Rodríguez: Amazon + Netflix = $22.000)
+        // Solo permitir detección mixta si la plataforma nueva aparece explícitamente en inferredPlatform o en el historial reciente del chat.
         if (userAccounts.length === 1 && platforms && platforms.length > 0) {
             const singleAcc = userAccounts[0];
             const singlePrice = getPlatformPriceFromExcel(singleAcc, platforms);
             if (paidAmount > singlePrice * 1.3) {
+                let recentChatContext = `${(stateData._lastOcrCheck && stateData._lastOcrCheck.inferredPlatform) || ''} ${stateData.inferredPlatform || ''} ${stateData.platform || ''} ${stateData.lastMessage || ''}`.toLowerCase();
+                try {
+                    const { pool } = require('./database');
+                    const cleanP = String(phoneNumber || userId || '').replace(/\D/g, '').slice(-10);
+                    const [histRows] = await pool.query(
+                        'SELECT body FROM messages WHERE (chat_id = ? OR chat_id LIKE ?) AND body IS NOT NULL ORDER BY created_at DESC LIMIT 10',
+                        [userId, `%${cleanP}%`]
+                    );
+                    if (Array.isArray(histRows) && histRows.length > 0) {
+                        recentChatContext += ' ' + histRows.map(r => r.body || '').join(' ').toLowerCase();
+                    }
+                } catch (e) { }
+
                 // Probar qué plataforma del catálogo complementa este pago
                 for (const plat of platforms) {
+                    const platNameLower = (plat.name || '').toLowerCase().trim();
+                    const platWords = platNameLower.split(/[\s+/()-]+/).filter(w => w.length >= 3);
+                    const isExplicitlyMentioned = Boolean(
+                        (platNameLower && recentChatContext.includes(platNameLower)) ||
+                        platWords.some(w => recentChatContext.includes(w)) ||
+                        (platNameLower.includes('max') && /\b(hbo|max)\b/i.test(recentChatContext)) ||
+                        (platNameLower.includes('prime') && /\b(amazon|prime)\b/i.test(recentChatContext)) ||
+                        (platNameLower.includes('chatgpt') && /\b(chatgpt|gpt)\b/i.test(recentChatContext))
+                    );
+                    if (!isExplicitlyMentioned) continue;
+
                     const candidatePrices = [];
                     if (plat.price) candidatePrices.push({ name: plat.name, price: plat.price, plan: null });
                     if (Array.isArray(plat.plans)) {

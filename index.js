@@ -7092,8 +7092,35 @@ REGLAS:
                     const singleMediaObj = { data: media.data, mimeType: cleanMime };
                     const check = await isPaymentReceipt(singleMediaObj, hist);
                     if (check && check.isReceipt) {
-                        console.log(`[Payment Receipt Universal Bypass] 💳 Comprobante de pago detectado para @${userId} (${check.amount || 'N/A'}). Saltando bloqueo de asesor humano.`);
                         const curState = (currentStateData && typeof currentStateData === 'object') ? { ...currentStateData } : {};
+                        const recentAdvisorAgeMs = lastHumanAdvisorTimestamp ? (Date.now() - lastHumanAdvisorTimestamp) : Infinity;
+                        const stateHumanAgeMs = curState.lastHumanInteraction ? (Date.now() - curState.lastHumanInteraction) : Infinity;
+                        const hasRecentHumanAdvisor = (hasRecentHuman && recentAdvisorAgeMs <= 20 * 60 * 1000) ||
+                            (curState.state === 'waiting_human' && stateHumanAgeMs <= 20 * 60 * 1000);
+                        const isCustomServiceHist = /\b(bot\s*(de\s*whatsapp|con\s*ia|ia)?|eleven\s*labs|elevenlabs|audios?|flujos?|mensajes\s+del\s+bot|desarrollo|automatizaci[oó]n|whatsapp\s*api|webhook)\b/i.test(hist || '');
+
+                        if ((hasRecentHumanAdvisor && (curState.state === 'waiting_human' || curState.waiting_human_mode === 'advisor')) || isCustomServiceHist) {
+                            console.log(`[Payment Receipt Universal Bypass] ⚠️ Comprobante (${check.amount || 'N/A'}) recibido durante atención humana reciente o servicio personalizado para @${userId}. Escalando a asesor sin auto-validar streaming.`);
+                            try {
+                                const groupChat = await client.getChatById(GROUP_ID);
+                                if (groupChat) {
+                                    const { MessageMedia } = require('whatsapp-web.js');
+                                    const mediaToForward = new MessageMedia(singleMediaObj.mimeType || 'image/jpeg', singleMediaObj.data);
+                                    const alertText = `📸 *COMPROBANTE EN ATENCIÓN HUMANA / SERVICIO PERSONALIZADO* (@${userId.replace(/@.*/, '')})\n` +
+                                        `Monto OCR: ${check.amount || '?'}\n` +
+                                        `Banco: ${check.bank || 'Desconocido'}\n` +
+                                        `⚠️ No se auto-validó como streaming porque hay conversación activa con asesor o servicio personalizado.`;
+                                    await groupChat.sendMessage(mediaToForward, { caption: alertText }).catch(() => groupChat.sendMessage(alertText));
+                                }
+                            } catch (e) { }
+                            const holdState = { ...curState, state: 'waiting_human', waiting_human_mode: 'advisor', lastPaymentReceiptAt: Date.now() };
+                            userStates.set(userId, holdState);
+                            if (cleanPhoneJid) userStates.set(cleanPhoneJid, holdState);
+                            await applyLabelToChat(userId, client, ['pago', 'revisión', 'manual']).catch(() => { });
+                            return;
+                        }
+
+                        console.log(`[Payment Receipt Universal Bypass] 💳 Comprobante de pago detectado para @${userId} (${check.amount || 'N/A'}). Saltando bloqueo de asesor humano.`);
                         if (!curState.items || curState.items.length === 0 || !curState.isRenewal) {
                             try {
                                 const { getAccountsByPhone } = require('./apiService');
