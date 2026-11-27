@@ -1,10 +1,24 @@
 const express = require('express');
+const fs = require('fs');
+const path = require('path');
 const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
+const multer = require('multer');
 const { pool } = require('../database');
 const { hashPassword, signSessionToken, verifySessionToken } = require('../authService');
 const elevenLabsService = require('../services/elevenLabsService');
 const saasBotManager = require('../services/saasBotManager');
+
+const AUDIO_UPLOADS_ROOT = path.join(__dirname, '..', 'uploads', 'saas_audios');
+const AUDIO_TMP_DIR = path.join(AUDIO_UPLOADS_ROOT, 'tmp');
+if (!fs.existsSync(AUDIO_TMP_DIR)) {
+  fs.mkdirSync(AUDIO_TMP_DIR, { recursive: true });
+}
+
+const audioUpload = multer({
+  dest: AUDIO_TMP_DIR,
+  limits: { fileSize: 15 * 1024 * 1024 }
+});
 
 function toCleanSlug(text) {
   const base = String(text || '')
@@ -26,7 +40,8 @@ async function resolveUniqueSlug(businessName) {
 
 function requireSaasTenant(req, res, next) {
   const authHeader = String(req.headers.authorization || '');
-  const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  const headerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  const token = headerToken || String(req.query?.token || '').trim();
   const payload = verifySessionToken(token);
   if (!payload || payload.role !== 'saas_bot' || !payload.tenantId) {
     return res.status(401).json({ success: false, message: 'Sesión expirada o no autorizada.' });
@@ -46,6 +61,7 @@ function registerSaasBotRoutes(app) {
     try {
       await saasBotManager.ensureSaasBotTables();
       const {
+        activationCode,
         ownerName,
         businessName,
         email,
@@ -53,15 +69,41 @@ function registerSaasBotRoutes(app) {
         businessDescription = ''
       } = req.body || {};
 
+      const cleanCode = String(activationCode || '').trim().toUpperCase();
       const cleanOwner = String(ownerName || '').trim();
       const cleanBiz = String(businessName || '').trim();
       const cleanEmail = String(email || '').trim().toLowerCase();
       const cleanPass = String(password || '').trim();
 
+      if (!cleanCode) {
+        return res.status(400).json({
+          success: false,
+          message: 'Necesitas un código de activación válido para crear tu cuenta. Solicítalo a tu asesor Sheerit.'
+        });
+      }
+
       if (!cleanOwner || !cleanBiz || !cleanEmail || cleanPass.length < 6) {
         return res.status(400).json({
           success: false,
           message: 'Nombre, negocio, correo y contraseña (mínimo 6 caracteres) son obligatorios.'
+        });
+      }
+
+      const [inviteRows] = await pool.query(
+        'SELECT * FROM saas_bot_invite_codes WHERE code = ? LIMIT 1',
+        [cleanCode]
+      );
+      if (inviteRows.length === 0) {
+        return res.status(403).json({
+          success: false,
+          message: 'Código de activación inválido. Verifica que esté bien escrito.'
+        });
+      }
+      const invite = inviteRows[0];
+      if (invite.used_by_tenant_id) {
+        return res.status(409).json({
+          success: false,
+          message: 'Este código de activación ya fue utilizado.'
         });
       }
 
@@ -76,9 +118,26 @@ function registerSaasBotRoutes(app) {
 
       const [result] = await pool.query(
         `INSERT INTO saas_bot_tenants
-         (slug, owner_name, business_name, email, password_hash, plan_name, monthly_message_limit, usage_reset_month, business_description)
-         VALUES (?, ?, ?, ?, ?, 'Plan Básico 30K', 500, ?, ?)`,
-        [slug, cleanOwner, cleanBiz, cleanEmail, passwordHash, monthKey, String(businessDescription || '').trim()]
+         (slug, owner_name, business_name, email, password_hash, plan_name, monthly_message_limit, amount_paid, expires_at, usage_reset_month, business_description)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, DATE_ADD(NOW(), INTERVAL ? DAY), ?, ?)`,
+        [
+          slug,
+          cleanOwner,
+          cleanBiz,
+          cleanEmail,
+          passwordHash,
+          invite.plan_name || 'Plan Básico 30K',
+          Number(invite.monthly_message_limit) || 500,
+          Number(invite.amount_paid) || 0,
+          Number(invite.duration_days) || 30,
+          monthKey,
+          String(businessDescription || '').trim()
+        ]
+      );
+
+      await pool.query(
+        'UPDATE saas_bot_invite_codes SET used_by_tenant_id = ?, used_at = NOW() WHERE id = ? AND used_by_tenant_id IS NULL',
+        [result.insertId, invite.id]
       );
 
       const tenant = await saasBotManager.getTenantById(result.insertId);
@@ -329,6 +388,173 @@ function registerSaasBotRoutes(app) {
     }
   });
 
+  // ==================== BIBLIOTECA DE AUDIOS PREGRABADOS + DECIDIDOR ====================
+  app.get('/api/saas-bot/audios', requireSaasTenant, async (req, res) => {
+    try {
+      await saasBotManager.ensureSaasBotTables();
+      const [rows] = await pool.query(
+        'SELECT id, tenant_id, title, trigger_description, original_filename, duration_sec, is_active, created_at FROM saas_bot_audios WHERE tenant_id = ? ORDER BY id ASC',
+        [req.tenantId]
+      );
+      res.json({ success: true, audios: rows });
+    } catch (err) {
+      res.status(500).json({ success: false, message: err.message });
+    }
+  });
+
+  app.post('/api/saas-bot/audios/upload', requireSaasTenant, audioUpload.single('audio'), async (req, res) => {
+    const tmpFile = req.file ? req.file.path : null;
+    try {
+      await saasBotManager.ensureSaasBotTables();
+      if (!req.file) {
+        return res.status(400).json({ success: false, message: 'Debes adjuntar un archivo de audio.' });
+      }
+      const title = String(req.body?.title || '').trim();
+      const triggerDesc = String(req.body?.trigger_description || '').trim();
+      if (!title || !triggerDesc) {
+        return res.status(400).json({ success: false, message: 'Indica el título del audio y cuándo debe enviarlo el bot.' });
+      }
+
+      const tenantDir = path.join(AUDIO_UPLOADS_ROOT, `tenant_${req.tenantId}`);
+      fs.mkdirSync(tenantDir, { recursive: true });
+      const finalPath = path.join(tenantDir, `${Date.now()}_${crypto.randomBytes(4).toString('hex')}.mp3`);
+
+      const durationSec = await elevenLabsService.normalizeUploadedAudioToMp3(tmpFile, finalPath);
+      const [ins] = await pool.query(
+        `INSERT INTO saas_bot_audios (tenant_id, title, trigger_description, file_path, original_filename, duration_sec, is_active)
+         VALUES (?, ?, ?, ?, ?, ?, 1)`,
+        [req.tenantId, title, triggerDesc, finalPath, req.file.originalname || 'audio.mp3', durationSec]
+      );
+
+      const [[created]] = await pool.query(
+        'SELECT id, tenant_id, title, trigger_description, original_filename, duration_sec, is_active, created_at FROM saas_bot_audios WHERE id = ?',
+        [ins.insertId]
+      );
+      res.json({ success: true, audio: created });
+    } catch (err) {
+      console.error('[SaaS Audio Upload Error]:', err.message);
+      res.status(400).json({ success: false, message: err.message || 'No se pudo procesar el archivo de audio.' });
+    } finally {
+      if (tmpFile) {
+        try { if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile); } catch {}
+      }
+    }
+  });
+
+  app.put('/api/saas-bot/audios/:id', requireSaasTenant, express.json(), async (req, res) => {
+    try {
+      await saasBotManager.ensureSaasBotTables();
+      const audioId = Number(req.params.id);
+      const [[existing]] = await pool.query('SELECT * FROM saas_bot_audios WHERE id = ? AND tenant_id = ? LIMIT 1', [audioId, req.tenantId]);
+      if (!existing) {
+        return res.status(404).json({ success: false, message: 'Audio no encontrado.' });
+      }
+
+      const b = req.body || {};
+      await pool.query(
+        'UPDATE saas_bot_audios SET title = ?, trigger_description = ?, is_active = ? WHERE id = ? AND tenant_id = ?',
+        [
+          b.title !== undefined ? String(b.title).trim() : existing.title,
+          b.trigger_description !== undefined ? String(b.trigger_description).trim() : existing.trigger_description,
+          b.is_active !== undefined ? (b.is_active ? 1 : 0) : existing.is_active,
+          audioId,
+          req.tenantId
+        ]
+      );
+
+      const [[updated]] = await pool.query(
+        'SELECT id, tenant_id, title, trigger_description, original_filename, duration_sec, is_active, created_at FROM saas_bot_audios WHERE id = ?',
+        [audioId]
+      );
+      res.json({ success: true, audio: updated });
+    } catch (err) {
+      res.status(500).json({ success: false, message: err.message });
+    }
+  });
+
+  app.delete('/api/saas-bot/audios/:id', requireSaasTenant, async (req, res) => {
+    try {
+      await saasBotManager.ensureSaasBotTables();
+      const audioId = Number(req.params.id);
+      const [[existing]] = await pool.query('SELECT file_path FROM saas_bot_audios WHERE id = ? AND tenant_id = ? LIMIT 1', [audioId, req.tenantId]);
+      if (!existing) {
+        return res.status(404).json({ success: false, message: 'Audio no encontrado.' });
+      }
+      await pool.query('DELETE FROM saas_bot_audios WHERE id = ? AND tenant_id = ?', [audioId, req.tenantId]);
+      if (existing.file_path) {
+        try { if (fs.existsSync(existing.file_path)) fs.unlinkSync(existing.file_path); } catch {}
+      }
+      res.json({ success: true });
+    } catch (err) {
+      res.status(500).json({ success: false, message: err.message });
+    }
+  });
+
+  app.get('/api/saas-bot/audios/:id/stream', requireSaasTenant, async (req, res) => {
+    try {
+      await saasBotManager.ensureSaasBotTables();
+      const audioId = Number(req.params.id);
+      const [[existing]] = await pool.query('SELECT file_path FROM saas_bot_audios WHERE id = ? AND tenant_id = ? LIMIT 1', [audioId, req.tenantId]);
+      if (!existing || !existing.file_path || !fs.existsSync(existing.file_path)) {
+        return res.status(404).json({ success: false, message: 'Archivo de audio no encontrado.' });
+      }
+      res.setHeader('Content-Type', 'audio/mpeg');
+      return res.sendFile(path.resolve(existing.file_path));
+    } catch (err) {
+      return res.status(500).json({ success: false, message: err.message });
+    }
+  });
+
+  app.post('/api/saas-bot/audios/merge-library', requireSaasTenant, express.json(), async (req, res) => {
+    try {
+      await saasBotManager.ensureSaasBotTables();
+      const audioIds = Array.isArray(req.body?.audioIds) ? req.body.audioIds.map(Number).filter(n => n > 0) : [];
+      if (audioIds.length === 0) {
+        return res.status(400).json({ success: false, message: 'Selecciona al menos 1 audio de tu biblioteca.' });
+      }
+
+      const [rows] = await pool.query(
+        `SELECT id, title, file_path FROM saas_bot_audios WHERE tenant_id = ? AND id IN (${audioIds.map(() => '?').join(',')})`,
+        [req.tenantId, ...audioIds]
+      );
+      const byId = new Map(rows.map(r => [Number(r.id), r]));
+      const ordered = audioIds.map(id => byId.get(id)).filter(Boolean);
+      if (ordered.length === 0) {
+        return res.status(404).json({ success: false, message: 'Audios seleccionados no encontrados.' });
+      }
+
+      const pauseMs = req.body?.pauseMs !== undefined ? Number(req.body.pauseMs) : 350;
+      const result = await elevenLabsService.buildFreshWhatsAppVoiceNoteFromFiles(
+        ordered.map(r => r.file_path),
+        { pauseMs }
+      );
+
+      const sendToPhone = String(req.body?.sendToPhone || '').trim();
+      let sentToWhatsApp = false;
+      if (sendToPhone) {
+        const titles = ordered.map(r => r.title).join(' + ');
+        await saasBotManager.sendTenantAudioOrText(req.tenantId, sendToPhone, {
+          oggBuffer: result.oggBuffer,
+          durationSec: result.durationSec,
+          text: `[Nota de voz unida: ${titles}]`
+        });
+        sentToWhatsApp = true;
+      }
+
+      res.json({
+        success: true,
+        audioBase64: result.mp3Buffer.toString('base64'),
+        mimeType: 'audio/mpeg',
+        filesCount: result.filesCount,
+        durationSec: result.durationSec,
+        sentToWhatsApp
+      });
+    } catch (err) {
+      console.error('[SaaS Library Merge Error]:', err.message);
+      res.status(400).json({ success: false, message: err.message });
+    }
+  });
+
   // Endpoints administrativos para crear/listar clientes SaaS
   app.get('/api/admin/saas-bots', async (req, res) => {
     try {
@@ -373,6 +599,78 @@ function registerSaasBotRoutes(app) {
 
       const tenant = await saasBotManager.getTenantById(result.insertId);
       res.json({ success: true, tenant: saasBotManager.sanitizeTenant(tenant) });
+    } catch (err) {
+      res.status(500).json({ success: false, message: err.message });
+    }
+  });
+
+  app.get('/api/admin/saas-bots/invite-codes', async (req, res) => {
+    try {
+      const pwd = req.headers['x-admin-password'] || req.query.password;
+      if (pwd !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
+
+      await saasBotManager.ensureSaasBotTables();
+      const [codes] = await pool.query(`
+        SELECT c.*, t.owner_name AS used_owner_name, t.business_name AS used_business_name, t.email AS used_email
+        FROM saas_bot_invite_codes c
+        LEFT JOIN saas_bot_tenants t ON c.used_by_tenant_id = t.id
+        ORDER BY c.id DESC
+      `);
+      res.json({ success: true, codes });
+    } catch (err) {
+      res.status(500).json({ success: false, message: err.message });
+    }
+  });
+
+  app.post('/api/admin/saas-bots/invite-codes', express.json(), async (req, res) => {
+    try {
+      const b = req.body || {};
+      const adminPwd = b.password || req.headers['x-admin-password'];
+      if (adminPwd !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
+
+      await saasBotManager.ensureSaasBotTables();
+      const rawCode = b.code ? String(b.code) : `BOT-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+      const cleanCode = rawCode.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '');
+      if (!cleanCode) {
+        return res.status(400).json({ success: false, message: 'Código de activación inválido.' });
+      }
+
+      const [existing] = await pool.query('SELECT id FROM saas_bot_invite_codes WHERE code = ? LIMIT 1', [cleanCode]);
+      if (existing.length > 0) {
+        return res.status(409).json({ success: false, message: `El código ${cleanCode} ya existe.` });
+      }
+
+      const planName = String(b.planName || 'Plan Básico 30K').trim();
+      const amountPaid = b.amountPaid !== undefined ? Number(b.amountPaid) : 30000;
+      const monthlyLimit = b.monthlyLimit !== undefined ? Number(b.monthlyLimit) : 500;
+      const durationDays = b.durationDays !== undefined ? Number(b.durationDays) : 30;
+      const clientHint = b.clientHint ? String(b.clientHint).trim() : null;
+      const syncToCashFlow = b.syncToCashFlow !== false;
+
+      let cashFlowEntryId = null;
+      if (syncToCashFlow && amountPaid > 0) {
+        const todayBogota = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Bogota' }).format(new Date());
+        const desc = `Pago Bot WhatsApp SaaS (${planName}) - ${clientHint || cleanCode} [Código: ${cleanCode}]`;
+        const [cfRes] = await pool.query(
+          'INSERT INTO cash_flow_entries (type, platform, amount, description, entry_date, is_automated) VALUES (?, ?, ?, ?, ?, ?)',
+          ['income', 'BOT SAAS', amountPaid, desc, todayBogota, 1]
+        );
+        cashFlowEntryId = cfRes.insertId;
+      }
+
+      const [insRes] = await pool.query(
+        `INSERT INTO saas_bot_invite_codes
+         (code, plan_name, amount_paid, monthly_message_limit, duration_days, client_hint, cash_flow_entry_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        [cleanCode, planName, amountPaid, monthlyLimit, durationDays, clientHint, cashFlowEntryId]
+      );
+
+      const [rows] = await pool.query('SELECT * FROM saas_bot_invite_codes WHERE id = ? LIMIT 1', [insRes.insertId]);
+      res.json({
+        success: true,
+        inviteCode: rows[0],
+        cashFlowEntryId
+      });
     } catch (err) {
       res.status(500).json({ success: false, message: err.message });
     }
