@@ -50,6 +50,12 @@ function requireSaasTenant(req, res, next) {
   next();
 }
 
+function generateRandomInviteCode() {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const pickBlock = (len) => Array.from(crypto.randomBytes(len), (b) => alphabet[b % alphabet.length]).join('');
+  return `SH-${pickBlock(4)}-${pickBlock(4)}`;
+}
+
 function registerSaasBotRoutes(app) {
   // Inicialización diferida segura al primer tráfico o arranque
   saasBotManager.ensureSaasBotTables().catch(err => {
@@ -629,7 +635,7 @@ function registerSaasBotRoutes(app) {
       if (adminPwd !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
 
       await saasBotManager.ensureSaasBotTables();
-      const rawCode = b.code ? String(b.code) : `BOT-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+      const rawCode = b.code ? String(b.code) : generateRandomInviteCode();
       const cleanCode = rawCode.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '');
       if (!cleanCode) {
         return res.status(400).json({ success: false, message: 'Código de activación inválido.' });
@@ -675,6 +681,37 @@ function registerSaasBotRoutes(app) {
       res.status(500).json({ success: false, message: err.message });
     }
   });
+
+  const handleImpersonateTenant = async (req, res) => {
+    try {
+      const adminPwd = req.body?.password || req.query?.password || req.headers['x-admin-password'];
+      if (adminPwd !== 'admin123') {
+        return res.status(401).json({ success: false, message: 'Unauthorized' });
+      }
+      const tenantId = Number(req.params.id);
+      const tenant = await saasBotManager.getTenantById(tenantId);
+      if (!tenant) {
+        return res.status(404).json({ success: false, message: 'Cliente SaaS no encontrado.' });
+      }
+      const token = signSessionToken({
+        role: 'saas_bot',
+        tenantId: tenant.id,
+        email: tenant.email,
+        impersonatedBy: 'admin'
+      });
+      res.json({
+        success: true,
+        token,
+        loginUrl: `https://sheerit.co/mi-bot?impersonate=${encodeURIComponent(token)}`,
+        tenant: saasBotManager.sanitizeTenant(tenant)
+      });
+    } catch (err) {
+      res.status(500).json({ success: false, message: err.message });
+    }
+  };
+
+  app.get('/api/admin/saas-bots/:id/impersonate', handleImpersonateTenant);
+  app.post('/api/admin/saas-bots/:id/impersonate', express.json(), handleImpersonateTenant);
 }
 
 module.exports = { registerSaasBotRoutes };
