@@ -640,7 +640,7 @@ function getPlatformPriceFromExcel(accountOrStreaming, platforms = [], inputToUs
         'hbo': 8000,
         'hbo_platino': 11000,
         'max_platino': 11000,
-        'youtube': 12000,
+        'youtube': 15000,
         'gpt': 20000,
         'canva': 7000,
         'vix': 7000,
