@@ -7167,7 +7167,10 @@ REGLAS:
                                 const { getAccountsByPhone } = require('./apiService');
                                 const lookupPhone = curState.realPhone || realPhone || cleanPhoneJid || userId;
                                 const inferred = (check.inferredPlatform || '').toLowerCase().trim();
-                                const inferredBase = inferred.split(/[\s+(]/)[0].replace(/[^a-z0-9]/g, '');
+                                const inferredTokens = inferred
+                                    .split(/[,+/]|\s+y\s+/i)
+                                    .map(t => t.trim())
+                                    .filter(Boolean);
                                 const histLower = (hist || '').toLowerCase();
                                 const isNewPurchaseIntent = /\b(nueva|nuevo|comprar|compra|adquirir|que\s+vale|cu[aá]nto\s+(vale|cuesta)|precio)\b/i.test(histLower) && !/\b(renovar|renovaci[oó]n)\b/i.test(histLower);
                                 const activeAccounts = !isNewPurchaseIntent ? await getAccountsByPhone(lookupPhone) : [];
@@ -7176,8 +7179,11 @@ REGLAS:
                                     matchedRenewalAccounts = activeAccounts.filter(acc => {
                                         const stName = (acc.Streaming || '').toLowerCase().trim();
                                         if (!stName) return false;
-                                        if (inferred) {
-                                            return stName.includes(inferred) || inferred.includes(stName) || (inferredBase.length >= 3 && stName.includes(inferredBase));
+                                        if (inferredTokens.length > 0) {
+                                            return inferredTokens.some(tok => {
+                                                const tokBase = tok.split(/[\s+(]/)[0].replace(/[^a-z0-9]/g, '');
+                                                return stName.includes(tok) || tok.includes(stName) || (tokBase.length >= 3 && stName.includes(tokBase));
+                                            });
                                         }
                                         const baseWord = stName.split(/[\s+(]/)[0].replace(/[^a-z0-9]/g, '');
                                         return baseWord.length >= 3 && histLower.includes(baseWord);
