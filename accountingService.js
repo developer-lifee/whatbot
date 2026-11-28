@@ -928,24 +928,10 @@ async function calculateDailyAccounting() {
       const rawEmail = (c.correo || '').toString().trim().toLowerCase();
       const clientNameLower = `${c.Nombre || c.nombre || ''} ${c.apellido || c.Apellido || ''}`.toLowerCase();
 
-      // Prioridad 1: Tomar precio individual de la fila del cliente si existe en Excel (Ingreso Mensual2)
-      let rowPrice = 0;
-      const rawPriceVal = c['Ingreso Mensual2'] || c['ingreso mensual'] || c.precio || c.Precio || c.valor || c.Valor || c['precio cobrado'];
-      if (rawPriceVal && !String(rawPriceVal).includes('#N/A')) {
-        const rawP = String(rawPriceVal).replace(/[^\d.]/g, '');
-        rowPrice = parseFloat(rawP) || 0;
-      }
+      let price = 0;
+      let paymentSource = 'Catálogo Contabilidad';
 
-      // Guardia Paramount: en Excel la columna Ingreso Mensual2 trae fórmula errónea (~$18.000) cuando el precio real es $8.000
-      const paramountCatalogPrice = priceMap['PARAMOUNT'] || 8000;
-      if (platKey === 'PARAMOUNT' && rowPrice > paramountCatalogPrice * 1.4) {
-        rowPrice = 0;
-      }
-
-      let price = rowPrice;
-      let paymentSource = rowPrice > 0 ? 'Excel' : 'Catálogo';
-
-      // Prioridad 2: En subplanes de Claude y ChatGPT (donde Excel tiene #N/A), cruzar con el pago web reciente del cliente (<= 45 días) o notas explícitas
+      // Prioridad 1: En subplanes de Claude y ChatGPT, cruzar con el pago web reciente del cliente (<= 45 días) o notas explícitas
       const isAiSubplan = ['CLAUDE', 'CLAUDE X2', 'CLAUDE MAX X5', 'CLAUDE MAX', 'GPT', 'CHATGPT PLUS (4X A 6X)', 'CHATGPT PRO ($100 USD)', 'CHATGPT PRO SCALE ($200 USD)'].includes(platKey);
       if (price <= 0 && isAiSubplan) {
         const clientSales = phoneDigits.length >= 7 ? (webSalesByPhone[phoneDigits] || []) : [];
@@ -975,6 +961,7 @@ async function calculateDailyAccounting() {
         }
       }
 
+      // Prioridad 2: Catálogo oficial streaming_prices con regla de descuento de combo (-$1.000 desde la segunda plataforma)
       if (price <= 0) {
         const basePrice = priceMap[platKey] || priceMap[c.Streaming] || 10000;
         if (isCombo && idx > 0) {
@@ -1265,8 +1252,74 @@ async function calculateDailyAccounting() {
   const monthlyProfitPostSalaries = globalMonthlyProfit - projectedSalariesAmount - fixedInfraMonthly;
   const dailyProfitPostSalaries = monthlyProfitPostSalaries / 30;
 
+  const activeRows = rows.filter(r => r.ingreso_total > 0 || r.egreso_total > 0);
+
+  // Agrupación por familias ligadas (cuentas matriz + derivados/owner/extra)
+  const FAMILY_MAP = {
+    'NETFLIX': 'NETFLIX (Base + Extra)',
+    'NETFLIX EXTRA': 'NETFLIX (Base + Extra)',
+    'APPLE ONE': 'APPLE (One + TV/Owner)',
+    'APPLE TV': 'APPLE (One + TV/Owner)',
+    'SPOTIFY': 'SPOTIFY (Normal + Owner)',
+    'SPOTIFY OWNER': 'SPOTIFY (Normal + Owner)',
+    'YOUTUBE': 'YOUTUBE (Normal + Owner)',
+    'YOUTUBE OWNER': 'YOUTUBE (Normal + Owner)',
+    'PLATZI': 'PLATZI (Full + Compartida)',
+    'PLATZI COMPARTIDA': 'PLATZI (Full + Compartida)',
+    'MICROSOFT': 'MICROSOFT (Normal + Compartida)',
+    'MICROSOFT COMPARTIDA': 'MICROSOFT (Normal + Compartida)',
+    'GEMINI': 'GEMINI (Normal + Compartida)',
+    'GEMINI COMPARTIDA': 'GEMINI (Normal + Compartida)'
+  };
+
+  const familiesMap = {};
+  activeRows.forEach(r => {
+    const familyName = FAMILY_MAP[r.platform] || r.platform;
+    if (!familiesMap[familyName]) {
+      familiesMap[familyName] = {
+        family: familyName,
+        members: [],
+        active_profiles: 0,
+        accounts_needed: 0,
+        monthly_income: 0,
+        monthly_expense: 0,
+        ingreso_total: 0,
+        egreso_total: 0,
+        utilidad_total: 0,
+        children: []
+      };
+    }
+    const f = familiesMap[familyName];
+    f.members.push(r.platform);
+    f.active_profiles += Number(r.active_profiles || 0);
+    f.accounts_needed += Number(r.accounts_needed || 0);
+    f.monthly_income += Number(r.monthly_income || 0);
+    f.monthly_expense += Number(r.monthly_expense || 0);
+    f.ingreso_total += Number(r.ingreso_total || 0);
+    f.egreso_total += Number(r.egreso_total || 0);
+    f.utilidad_total += Number(r.utilidad_total || 0);
+    f.children.push(r);
+  });
+
+  const families = Object.values(familiesMap)
+    .map(f => {
+      const monthly_profit = f.monthly_income - f.monthly_expense;
+      const margin_pct = f.monthly_income > 0 ? (monthly_profit / f.monthly_income) * 100 : 0;
+      const indicador_gan = f.monthly_expense > 0
+        ? (monthly_profit / f.monthly_expense) * 100
+        : (f.monthly_income > 0 ? 100 : 0);
+      return {
+        ...f,
+        monthly_profit,
+        margin_pct,
+        indicador_gan
+      };
+    })
+    .sort((a, b) => b.monthly_income - a.monthly_income);
+
   return {
-    rows: rows.filter(r => r.ingreso_total > 0 || r.egreso_total > 0),
+    rows: activeRows,
+    families,
     red_flags: redFlags,
     fx_rate: fxInfo,
     totals: {
