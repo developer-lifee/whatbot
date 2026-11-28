@@ -223,6 +223,24 @@ async function ensureSaasBotTables() {
     "ALTER TABLE saas_bot_data_sources MODIFY COLUMN source_type ENUM('google_sheets','uploaded_table','retailer_store') DEFAULT 'google_sheets'"
   ).catch(() => {});
 
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS saas_bot_bug_tickets (
+      id INT AUTO_INCREMENT PRIMARY KEY,
+      tenant_id INT NOT NULL,
+      title VARCHAR(180) NOT NULL,
+      category VARCHAR(40) NOT NULL DEFAULT 'bug',
+      description TEXT NOT NULL,
+      steps_to_reproduce TEXT NULL,
+      status ENUM('reported','in_review','in_progress','resolved','closed') NOT NULL DEFAULT 'reported',
+      admin_notes TEXT NULL,
+      whatsapp_notified TINYINT(1) NOT NULL DEFAULT 0,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+      resolved_at DATETIME NULL,
+      INDEX idx_tenant_status (tenant_id, status)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+  `);
+
   saasTablesReady = true;
 }
 
@@ -2282,17 +2300,28 @@ async function simulateTenantChatTurn(tenantId, { messages = [], history = [], h
   const safeHistory = (Array.isArray(history) ? history : [])
     .filter(h => h && (h.role === 'user' || h.role === 'assistant') && String(h.content || '').trim())
     .map(h => ({ role: h.role, content: String(h.content) }))
-    .slice(-12);
+    .slice(-16);
+
+  // Consolida mensajes previos del cliente enviados durante una pausa humana que quedaron sin turno assistant
+  let effectiveHistory = [...safeHistory];
+  const pendingPausedUserMsgs = [];
+  while (effectiveHistory.length > 0 && effectiveHistory[effectiveHistory.length - 1].role === 'user') {
+    const popped = effectiveHistory.pop();
+    pendingPausedUserMsgs.unshift(popped.content);
+  }
+  const effectiveIncomingText = pendingPausedUserMsgs.length > 0
+    ? `[Mensajes previos del cliente durante la pausa que aún no se respondieron]:\n${pendingPausedUserMsgs.join('\n')}\n\n[Nuevo mensaje del cliente]:\n${incomingText}`
+    : incomingText;
 
   const [activeAudios] = await pool.query(
     'SELECT id, title, trigger_description, file_path, image_path, image_filename, followup_text, duration_sec FROM saas_bot_audios WHERE tenant_id = ? AND is_active = 1 ORDER BY id ASC',
     [tenant.id]
   );
 
-  const liveDataContext = await buildLiveDataContextForMessage(tenant, incomingText).catch(() => '');
+  const liveDataContext = await buildLiveDataContextForMessage(tenant, effectiveIncomingText).catch(() => '');
 
   if (activeAudios.length > 0) {
-    const decision = await decideTenantReplyWithAudioLibrary(tenant, activeAudios, safeHistory, incomingText, liveDataContext);
+    const decision = await decideTenantReplyWithAudioLibrary(tenant, activeAudios, effectiveHistory, effectiveIncomingText, liveDataContext);
     const pickedAudios = decision.pickedAudios.map(a => ({
       id: Number(a.id),
       title: a.title,
@@ -2302,38 +2331,44 @@ async function simulateTenantChatTurn(tenantId, { messages = [], history = [], h
       followup_text: a.followup_text ? String(a.followup_text).trim() : ''
     }));
 
+    const cleanReply = String(decision.replyText || '').trim();
+    const silentHandoff = pickedAudios.length === 0 && !cleanReply;
+
     let assistantHistorySummary = '';
-    if ((decision.mode === 'audio' || decision.mode === 'audio_and_text') && pickedAudios.length > 0) {
-      const titles = pickedAudios.map(a => a.title).join(' + ');
-      const totalDur = pickedAudios.reduce((acc, a) => acc + (Number(a.duration_sec) || 5), 0);
-      assistantHistorySummary = `[Nota de voz: ${titles} (${totalDur}s)]`;
-      const sentFollowups = new Set();
-      for (const picked of pickedAudios) {
-        if (picked.hasImage) {
-          assistantHistorySummary += `\n[Imagen: ${picked.image_filename || 'adjunta'}]`;
-          if (picked.followup_text) {
+    if (!silentHandoff) {
+      if ((decision.mode === 'audio' || decision.mode === 'audio_and_text') && pickedAudios.length > 0) {
+        const titles = pickedAudios.map(a => a.title).join(' + ');
+        const totalDur = pickedAudios.reduce((acc, a) => acc + (Number(a.duration_sec) || 5), 0);
+        assistantHistorySummary = `[Nota de voz: ${titles} (${totalDur}s)]`;
+        const sentFollowups = new Set();
+        for (const picked of pickedAudios) {
+          if (picked.hasImage) {
+            assistantHistorySummary += `\n[Imagen: ${picked.image_filename || 'adjunta'}]`;
+            if (picked.followup_text) {
+              assistantHistorySummary += `\n${picked.followup_text}`;
+              sentFollowups.add(picked.followup_text);
+            }
+          } else if (picked.followup_text && !sentFollowups.has(picked.followup_text)) {
             assistantHistorySummary += `\n${picked.followup_text}`;
             sentFollowups.add(picked.followup_text);
           }
-        } else if (picked.followup_text && !sentFollowups.has(picked.followup_text)) {
-          assistantHistorySummary += `\n${picked.followup_text}`;
-          sentFollowups.add(picked.followup_text);
         }
+        if (decision.mode === 'audio_and_text' && cleanReply && !sentFollowups.has(cleanReply)) {
+          assistantHistorySummary += `\n${cleanReply}`;
+        }
+      } else if (cleanReply) {
+        assistantHistorySummary = cleanReply;
       }
-      if (decision.mode === 'audio_and_text' && decision.replyText && !sentFollowups.has(decision.replyText.trim())) {
-        assistantHistorySummary += `\n${decision.replyText}`;
-      }
-    } else if (decision.replyText) {
-      assistantHistorySummary = decision.replyText;
     }
 
     return {
       pausedByHuman: false,
-      mode: decision.mode,
+      silentHandoff,
+      mode: silentHandoff ? 'handoff' : decision.mode,
       incomingText,
       pickedAudios,
-      replyText: decision.replyText || '',
-      reason: decision.reason || '',
+      replyText: cleanReply,
+      reason: decision.reason || (silentHandoff ? 'Consulta reservada para asesor humano (el bot guardó silencio; no cuenta como mensaje enviado).' : ''),
       assistantHistorySummary
     };
   }
@@ -2350,20 +2385,26 @@ async function simulateTenantChatTurn(tenantId, { messages = [], history = [], h
   const replyText = await callLlmCompletion(
     [
       { role: 'system', content: systemInstruction },
-      ...safeHistory.slice(-8),
-      { role: 'user', content: incomingText }
+      ...effectiveHistory.slice(-12),
+      { role: 'user', content: effectiveIncomingText }
     ],
     { temperature: 0.5, maxTokens: 550 }
   );
 
+  const trimmedReply = String(replyText || '').trim();
+  const silentHandoff = !trimmedReply;
+
   return {
     pausedByHuman: false,
-    mode: 'text',
+    silentHandoff,
+    mode: silentHandoff ? 'handoff' : 'text',
     incomingText,
     pickedAudios: [],
-    replyText: String(replyText || '').trim(),
-    reason: 'Respuesta en texto generada con tus instrucciones (sin audios activos).',
-    assistantHistorySummary: String(replyText || '').trim()
+    replyText: trimmedReply,
+    reason: silentHandoff
+      ? 'Consulta reservada para asesor humano (el bot guardó silencio; no cuenta como mensaje enviado).'
+      : 'Respuesta en texto generada con tus instrucciones (sin audios activos).',
+    assistantHistorySummary: trimmedReply
   };
 }
 
@@ -2457,6 +2498,125 @@ async function runSaasBillingCheck(waClient = null) {
   return { checked: tenants.length, reminded, paused };
 }
 
+const ERRORS_BOT_GROUP_ID = '120363427163636523@g.us';
+
+/**
+ * Crea un ticket de soporte técnico / bug reportado por un cliente SaaS y lo notifica al grupo Errors bot.
+ */
+async function createSaasBugTicket(tenantId, payload = {}, waClient = null) {
+  await ensureSaasBotTables();
+  const title = String(payload.title || '').trim().slice(0, 180);
+  const category = String(payload.category || 'bug').trim().slice(0, 40) || 'bug';
+  const description = String(payload.description || '').trim();
+  const stepsToReproduce = String(payload.steps_to_reproduce || '').trim() || null;
+
+  if (!title || !description) {
+    throw new Error('Debes indicar un título y una descripción del bug.');
+  }
+
+  const [insRes] = await pool.query(
+    `INSERT INTO saas_bot_bug_tickets (tenant_id, title, category, description, steps_to_reproduce, status)
+     VALUES (?, ?, ?, ?, ?, 'reported')`,
+    [tenantId, title, category, description, stepsToReproduce]
+  );
+
+  let whatsappNotified = false;
+  try {
+    const tenant = await getTenantById(tenantId);
+    if (waClient && typeof waClient.sendMessage === 'function') {
+      const catLabels = {
+        bug: '🐛 Bug de plataforma',
+        simulator: '🧪 Modo Prueba / Simulador',
+        whatsapp: '📱 Conexión WhatsApp',
+        audios: '🎙️ Audios / Flujos',
+        feature: '✨ Solicitud técnica'
+      };
+      const waMsg =
+        `🐛 *NUEVO TICKET DE BUG SAAS (#${insRes.insertId})*\n\n` +
+        `🏢 *Negocio:* ${tenant?.business_name || `Tenant #${tenantId}`} (ID #${tenantId})\n` +
+        `👤 *Cliente:* ${tenant?.owner_name || 'N/A'}${tenant?.wa_phone ? ` (+${tenant.wa_phone})` : ''}\n` +
+        `📂 *Categoría:* ${catLabels[category] || category}\n` +
+        `📌 *Título:* ${title}\n\n` +
+        `📝 *Descripción:*\n${description}` +
+        (stepsToReproduce ? `\n\n🔁 *Pasos para reproducir:*\n${stepsToReproduce}` : '') +
+        `\n\n📊 *Estado inicial:* Reportado (visible en /mi-bot → Soporte & Bugs)`;
+
+      await waClient.sendMessage(ERRORS_BOT_GROUP_ID, waMsg);
+      whatsappNotified = true;
+      await pool.query('UPDATE saas_bot_bug_tickets SET whatsapp_notified = 1 WHERE id = ?', [insRes.insertId]);
+    }
+  } catch (err) {
+    console.warn(`[SaaS BugTicket #${insRes.insertId}] No se pudo notificar a Errors bot:`, err.message);
+  }
+
+  const [[ticket]] = await pool.query('SELECT * FROM saas_bot_bug_tickets WHERE id = ? LIMIT 1', [insRes.insertId]);
+  return { ticket, whatsapp_notified: whatsappNotified };
+}
+
+/**
+ * Lista tickets de bugs de un tenant o todos para el panel administrativo.
+ */
+async function listSaasBugTickets(tenantId = null) {
+  await ensureSaasBotTables();
+  if (tenantId) {
+    const [rows] = await pool.query(
+      'SELECT * FROM saas_bot_bug_tickets WHERE tenant_id = ? ORDER BY id DESC LIMIT 100',
+      [tenantId]
+    );
+    return rows;
+  }
+  const [rows] = await pool.query(
+    `SELECT b.*, t.business_name, t.owner_name, t.wa_phone, t.slug
+     FROM saas_bot_bug_tickets b
+     LEFT JOIN saas_bot_tenants t ON t.id = b.tenant_id
+     ORDER BY b.id DESC
+     LIMIT 150`
+  );
+  return rows;
+}
+
+/**
+ * Actualiza el estado y respuesta técnica de un ticket de bug SaaS.
+ */
+async function updateSaasBugTicketStatus(ticketId, { status, admin_notes } = {}) {
+  await ensureSaasBotTables();
+  const validStatuses = ['reported', 'in_review', 'in_progress', 'resolved', 'closed'];
+  const nextStatus = String(status || '').trim();
+  if (!validStatuses.includes(nextStatus)) {
+    throw new Error('Estado de ticket inválido.');
+  }
+  const cleanNotes = admin_notes !== undefined ? (String(admin_notes || '').trim() || null) : undefined;
+
+  if (cleanNotes !== undefined) {
+    await pool.query(
+      `UPDATE saas_bot_bug_tickets
+       SET status = ?,
+           admin_notes = ?,
+           resolved_at = CASE WHEN ? IN ('resolved','closed') THEN COALESCE(resolved_at, NOW()) ELSE NULL END
+       WHERE id = ?`,
+      [nextStatus, cleanNotes, nextStatus, ticketId]
+    );
+  } else {
+    await pool.query(
+      `UPDATE saas_bot_bug_tickets
+       SET status = ?,
+           resolved_at = CASE WHEN ? IN ('resolved','closed') THEN COALESCE(resolved_at, NOW()) ELSE NULL END
+       WHERE id = ?`,
+      [nextStatus, nextStatus, ticketId]
+    );
+  }
+
+  const [[updated]] = await pool.query(
+    `SELECT b.*, t.business_name, t.owner_name, t.wa_phone, t.slug
+     FROM saas_bot_bug_tickets b
+     LEFT JOIN saas_bot_tenants t ON t.id = b.tenant_id
+     WHERE b.id = ? LIMIT 1`,
+    [ticketId]
+  );
+  if (!updated) throw new Error('Ticket de bug no encontrado.');
+  return updated;
+}
+
 module.exports = {
   ensureSaasBotTables,
   getTenantById,
@@ -2493,5 +2653,8 @@ module.exports = {
   handleEscalateCoreCommand,
   calculateTenantMonthlyTotal,
   formatBotBillingMessage,
-  runSaasBillingCheck
+  runSaasBillingCheck,
+  createSaasBugTicket,
+  listSaasBugTickets,
+  updateSaasBugTicketStatus
 };
