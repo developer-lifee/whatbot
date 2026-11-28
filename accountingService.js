@@ -52,8 +52,8 @@ const SEED_STREAMING_PRICES = [
   { platform: 'CHATGPT PRO SCALE ($200 USD)', normal_price: 190000 },
   { platform: 'CLAUDE', normal_price: 20000 },
   { platform: 'CLAUDE X2', normal_price: 35000 },
-  { platform: 'CLAUDE MAX X5', normal_price: 190000 },
-  { platform: 'CLAUDE MAX', normal_price: 120000 },
+  { platform: 'CLAUDE MAX X5', normal_price: 200000 },
+  { platform: 'CLAUDE MAX', normal_price: 130000 },
   { platform: 'GEMINI', normal_price: 22000 },
   { platform: 'GEMINI COMPARTIDA', normal_price: 10000 },
   { platform: 'APPLE ONE', normal_price: 22000 },
@@ -773,8 +773,10 @@ function normalizeWebSaleToPlanPrice(grossAmount) {
   if (amt >= 30000 && amt <= 34000) return 30000;
   if (amt >= 34500 && amt <= 39500) return 35000;
   if (amt >= 58000 && amt <= 66000) return 60000;
-  if (amt >= 115000 && amt <= 132000) return 120000;
-  if (amt >= 180000 && amt <= 210000) return 190000;
+  if (amt >= 115000 && amt < 127000) return 120000;
+  if (amt >= 127000 && amt <= 145000) return 130000;
+  if (amt >= 180000 && amt < 197000) return 190000;
+  if (amt >= 197000 && amt <= 220000) return 200000;
   if (amt >= 240000 && amt <= 270000) return 250000;
   return Math.round((amt * (1 - 0.03904)) - 900);
 }
