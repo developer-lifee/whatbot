@@ -12952,10 +12952,12 @@ async function handleAwaitingPaymentConfirmation(message, userId, isMedia = fals
                     const isManualKey = rawKey && !isAutoKey && MANUAL_KEYS.some(vk => rawKey.includes(vk) || vk.includes(rawKey));
                     const keyFound = !!rawKey;
                     const isOurKey = isAutoKey || isManualKey;
-                    // Auto si es llave Bre-V O si es QR con nombre del negocio
-                    const isAutoValidate = isAutoKey || isQrMatch;
+                    // Si el comprobante (ej. DaviPlata COMPRA CON QR EN COMERCIO) no imprime llave ni destinatario pero sí monto válido, consultar Gmail Match antes de escalar a manual
+                    const isKeylessGmailCandidate = !keyFound && !rawName && Number(check.amount) > 0;
+                    // Auto si es llave Bre-V, QR con nombre del negocio, o comprobante sin llave/nombre con monto legible para cruce en Gmail
+                    const isAutoValidate = isAutoKey || isQrMatch || isKeylessGmailCandidate;
 
-                    console.log(`[AUTO-VALIDATE] key="${rawKey}" name="${rawName}" isAutoKey=${isAutoKey} isQrMatch=${isQrMatch} isManualKey=${isManualKey}`);
+                    console.log(`[AUTO-VALIDATE] key="${rawKey}" name="${rawName}" isAutoKey=${isAutoKey} isQrMatch=${isQrMatch} isManualKey=${isManualKey} isKeylessGmailCandidate=${isKeylessGmailCandidate}`);
 
                     if (keyFound && !isOurKey && !isQrMatch) {
                         // Llave detectada pero NO es la nuestra y no es QR del negocio → decirle al cliente directamente
