@@ -1328,36 +1328,47 @@ async function ensureTenantClientReady(id, client, stateObj) {
       }
     }
 
-    const hasPageListeners = await client.pupPage.evaluate(() => Boolean(window.__whatbotListenersAttached)).catch(() => false);
-    if (!client._eventsAttached || !hasPageListeners) {
+    const listenerStatus = await client.pupPage.evaluate(() => ({
+      attachedFlag: Boolean(window.__whatbotListenersAttached),
+      hasBinding: typeof window.onAddMessageEvent === 'function'
+    })).catch(() => ({ attachedFlag: false, hasBinding: false }));
+
+    if (!client._eventsAttached || (!listenerStatus.attachedFlag && !listenerStatus.hasBinding)) {
       let attachedInPage = false;
-      try {
-        await Promise.race([
-          client.attachEventListeners(),
-          new Promise((_, reject) => setTimeout(() => reject(new Error('attachEventListeners timeout (15s)')), 15000))
-        ]);
+      if (listenerStatus.hasBinding) {
         attachedInPage = true;
-      } catch (attErr) {
-        console.warn(`[SaaS Bot #${id}] ⚠️ attachEventListeners falló o dio timeout:`, attErr.message);
-        attachedInPage = await client.pupPage.evaluate(() => {
-          try {
-            if (window.Store && window.Store.Msg && typeof window.onAddMessageEvent === 'function') {
-              window.Store.Msg.off('add');
-              window.Store.Msg.on('add', (msg) => {
-                if (msg && msg.isNewMsg && window.WWebJS) {
-                  window.onAddMessageEvent(window.WWebJS.getMessageModel(msg));
-                }
-              });
-              return true;
-            }
-          } catch (_) {}
-          return false;
-        }).catch(() => false);
+      } else {
+        try {
+          await Promise.race([
+            client.attachEventListeners(),
+            new Promise((_, reject) => setTimeout(() => reject(new Error('attachEventListeners timeout (15s)')), 15000))
+          ]);
+          attachedInPage = true;
+        } catch (attErr) {
+          console.warn(`[SaaS Bot #${id}] ⚠️ attachEventListeners falló o dio timeout:`, attErr.message);
+          attachedInPage = await client.pupPage.evaluate(() => {
+            try {
+              if (window.Store && window.Store.Msg && typeof window.onAddMessageEvent === 'function') {
+                window.Store.Msg.off('add');
+                window.Store.Msg.on('add', (msg) => {
+                  if (msg && msg.isNewMsg && window.WWebJS) {
+                    window.onAddMessageEvent(window.WWebJS.getMessageModel(msg));
+                  }
+                });
+                return true;
+              }
+            } catch (_) {}
+            return false;
+          }).catch(() => false);
+        }
       }
       if (attachedInPage) {
         await client.pupPage.evaluate(() => { window.__whatbotListenersAttached = true; }).catch(() => {});
         client._eventsAttached = true;
       }
+    } else if (listenerStatus.hasBinding && !client._eventsAttached) {
+      await client.pupPage.evaluate(() => { window.__whatbotListenersAttached = true; }).catch(() => {});
+      client._eventsAttached = true;
     }
 
     if (!client._readyEmitted) {
@@ -1623,14 +1634,17 @@ async function startTenantSession(tenantId, options = {}) {
 
     await pool.query('UPDATE saas_bot_tenants SET wa_status = ? WHERE id = ?', ['CONNECTING', id]).catch(() => {});
     clearStartupWatchdog();
+    const hasSavedSession = fs.existsSync(sessionDir);
+    const watchdogMs = hasSavedSession ? 120000 : 75000;
     stateObj.startupWatchdog = setTimeout(async () => {
       stateObj.startupWatchdog = null;
       if (stateObj.manualStop || !stateObj.isStarting || stateObj.status !== 'CONNECTING') return;
-      console.warn(`[SaaS Bot #${id}] ⏱️ Timeout iniciando WhatsApp Web (55s sin QR/ready, intento ${attempt}/3). Limpiando sesión y reintentando...`);
+      console.warn(`[SaaS Bot #${id}] ⏱️ Timeout iniciando WhatsApp Web (${Math.round(watchdogMs / 1000)}s sin QR/ready, intento ${attempt}/3). Limpiando bloqueos y reintentando...`);
       try { await client.destroy(); } catch {}
+      cleanChromiumLocks(sessionDir);
       try {
         const [[tRow]] = await pool.query('SELECT last_connected_at FROM saas_bot_tenants WHERE id = ? LIMIT 1', [id]);
-        if (!tRow?.last_connected_at || attempt >= 2) {
+        if (!tRow?.last_connected_at) {
           fs.rmSync(sessionDir, { recursive: true, force: true });
         }
       } catch {}
@@ -1639,10 +1653,10 @@ async function startTenantSession(tenantId, options = {}) {
       } else {
         stateObj.isStarting = false;
         stateObj.status = 'DISCONNECTED';
-        stateObj.lastError = 'No se pudo generar el QR a tiempo. Pulsa "Reiniciar conexión" e intenta de nuevo.';
+        stateObj.lastError = 'No se pudo completar el arranque de WhatsApp Web a tiempo. Pulsa "Reiniciar conexión" e intenta de nuevo.';
         await pool.query('UPDATE saas_bot_tenants SET wa_status = ? WHERE id = ?', ['DISCONNECTED', id]).catch(() => {});
       }
-    }, 55000);
+    }, watchdogMs);
 
     client.initialize().catch(async (initErr) => {
       clearStartupWatchdog();
@@ -1890,13 +1904,28 @@ async function sendManualFlowToChat(tenantId, chatId, { audioIds = [], text = ''
 async function autoRestoreSavedSessions() {
   try {
     await ensureSaasBotTables();
-    const [rows] = await pool.query("SELECT id FROM saas_bot_tenants WHERE status = 'active' AND wa_status = 'CONNECTED'");
-    for (const row of rows) {
-      if (fs.existsSync(getTenantSessionDir(row.id))) {
+    const [rows] = await pool.query(
+      "SELECT id FROM saas_bot_tenants WHERE status = 'active' AND (wa_status = 'CONNECTED' OR (wa_status = 'CONNECTING' AND last_connected_at IS NOT NULL)) ORDER BY id ASC"
+    );
+    if (!rows || rows.length === 0) return;
+
+    // Esperar 20s para que el navegador principal de Whatbot estabilice su arranque antes de restaurar clientes SaaS
+    await sleep(20000);
+
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      const sessionDir = getTenantSessionDir(row.id);
+      if (fs.existsSync(sessionDir)) {
         console.log(`[SaaS Bot] 🔄 Restaurando sesión WhatsApp Web guardada del cliente #${row.id}...`);
         startTenantSession(row.id).catch(err => {
           console.warn(`[SaaS Bot] No se pudo restaurar cliente #${row.id}:`, err.message);
         });
+        if (i < rows.length - 1) {
+          await sleep(15000);
+        }
+      } else {
+        console.warn(`[SaaS Bot] ⚠️ Cliente #${row.id} sin carpeta de sesión en disco; marcando DISCONNECTED para evitar bloqueo en CONNECTING.`);
+        await pool.query('UPDATE saas_bot_tenants SET wa_status = ? WHERE id = ?', ['DISCONNECTED', row.id]).catch(() => {});
       }
     }
   } catch (err) {
