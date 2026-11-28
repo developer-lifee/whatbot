@@ -1481,6 +1481,47 @@ function registerSaasBotRoutes(app, routeContext = {}) {
     }
   };
 
+  app.get('/api/saas-bot/bug-tickets', requireSaasTenant, async (req, res) => {
+    try {
+      const tickets = await saasBotManager.listSaasBugTickets(req.tenantId);
+      res.json({ success: true, tickets });
+    } catch (err) {
+      res.status(500).json({ success: false, message: err.message });
+    }
+  });
+
+  app.post('/api/saas-bot/bug-tickets', requireSaasTenant, express.json(), async (req, res) => {
+    try {
+      const waClient = typeof routeContext?.getClient === 'function' ? routeContext.getClient() : null;
+      const result = await saasBotManager.createSaasBugTicket(req.tenantId, req.body || {}, waClient);
+      res.json({ success: true, ...result });
+    } catch (err) {
+      res.status(400).json({ success: false, message: err.message || 'No se pudo crear el ticket de soporte.' });
+    }
+  });
+
+  app.get('/api/admin/saas-bots/bug-tickets', async (req, res) => {
+    try {
+      const pwd = req.headers['x-admin-password'] || req.query.password;
+      if (pwd !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
+      const tickets = await saasBotManager.listSaasBugTickets(null);
+      res.json({ success: true, tickets });
+    } catch (err) {
+      res.status(500).json({ success: false, message: err.message });
+    }
+  });
+
+  app.put('/api/admin/saas-bots/bug-tickets/:id/status', express.json(), async (req, res) => {
+    try {
+      const pwd = req.headers['x-admin-password'] || req.body?.password || req.query.password;
+      if (pwd !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
+      const ticket = await saasBotManager.updateSaasBugTicketStatus(Number(req.params.id), req.body || {});
+      res.json({ success: true, ticket });
+    } catch (err) {
+      res.status(400).json({ success: false, message: err.message });
+    }
+  });
+
   app.get('/api/admin/saas-bots/:id/impersonate', handleImpersonateTenant);
   app.post('/api/admin/saas-bots/:id/impersonate', express.json(), handleImpersonateTenant);
 }
