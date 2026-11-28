@@ -42,9 +42,9 @@ const SEED_STREAMING_PRICES = [
   { platform: 'HBO', normal_price: 8000 },
   { platform: 'HBO PLATINO', normal_price: 11000 },
   { platform: 'AMAZON', normal_price: 10000 },
-  { platform: 'SPOTIFY', normal_price: 8000 },
+  { platform: 'SPOTIFY', normal_price: 10000 },
   { platform: 'SPOTIFY OWNER', normal_price: 8000 },
-  { platform: 'YOUTUBE', normal_price: 12000 },
+  { platform: 'YOUTUBE', normal_price: 15000 },
   { platform: 'YOUTUBE OWNER', normal_price: 12000 },
   { platform: 'GPT', normal_price: 20000 },
   { platform: 'CHATGPT PLUS (4X A 6X)', normal_price: 35000 },
@@ -64,7 +64,7 @@ const SEED_STREAMING_PRICES = [
   { platform: 'CANVA', normal_price: 7000 },
   { platform: 'MICROSOFT', normal_price: 13000 },
   { platform: 'MICROSOFT COMPARTIDA', normal_price: 5000 },
-  { platform: 'PLATZI', normal_price: 150000 },
+  { platform: 'PLATZI', normal_price: 50000 },
   { platform: 'PLATZI COMPARTIDA', normal_price: 20000 },
   { platform: 'IPTV', normal_price: 10000 }
 ];
@@ -220,11 +220,11 @@ async function initAccountingTables() {
       )
     `);
 
-    // Sembrar precios (upsert para tener todas las plataformas cubiertas)
+    // Sembrar precios iniciales solo si la plataforma no existe (sin sobrescribir precios editados desde el panel)
     for (const p of SEED_STREAMING_PRICES) {
       await pool.query(
-        'INSERT INTO streaming_prices (platform, normal_price) VALUES (?, ?) ON DUPLICATE KEY UPDATE normal_price = ?',
-        [p.platform, p.normal_price, p.normal_price]
+        'INSERT IGNORE INTO streaming_prices (platform, normal_price) VALUES (?, ?)',
+        [p.platform, p.normal_price]
       );
     }
 
