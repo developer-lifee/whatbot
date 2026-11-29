@@ -7251,7 +7251,21 @@ REGLAS:
     }
 
     const isAwaitingNetflixOperator = currentState === 'awaiting_netflix_operator_post_payment' && !message.hasMedia && Boolean((message.body || '').trim());
-    if (hasRecentHuman && !isAwaitingNetflixOperator && !message.body?.toLowerCase().includes('@bot') && message.body?.trim().toLowerCase() !== 'menu') {
+    let isSupportCurrentlyOpen = true;
+    try {
+        const { isSupportOpen } = require('./supportScheduleService');
+        const supSt = await isSupportOpen();
+        isSupportCurrentlyOpen = Boolean(supSt && supSt.open);
+    } catch (_) {}
+
+    const minsSinceHumanRaw = lastHumanAdvisorTimestamp ? ((Date.now() - lastHumanAdvisorTimestamp) / (1000 * 60)) : 999;
+    const effectiveHasRecentHuman = hasRecentHuman && (isSupportCurrentlyOpen || minsSinceHumanRaw < 5);
+
+    if (hasRecentHuman && !effectiveHasRecentHuman) {
+        console.log(`[BOT MUTE BYPASS - OFFLINE] Fuera de horario de asesores y última intervención humana hace ${minsSinceHumanRaw.toFixed(1)} min para @${userId}. Dejando que el bot atienda el chat.`);
+    }
+
+    if (effectiveHasRecentHuman && !isAwaitingNetflixOperator && !message.body?.toLowerCase().includes('@bot') && message.body?.trim().toLowerCase() !== 'menu') {
         // En lugar de una lista de keywords frágil, usamos la IA para decidir si el mensaje
         // es algo que el bot puede resolver solo (credenciales, código 2FA, etc.)
         // Si la intención es claramente resoluble, el bot responde aunque haya un asesor activo.
@@ -7290,9 +7304,10 @@ REGLAS:
         const mode = (currentStateData && typeof currentStateData === 'object') ? (currentStateData.waiting_human_mode || 'bot') : 'bot';
         const cleanInput = (message.body || '').trim().toLowerCase();
 
-        // 0. BYPASS DE COMPROBANTE DE PAGO EN WAITING_HUMAN:
+        // 0. BYPASS DE COMPROBANTE DE PAGO O CAPTURA DE LOGIN/2FA EN WAITING_HUMAN:
         // Si el cliente envía una imagen o comprobante bancario, permitir que el validador automático de pagos
-        // procese la transacción inmediatamente en vez de silenciar el chat por intervención de asesor.
+        // procese la transacción inmediatamente; si es pantalla de login/2FA, permitir entrega automática de código.
+        let isLoginOrCodeScreenshot = false;
         if (message.hasMedia) {
             try {
                 const media = await downloadMediaWithRetry(message);
@@ -7311,6 +7326,11 @@ REGLAS:
                             if (cleanPhoneJid) userStates.set(cleanPhoneJid, { ...curState, state: 'awaiting_payment_confirmation' });
                             await handleAwaitingPaymentConfirmation(message, userId, true, singleMedia);
                             return;
+                        }
+                        const reasonLower = String(check?.reason || check?.explanation || '').toLowerCase();
+                        if (/login|2fa|c[oó]digo|verificaci[oó]n|inicio\s+de\s+sesi[oó]n|authenticator|otp|hogar/i.test(reasonLower)) {
+                            isLoginOrCodeScreenshot = true;
+                            console.log(`[Waiting Human Bypass] 🔑 Captura de login/2FA detectada en chat de @${userId}. Habilitando entrega automática de código.`);
                         }
                     }
                 }
@@ -7353,8 +7373,15 @@ REGLAS:
         ];
         const isCodeRequestInWaiting = (wantsCodeKeywords.some(kw => cleanInput.includes(kw)) && !cleanInput.includes('qr') && !cleanInput.includes('barras') && !cleanInput.includes('pago')) || cleanInput === '?';
 
-        if (isCodeRequestInWaiting) {
-            console.log(`[Waiting Human Bypass] 🔑 Solicitud de código 2FA/OTP detectada en chat de @${userId} ("${cleanInput}"). Desactivando waiting_human para entrega automática.`);
+        if (isCodeRequestInWaiting || isLoginOrCodeScreenshot) {
+            console.log(`[Waiting Human Bypass] 🔑 Solicitud/captura de código 2FA/OTP detectada en chat de @${userId} ("${cleanInput}"). Desactivando waiting_human para entrega automática.`);
+            const cleanState = { ...(typeof currentStateData === 'object' ? currentStateData : {}), state: 'authenticated' };
+            userStates.set(userId, cleanState);
+            if (cleanPhoneJid) userStates.set(cleanPhoneJid, cleanState);
+            currentState = 'authenticated';
+            currentStateData = cleanState;
+        } else if (!isSupportCurrentlyOpen && minutesSinceLastHuman >= 5) {
+            console.log(`[Waiting Human Bypass - OFFLINE] 🌙 Sin asesores de turno y última intervención humana hace ${minutesSinceLastHuman.toFixed(1)} min para @${userId}. Dejando que el bot maneje la conversación.`);
             const cleanState = { ...(typeof currentStateData === 'object' ? currentStateData : {}), state: 'authenticated' };
             userStates.set(userId, cleanState);
             if (cleanPhoneJid) userStates.set(cleanPhoneJid, cleanState);
