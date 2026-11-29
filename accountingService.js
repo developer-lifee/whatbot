@@ -699,14 +699,14 @@ function normalizePlatformKey(raw) {
   if (clean.includes('AMAZON') || clean.includes('PRIME')) return 'AMAZON';
   if (clean.includes('DISNEY')) return 'DISNEY';
   if (clean.includes('CLAUDE')) {
-    if (clean.includes('X5') || clean.includes('5X') || clean.includes('20X') || clean.includes('25X') || clean.includes('100')) {
+    if (clean.includes('ULTRA') || clean.includes('X5') || clean.includes('5X') || clean.includes('SCALE') || clean.includes('100X')) {
       return 'CLAUDE MAX X5';
     }
-    if (clean.includes('MAX') || clean.includes('50X') || clean.includes('100X') || clean.includes('200') || clean.includes('SCALE')) {
-      return 'CLAUDE MAX';
-    }
-    if (clean.includes('X2') || clean.includes('2X') || clean.includes('4X') || clean.includes('6X')) {
+    if (/PRO\s*MAX|PROMAX/i.test(clean) || clean.includes('X2') || clean.includes('2X') || clean.includes('4X') || clean.includes('6X')) {
       return 'CLAUDE X2';
+    }
+    if (clean.includes('MAX') || clean.includes('20X') || clean.includes('25X') || clean.includes('50X') || clean.includes('200')) {
+      return 'CLAUDE MAX';
     }
     return 'CLAUDE';
   }

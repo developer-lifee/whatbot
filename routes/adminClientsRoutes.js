@@ -967,7 +967,7 @@ app.post('/api/admin/client/update-fields', express.json(), async (req, res) => 
             return res.status(404).json({ success: false, message: 'No se encontró la fila del cliente en Excel' });
         }
 
-        const allowedKeys = ['Nombre', 'apellido', 'numero', 'whatsapp', 'correo', 'contraseña', 'customer mail', 'pin perfil', 'observaciones', 'operador'];
+        const allowedKeys = ['Streaming', 'Nombre', 'apellido', 'numero', 'whatsapp', 'correo', 'contraseña', 'customer mail', 'pin perfil', 'observaciones', 'operador'];
         const updates = {};
         for (const key of allowedKeys) {
             if (fields[key] !== undefined) {

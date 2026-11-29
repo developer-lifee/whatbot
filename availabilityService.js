@@ -40,22 +40,22 @@ function normalizeStreamingName(name) {
         const specificPart = lower.includes('-') ? lower.split('-').slice(1).join('-') : lower;
         const withoutDecimals = specificPart.replace(/\b[0-9]+\.[0-9]+x\b/gi, '');
 
-        // 1. Claude Max x5 / Scale / $200 USD (sheeritdediagama@gmail.com - 5 cupos)
-        if (/(?:^|[^0-9.])(?:x\s*5|5\s*x|scale|100x)(?:$|[^0-9])/i.test(withoutDecimals) || withoutDecimals.includes('pesado')) {
+        // 1. Claude Ultra / Max x5 / Scale / $200 USD (sheeritdediagama@gmail.com - 5 cupos)
+        if (/(?:^|[^0-9.])(?:ultra|x\s*5|5\s*x|scale|100x)(?:$|[^0-9])/i.test(withoutDecimals) || withoutDecimals.includes('pesado')) {
             return 'claude_max_x5';
         }
 
-        // 2. Claude Max / Pro 5x / $100 USD (jordimemesmomazosdick@gmail.com - 8 cupos)
+        // 2. Claude Pro Max / Pro x2 (4x a 6x - $35.000) — evaluar ANTES de 'max' genérico
+        if (/pro\s*max|promax/i.test(withoutDecimals) || /(?:^|[^0-9.])(?:x\s*2|2\s*x|4x|6x)(?:$|[^0-9])/i.test(withoutDecimals) || specificPart.includes('altouso') || specificPart.includes('alto uso')) {
+            return 'claude_pro_x2';
+        }
+
+        // 3. Claude Max / Pro 5x / $100 USD (jordimemesmomazosdick@gmail.com - 8 cupos)
         if (withoutDecimals.includes('max') || withoutDecimals.includes('20x') || withoutDecimals.includes('25x') || withoutDecimals.includes('50x') || withoutDecimals.includes('intensivo')) {
             return 'claude_max';
         }
 
-        // 3. Claude Pro x2 (4x a 6x)
-        if (/(?:^|[^0-9.])(?:x\s*2|2\s*x|4x|6x)(?:$|[^0-9])/i.test(withoutDecimals) || specificPart.includes('altouso') || specificPart.includes('alto uso')) {
-            return 'claude_pro_x2';
-        }
-
-        // 4. Claude Pro Estándar (1.5x a 2.5x)
+        // 4. Claude Pro Estándar (1.5x a 2.5x - $20.000)
         return 'claude_pro';
     }
     if ((normalized.includes('hbo') || normalized.includes('max')) && !normalized.includes('claude')) {
