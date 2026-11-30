@@ -5444,7 +5444,7 @@ client.on('message_create', async (msg) => {
                     effectiveMsgText.includes('REINICIANDO SERVICIO')
                 );
                 if (!isBotSelfMessage) {
-                    if (msg.hasMedia || lowerBody.length > 5 || lowerBody.startsWith('@commit') || lowerBody.startsWith('@cambio') || lowerBody.startsWith('@aceptar')) {
+                    if (msg.hasMedia || lowerBody.length > 5 || lowerBody.startsWith('@commit') || lowerBody.startsWith('@comit') || lowerBody.startsWith('@cambio') || lowerBody.startsWith('@aceptar')) {
                         console.log(`[ErrorDiagnostic fromMe] 🚨 Detectado reporte/comando en ${groupJid}: "${effectiveMsgText || '[Media]'}"`);
                         handleAdvisorErrorReport(msg, client, userStates).catch(err => console.error('[ErrorDiagnostic fromMe] Error:', err.message));
                         return;
