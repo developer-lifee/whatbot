@@ -44,6 +44,44 @@ function getDaysRemainingForAccount(acc) {
     return (d.getTime() - Date.now()) / (1000 * 60 * 60 * 24);
 }
 
+function extractMentionedPlatforms(text, platforms = []) {
+    if (!text || !Array.isArray(platforms) || platforms.length === 0) return [];
+    const rawLower = String(text).toLowerCase();
+    const cleanText = rawLower.replace(/[^a-z0-9]/g, '');
+    const found = [];
+    const seen = new Set();
+
+    for (const p of platforms) {
+        if (!p || !p.name) continue;
+        const pLower = p.name.toLowerCase();
+        const cleanP = pLower.replace(/[^a-z0-9]/g, '');
+        if (cleanP.length < 3) continue;
+
+        let matched = cleanText.includes(cleanP);
+        if (!matched && cleanP.includes('chatgpt')) {
+            matched = rawLower.includes('gpt') || rawLower.includes('chat gpt');
+        }
+        if (!matched && (cleanP.includes('prime') || cleanP.includes('amazon'))) {
+            matched = rawLower.includes('prime') || rawLower.includes('amazon');
+        }
+        if (!matched && (cleanP.includes('hbo') || cleanP === 'max')) {
+            matched = /\b(hbo|max)\b/i.test(rawLower);
+        }
+        if (!matched && cleanP.includes('disney')) {
+            matched = rawLower.includes('disney');
+        }
+        if (!matched && cleanP.includes('microsoft')) {
+            matched = rawLower.includes('office') || rawLower.includes('365');
+        }
+
+        if (matched && !seen.has(p.name)) {
+            seen.add(p.name);
+            found.push(p);
+        }
+    }
+    return found;
+}
+
 /**
  * Resuelve de forma centralizada los ítems del pedido y su naturaleza (renovación vs venta nueva)
  * mutando `stateData` de forma consistente.
@@ -78,38 +116,90 @@ async function resolvePaymentCartAndIntent({
         delete stateData.total;
     }
 
+    // Detectar múltiples plataformas mencionadas en el lote actual o en el contexto reciente
+    const batchMentionedPlatforms = extractMentionedPlatforms(`${candidateTargetPlatform || ''} ${batchText || ''}`, platforms);
+    const contextMentionedPlatforms = batchMentionedPlatforms.length > 0
+        ? batchMentionedPlatforms
+        : extractMentionedPlatforms(`${candidateTargetPlatform || ''} ${combinedClientText || ''}`, platforms);
+
     // 1. Determinar si el cliente pidió explícitamente un servicio nuevo (o carrito mixto: renovación + plataforma nueva)
     let isNewRequested = false;
     let detectedMixedCombo = null;
 
-    if (candidateTargetPlatform && !matchedUserAccount && userAccounts.length > 0 && amount > 0 && !explicitlyWantsNew) {
-        const lowerCand = String(candidateTargetPlatform).toLowerCase().replace(/[^a-z0-9]/g, '');
-        const candPlatObj = platforms.find(p => {
-            const cleanP = p.name.toLowerCase().replace(/[^a-z0-9]/g, '');
-            return lowerCand.includes(cleanP) || cleanP.includes(lowerCand);
-        });
-        if (candPlatObj) {
-            const candPlans = candPlatObj.plans && candPlatObj.plans.length > 0
-                ? candPlatObj.plans
-                : [{ name: candPlatObj.name, price: candPlatObj.price }];
-            // Probar combinación: 1 cuenta activa + nueva plataforma, o todas sus cuentas activas + nueva plataforma
-            const activeSubsets = accountsWithPrices.map(a => [a]);
-            if (accountsWithPrices.length > 1) activeSubsets.unshift(accountsWithPrices);
+    if (userAccounts.length > 0 && amount > 0 && !explicitlyWantsNew) {
+        const candidateNewPlats = [];
+        const seenNew = new Set();
+
+        for (const p of contextMentionedPlatforms) {
+            const hasActive = Boolean(findMatchingActiveAccount(p.name, userAccounts));
+            if (!hasActive && !seenNew.has(p.name)) {
+                seenNew.add(p.name);
+                candidateNewPlats.push(p);
+            }
+        }
+
+        if (candidateNewPlats.length === 0 && candidateTargetPlatform && !matchedUserAccount) {
+            const lowerCand = String(candidateTargetPlatform).toLowerCase().replace(/[^a-z0-9]/g, '');
+            const candPlatObj = platforms.find(p => {
+                const cleanP = p.name.toLowerCase().replace(/[^a-z0-9]/g, '');
+                return lowerCand.includes(cleanP) || cleanP.includes(lowerCand);
+            });
+            if (candPlatObj) candidateNewPlats.push(candPlatObj);
+        }
+
+        if (candidateNewPlats.length > 0) {
+            const mentionedActive = accountsWithPrices.filter(acc =>
+                contextMentionedPlatforms.some(p => isSamePlatformFamily(acc.Streaming || acc.Plataforma || '', p.name) ||
+                    String(acc.Streaming || '').toLowerCase().includes(p.name.toLowerCase()))
+            );
+
+            const activeSubsets = [];
+            if (mentionedActive.length > 0) activeSubsets.push(mentionedActive);
+            if (accountsWithPrices.length > 1) activeSubsets.push(accountsWithPrices);
+            accountsWithPrices.forEach(a => activeSubsets.push([a]));
 
             for (const subset of activeSubsets) {
                 const activeSum = subset.reduce((s, a) => s + (a.calculatedPrice || 0), 0);
-                for (const pl of candPlans) {
-                    const newPrice = pl.price || candPlatObj.price || 0;
-                    if (!newPrice) continue;
-                    const totalItems = subset.length + 1;
-                    const rawTotal = activeSum + newPrice;
-                    const discTotal = Math.max(0, rawTotal - 1000 * (totalItems - 1));
-                    if (Math.abs(amount - discTotal) <= 1000 || Math.abs(amount - rawTotal) <= 1000) {
-                        detectedMixedCombo = { activeSubset: subset, plat: candPlatObj, plan: pl, price: newPrice };
-                        break;
+
+                // Probar con 1 plataforma nueva o con todas las nuevas mencionadas combinadas
+                for (const candPlatObj of candidateNewPlats) {
+                    const candPlans = candPlatObj.plans && candPlatObj.plans.length > 0
+                        ? candPlatObj.plans
+                        : [{ name: candPlatObj.name, price: candPlatObj.price }];
+                    for (const pl of candPlans) {
+                        const newPrice = pl.price || candPlatObj.price || 0;
+                        if (!newPrice) continue;
+                        const totalItems = subset.length + 1;
+                        const rawTotal = activeSum + newPrice;
+                        const discTotal = Math.max(0, rawTotal - 1000 * (totalItems - 1));
+                        if (Math.abs(amount - discTotal) <= 1000 || Math.abs(amount - rawTotal) <= 1000) {
+                            detectedMixedCombo = {
+                                activeSubset: subset,
+                                newItems: [{ plat: candPlatObj, plan: pl, price: newPrice }]
+                            };
+                            break;
+                        }
                     }
+                    if (detectedMixedCombo) break;
                 }
                 if (detectedMixedCombo) break;
+
+                if (candidateNewPlats.length > 1) {
+                    const multiNewItems = candidateNewPlats.map(cp => {
+                        const pl = (cp.plans && cp.plans.length > 0) ? cp.plans[0] : { name: cp.name, price: cp.price };
+                        return { plat: cp, plan: pl, price: pl.price || cp.price || 0 };
+                    }).filter(x => x.price > 0);
+                    if (multiNewItems.length > 1) {
+                        const newSum = multiNewItems.reduce((s, x) => s + x.price, 0);
+                        const totalItems = subset.length + multiNewItems.length;
+                        const rawTotal = activeSum + newSum;
+                        const discTotal = Math.max(0, rawTotal - 1000 * (totalItems - 1));
+                        if (Math.abs(amount - discTotal) <= 1000 || Math.abs(amount - rawTotal) <= 1000) {
+                            detectedMixedCombo = { activeSubset: subset, newItems: multiNewItems };
+                            break;
+                        }
+                    }
+                }
             }
         }
     }
@@ -143,19 +233,20 @@ async function resolvePaymentCartAndIntent({
     // 2. Si el carrito está vacío, resolver ítems desde cuentas activas de Excel o catálogo
     if (!Array.isArray(stateData.items) || stateData.items.length === 0) {
         if (detectedMixedCombo) {
-            console.log(`[PaymentResolver] 🎯 Carrito mixto explícito detectado para @${userId}: Renovación (${detectedMixedCombo.activeSubset.map(a => a.Streaming).join(', ')}) + Compra (${detectedMixedCombo.plat.name})`);
+            const newPlatNames = detectedMixedCombo.newItems.map(n => n.plat.name).join(', ');
+            console.log(`[PaymentResolver] 🎯 Carrito mixto explícito detectado para @${userId}: Renovación (${detectedMixedCombo.activeSubset.map(a => a.Streaming).join(', ')}) + Compra (${newPlatNames})`);
             stateData.items = [
                 ...detectedMixedCombo.activeSubset.map(acc => ({ ...acc, isRenewal: true, type: 'renewal' })),
-                {
-                    Streaming: detectedMixedCombo.plan.name !== detectedMixedCombo.plat.name
-                        ? `${detectedMixedCombo.plat.name} - ${detectedMixedCombo.plan.name}`
-                        : detectedMixedCombo.plat.name,
-                    platform: detectedMixedCombo.plat,
-                    chosenPlan: detectedMixedCombo.plan,
-                    price: detectedMixedCombo.price,
+                ...detectedMixedCombo.newItems.map(n => ({
+                    Streaming: n.plan.name !== n.plat.name
+                        ? `${n.plat.name} - ${n.plan.name}`
+                        : n.plat.name,
+                    platform: n.plat,
+                    chosenPlan: n.plan,
+                    price: n.price,
                     isRenewal: false,
                     type: 'new_sale'
-                }
+                }))
             ];
             stateData.total = amount;
             stateData.durationMonths = 1;
@@ -249,34 +340,55 @@ async function resolvePaymentCartAndIntent({
         // 2.2 Si aún no se resolvió: compra nueva por plataforma objetivo, carrito mixto o multimensual
         if (!Array.isArray(stateData.items) || stateData.items.length === 0) {
             const targetPlatToUse = candidateTargetPlatform || (check && check.inferredPlatform);
-            if (targetPlatToUse) {
-                const lowerInferred = String(targetPlatToUse).toLowerCase().replace(/[^a-z0-9]/g, '');
-                const matchedPlats = platforms.filter(p => {
-                    const cleanPlat = p.name.toLowerCase().replace(/[^a-z0-9]/g, '');
-                    return lowerInferred.includes(cleanPlat) || cleanPlat.includes(lowerInferred);
-                });
+            const multiPlats = batchMentionedPlatforms.length > 1
+                ? batchMentionedPlatforms
+                : (contextMentionedPlatforms.length > 1 ? contextMentionedPlatforms : []);
+
+            if (multiPlats.length > 1 || targetPlatToUse) {
+                let matchedPlats = [];
+                if (multiPlats.length > 1) {
+                    matchedPlats = multiPlats;
+                } else {
+                    const lowerInferred = String(targetPlatToUse).toLowerCase().replace(/[^a-z0-9]/g, '');
+                    matchedPlats = platforms.filter(p => {
+                        const cleanPlat = p.name.toLowerCase().replace(/[^a-z0-9]/g, '');
+                        return lowerInferred.includes(cleanPlat) || cleanPlat.includes(lowerInferred);
+                    });
+                }
 
                 let catalogPrice = 0;
                 const matchedItems = [];
+                const textToSearchPlans = `${targetPlatToUse || ''} ${batchText || ''} ${String(history || '').slice(-1500)}`.toLowerCase();
+
                 for (const plat of matchedPlats) {
+                    const existingActive = !explicitlyWantsNew ? findMatchingActiveAccount(plat.name, userAccounts) : null;
+                    if (existingActive && multiPlats.length > 1) {
+                        const activeWithPrice = accountsWithPrices.find(ap => ap.id === existingActive.id || ap.rowNumber === existingActive.rowNumber) || existingActive;
+                        const accPrice = activeWithPrice.calculatedPrice || plat.price || 0;
+                        catalogPrice += accPrice;
+                        matchedItems.push({ ...existingActive, price: accPrice, isRenewal: true, type: 'renewal' });
+                        continue;
+                    }
+
                     let price = plat.price || 0;
                     let planName = plat.name;
+                    let chosenPlan = null;
                     if (plat.plans && plat.plans.length > 0) {
-                        const textToSearchPlans = `${targetPlatToUse} ${batchText || ''} ${String(history || '').slice(-1500)}`.toLowerCase();
-                        let specificPlan = plat.plans.find(plan => plan.price === amount);
+                        let specificPlan = matchedPlats.length === 1 ? plat.plans.find(plan => plan.price === amount) : null;
                         if (!specificPlan) {
                             specificPlan = plat.plans.find(plan => {
                                 const cleanPlan = plan.name.toLowerCase().replace(/[^a-z0-9]/g, '');
                                 return cleanPlan.length >= 3 && textToSearchPlans.includes(cleanPlan);
                             });
                         }
-                        if (!specificPlan && amount) {
+                        if (!specificPlan && amount && matchedPlats.length === 1) {
                             const multipleMatches = plat.plans.filter(plan => plan.price > 0 && amount % plan.price === 0 && amount >= plan.price);
                             if (multipleMatches.length > 0) {
                                 specificPlan = multipleMatches.sort((a, b) => b.price - a.price)[0];
                             }
                         }
                         specificPlan = specificPlan || plat.plans[0];
+                        chosenPlan = specificPlan;
                         price = specificPlan.price;
                         planName = `${plat.name} - ${specificPlan.name}`;
                     }
@@ -284,20 +396,23 @@ async function resolvePaymentCartAndIntent({
                     matchedItems.push({
                         Streaming: planName,
                         platform: { name: plat.name, price },
+                        chosenPlan,
                         price,
                         isRenewal: false,
                         type: 'new_sale'
                     });
                 }
 
-                if (matchedItems.length > 1) catalogPrice = Math.max(0, catalogPrice - 1000);
+                if (matchedItems.length > 1) catalogPrice = Math.max(0, catalogPrice - 1000 * (matchedItems.length - 1));
                 stateData.items = matchedItems.length > 0
                     ? matchedItems
                     : [{ Streaming: targetPlatToUse, platform: { name: targetPlatToUse }, price: amount, isRenewal: false, type: 'new_sale' }];
                 stateData.total = amount || catalogPrice;
                 stateData.isAutoFilled = true;
-                stateData.isRenewal = false;
-                stateData.isNewSale = true;
+                const anyRen = stateData.items.some(i => i.isRenewal);
+                stateData.isRenewal = anyRen && stateData.items.every(i => i.isRenewal);
+                stateData.isNewSale = !anyRen;
+                stateData.hasMixedCart = anyRen && !stateData.isRenewal;
             } else if (userAccounts.length === 1 && !isNewRequested) {
                 const singlePrice = accountsWithPrices[0]?.calculatedPrice || 14000;
                 let mixedMatchedPlat = null;

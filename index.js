@@ -9185,10 +9185,27 @@ REGLAS:
 
         // --- INTERCEPTOR GLOBAL DE PAGOS ---
         if (mediaData.length > 0) {
-            // Tomamos la primera imagen para el interceptor de pagos (normalmente el usuario manda el recibo solo)
             const batchText = messages.map(m => m.body).filter(b => b).join('\n');
-            const check = await isPaymentReceipt(mediaData[0], `[TEXTO EN ESTE LOTE: ${batchText}]\n\n${history}`);
-            console.log(`[PAYMENT INTERCEPTOR DEBUG] Result check: isReceipt=${check.isReceipt}, amount=${check.amount}, bank=${check.bank}, platform=${check.inferredPlatform}`);
+            const receiptContext = `[TEXTO EN ESTE LOTE: ${batchText}]\n\n${history}`;
+            const checks = [];
+            for (const img of mediaData) {
+                const singleCheck = await isPaymentReceipt(img, receiptContext);
+                if (singleCheck) checks.push(singleCheck);
+            }
+            const validChecks = checks.filter(c => c.isReceipt);
+            let check = checks[0] || { isReceipt: false, amount: null, bank: null, destinationKey: null, destinationName: null };
+            if (validChecks.length > 0) {
+                const allReceipts = validChecks.flatMap(c => Array.isArray(c.receipts) && c.receipts.length > 0 ? c.receipts : [{ amount: c.amount, bank: c.bank, transactionReference: c.transactionReference, receiptDate: c.receiptDate }]);
+                const totalAmount = validChecks.reduce((sum, c) => sum + (Number(c.amount) || 0), 0);
+                check = {
+                    ...validChecks[0],
+                    isReceipt: true,
+                    amount: totalAmount > 0 ? totalAmount : validChecks[0].amount,
+                    receipts: allReceipts,
+                    inferredPlatform: validChecks.map(c => c.inferredPlatform).find(Boolean) || validChecks[0].inferredPlatform || null
+                };
+            }
+            console.log(`[PAYMENT INTERCEPTOR DEBUG] Result check: isReceipt=${check.isReceipt}, amount=${check.amount}, bank=${check.bank}, platform=${check.inferredPlatform}, receipts=${Array.isArray(check.receipts) ? check.receipts.length : 1}`);
 
             if (!check.isReceipt && cleanBody) {
                 if (await tryHandleVerificationCodeRequest(cleanBody, true)) {
