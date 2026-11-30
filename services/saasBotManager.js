@@ -18,6 +18,8 @@ const tenantQueues = new Map(); // tenantId -> Promise chain
 const humanPausedChats = new Map(); // `${tenantId}:${chatId}` -> { pausedUntil, reason, updatedAt }
 const botSentMessageIds = new Set();
 const processedHumanMsgIds = new Set();
+const recentProgrammaticOutbound = new Map(); // `${tenantId}:${chatId}` -> expiresAt
+const recentOutboundLogDedup = new Map(); // `${tenantId}:${chatId}:${bodyPrefix}` -> expiresAt
 const lidToCanonicalCache = new Map(); // `${tenantId}:${lidJid}` -> `${phone}@c.us`
 const canonicalToReplyJidCache = new Map(); // `${tenantId}:${phone}@c.us` -> original reply JID
 
@@ -26,6 +28,80 @@ function markBotSentMessage(sentMsg) {
   if (!id) return;
   botSentMessageIds.add(id);
   setTimeout(() => botSentMessageIds.delete(id), 60000);
+}
+
+function markProgrammaticOutbound(tenantId, chatId, ttlMs = 15000) {
+  if (!tenantId || !chatId) return;
+  const key = `${Number(tenantId)}:${chatId}`;
+  recentProgrammaticOutbound.set(key, Date.now() + ttlMs);
+}
+
+function isProgrammaticOutboundActive(tenantId, chatId) {
+  const key = `${Number(tenantId)}:${chatId}`;
+  const expiresAt = recentProgrammaticOutbound.get(key);
+  if (!expiresAt) return false;
+  if (Date.now() > expiresAt) {
+    recentProgrammaticOutbound.delete(key);
+    return false;
+  }
+  return true;
+}
+
+function detectExplicitHumanHandoffRequest(text) {
+  const str = String(text || '').trim();
+  if (!str) return false;
+  return (
+    /(prefiero|quiero|necesito|p[aá]same|comun[ií]came|hablar)\s+.*(persona|humano|asesor|agente|alguien real)/i.test(str) ||
+    /atenci[oó]n humana|con un asesor|con una persona/i.test(str)
+  );
+}
+
+function buildRichAudioHistorySummary(pickedAudios = [], mode = 'audio', replyText = '', reason = '') {
+  const parts = [];
+  if (Array.isArray(pickedAudios) && pickedAudios.length > 0) {
+    const ids = pickedAudios.map(a => Number(a.id)).join(', ');
+    const titles = pickedAudios.map(a => a.title).join(' + ');
+    const totalDur = pickedAudios.reduce((acc, a) => acc + (Number(a.duration_sec) || 5), 0);
+    const triggers = pickedAudios
+      .map(a => {
+        const desc = String(a.trigger_description || '').replace(/\s+/g, ' ').trim();
+        return desc ? `${a.title}: ${desc.slice(0, 220)}` : '';
+      })
+      .filter(Boolean)
+      .join(' | ');
+
+    let header = `[Nota de voz enviada - IDs: ${ids} | ${titles} (${totalDur}s)`;
+    if (triggers) header += ` | Contexto/Pregunta del audio: ${triggers}`;
+    header += ']';
+    parts.push(header);
+
+    const sentFollowups = new Set();
+    for (const picked of pickedAudios) {
+      const followup = picked.followup_text ? String(picked.followup_text).trim() : '';
+      if (picked.hasImage || (picked.image_path && fs.existsSync(picked.image_path))) {
+        parts.push(`[Imagen: ${picked.image_filename || 'adjunta'}]`);
+        if (followup) {
+          parts.push(followup);
+          sentFollowups.add(followup);
+        }
+      } else if (followup && !sentFollowups.has(followup)) {
+        parts.push(followup);
+        sentFollowups.add(followup);
+      }
+    }
+
+    const cleanReply = String(replyText || '').trim();
+    if (mode === 'audio_and_text' && cleanReply && !sentFollowups.has(cleanReply)) {
+      parts.push(cleanReply);
+    }
+  } else if (String(replyText || '').trim()) {
+    parts.push(String(replyText).trim());
+  }
+
+  if (reason && parts.length > 0) {
+    parts.push(`[Decisión previa: ${String(reason).trim().slice(0, 180)}]`);
+  }
+  return parts.join('\n');
 }
 
 function markHumanMsgProcessed(msgId) {
@@ -1076,7 +1152,7 @@ async function decideTenantReplyWithAudioLibrary(tenant, activeAudios, history, 
     `\nINSTRUCCIONES DEL DECIDIDOR DE RESPUESTA (OBLIGATORIO):
 Responde ÚNICAMENTE con un JSON válido con este formato exacto:
 {
-  "mode": "audio" | "text" | "audio_and_text",
+  "mode": "audio" | "text" | "audio_and_text" | "handoff",
   "audio_ids": [1, 2],
   "reply_text": "",
   "reason": "Explicación breve en español sencillo (1 frase) de por qué elegiste este audio o respuesta."
@@ -1084,7 +1160,10 @@ Responde ÚNICAMENTE con un JSON válido con este formato exacto:
 Reglas para decidir:
 1. Si la intención del cliente encaja con uno o más audios disponibles (ej. saludo + precios, o explicación + medios de pago), elige "mode": "audio" y pon en "audio_ids" los IDs en el orden lógico en que deben unirse en una sola nota de voz fluida (máximo 4 audios).
 2. Usa "mode": "audio_and_text" solo si además del audio hace falta dejar por escrito un dato puntual (un número de cuenta, un enlace o un valor exacto que esté en la base de conocimiento).
-3. Si ningún audio aplica a lo que preguntó el cliente, usa "mode": "text", deja "audio_ids": [] y redacta en "reply_text" una respuesta humana, natural y breve para WhatsApp.`
+3. Si ningún audio aplica a lo que preguntó el cliente, usa "mode": "text", deja "audio_ids": [] y redacta en "reply_text" una respuesta humana, natural y breve para WhatsApp.
+4. Si el cliente responde de forma breve afirmativa o negativa ("Sí", "Dale", "Sí, porfa", "Claro", "No"), interprétalo como respuesta directa a la pregunta o invitación descrita en la última nota de voz del historial y avanza al siguiente paso del flujo.
+5. No repitas un audio_id que ya fue enviado en el turno inmediatamente anterior del historial, salvo que el cliente vuelva a pedir explícitamente esa misma información.
+6. Si el cliente pide hablar con un asesor humano o el caso debe derivarse a revisión humana sin respuesta automática, usa "mode": "handoff", deja "audio_ids": [] y "reply_text": "".`
   ].filter(Boolean).join('\n\n');
 
   const llmMessages = [
@@ -1093,7 +1172,7 @@ Reglas para decidir:
     { role: 'user', content: incomingText }
   ];
 
-  const raw = await callLlmCompletion(llmMessages, { temperature: 0.35, maxTokens: 1000, jsonMode: true });
+  const raw = await callLlmCompletion(llmMessages, { temperature: 0.2, maxTokens: 1000, jsonMode: true });
   let parsed = safeParseLlmJson(raw);
 
   if (!parsed || typeof parsed !== 'object') {
@@ -1125,6 +1204,14 @@ Reglas para decidir:
     : [];
 
   let mode = parsed.mode;
+  if (mode === 'handoff') {
+    return {
+      mode: 'handoff',
+      pickedAudios: [],
+      replyText: '',
+      reason: String(parsed.reason || 'Derivado a revisión de asesor humano.').trim()
+    };
+  }
   if (pickedIds.length === 0) mode = 'text';
   else if (mode !== 'audio' && mode !== 'audio_and_text') mode = 'audio';
 
@@ -1142,12 +1229,21 @@ Reglas para decidir:
 async function sendHumanVoiceNote(client, chatId, oggBuffer, durationSec = 5) {
   const recMs = Math.min(Math.max(3500, (Number(durationSec) || 5) * 650), 14000) + randomBetween(200, 900);
   const chat = await client.getChatById(chatId).catch(() => null);
-  if (chat) await chat.sendStateRecording().catch(() => {});
-  await sleep(recMs);
-  const media = new MessageMedia('audio/ogg; codecs=opus', oggBuffer.toString('base64'), 'voice.ogg');
-  const sent = await client.sendMessage(chatId, media, { sendAudioAsVoice: true });
-  markBotSentMessage(sent);
-  if (chat) await chat.clearState().catch(() => {});
+  try {
+    if (chat) await chat.sendStateRecording().catch(() => {});
+    await sleep(recMs);
+    const media = new MessageMedia('audio/ogg; codecs=opus', oggBuffer.toString('base64'), 'voice.ogg');
+    let sent;
+    try {
+      sent = await client.sendMessage(chatId, media, { sendAudioAsVoice: true, sendSeen: false });
+    } catch (pttErr) {
+      console.warn(`[SaaS Bot] Falló envío PTT (${pttErr.message}), reintentando como audio estándar...`);
+      sent = await client.sendMessage(chatId, media, { sendAudioAsVoice: false, sendSeen: false });
+    }
+    markBotSentMessage(sent);
+  } finally {
+    if (chat) await chat.clearState().catch(() => {});
+  }
 }
 
 /**
@@ -1157,7 +1253,7 @@ async function sendHumanImage(client, chatId, imagePath, caption = '') {
   if (!imagePath || !fs.existsSync(imagePath)) return false;
   await sleep(randomBetween(1100, 2100));
   const media = MessageMedia.fromFilePath(imagePath);
-  const sent = await client.sendMessage(chatId, media, caption ? { caption } : {});
+  const sent = await client.sendMessage(chatId, media, caption ? { caption, sendSeen: false } : { sendSeen: false });
   markBotSentMessage(sent);
   return true;
 }
@@ -1168,11 +1264,14 @@ async function sendHumanImage(client, chatId, imagePath, caption = '') {
 async function sendHumanText(client, chatId, text) {
   const typeMs = Math.min(Math.max(1500, String(text || '').length * 38), 7500) + randomBetween(200, 700);
   const chat = await client.getChatById(chatId).catch(() => null);
-  if (chat) await chat.sendStateTyping().catch(() => {});
-  await sleep(typeMs);
-  const sent = await client.sendMessage(chatId, text);
-  markBotSentMessage(sent);
-  if (chat) await chat.clearState().catch(() => {});
+  try {
+    if (chat) await chat.sendStateTyping().catch(() => {});
+    await sleep(typeMs);
+    const sent = await client.sendMessage(chatId, text, { sendSeen: false });
+    markBotSentMessage(sent);
+  } finally {
+    if (chat) await chat.clearState().catch(() => {});
+  }
 }
 
 function getTenantSessionDir(tenantId) {
@@ -1216,10 +1315,24 @@ function parseDecisionMeta(raw) {
 
 async function logTenantMessage(tenantId, customerJid, direction, messageType, body, decisionMeta = null) {
   try {
+    const cleanBody = String(body || '').slice(0, 4000);
+    if (direction === 'out') {
+      const dedupKey = `${Number(tenantId)}:${customerJid}:${cleanBody.trim().slice(0, 200)}`;
+      const exp = recentOutboundLogDedup.get(dedupKey);
+      if (exp && Date.now() < exp) {
+        return;
+      }
+      recentOutboundLogDedup.set(dedupKey, Date.now() + 10000);
+      setTimeout(() => {
+        if ((recentOutboundLogDedup.get(dedupKey) || 0) <= Date.now()) {
+          recentOutboundLogDedup.delete(dedupKey);
+        }
+      }, 10500);
+    }
     const metaJson = decisionMeta ? JSON.stringify(decisionMeta).slice(0, 4000) : null;
     await pool.query(
       'INSERT INTO saas_bot_messages_log (tenant_id, customer_jid, direction, message_type, body, decision_meta) VALUES (?, ?, ?, ?, ?, ?)',
-      [tenantId, customerJid, direction, messageType, String(body || '').slice(0, 4000), metaJson]
+      [tenantId, customerJid, direction, messageType, cleanBody, metaJson]
     );
   } catch (err) {
     console.warn(`[SaaS Bot #${tenantId}] Error guardando log:`, err.message);
@@ -1277,6 +1390,13 @@ async function processHumanTenantBatch(tenantId, remoteJid, batchItems) {
     return;
   }
 
+  if (detectExplicitHumanHandoffRequest(aiIncomingText)) {
+    const pauseMins = tenant.human_pause_minutes !== undefined ? Number(tenant.human_pause_minutes) : 30;
+    setChatPauseState(tenantId, remoteJid, pauseMins > 0 ? pauseMins : 30, 'handoff');
+    console.log(`[SaaS Bot #${tenantId}] 🤝 Solicitud explícita de asesor humano en ${remoteJid} — chat pausado.`);
+    return;
+  }
+
   // Pausa humana antes de marcar mensajes como leídos en WhatsApp Web
   await sleep(randomBetween(1200, 2800));
   const chat = await sess.client.getChatById(sendTargetJid).catch(() => sess.client.getChatById(remoteJid).catch(() => null));
@@ -1315,6 +1435,7 @@ async function processHumanTenantBatch(tenantId, remoteJid, batchItems) {
     };
 
     if ((decision.mode === 'audio' || decision.mode === 'audio_and_text') && decision.pickedAudios.length > 0) {
+      let audioFailed = false;
       try {
         const audioPaths = decision.pickedAudios.map(a => a.file_path);
         const built = await elevenLabsService.buildFreshWhatsAppVoiceNoteFromFiles(audioPaths, { pauseMs: 350 });
@@ -1322,42 +1443,45 @@ async function processHumanTenantBatch(tenantId, remoteJid, batchItems) {
         const titles = decision.pickedAudios.map(a => a.title).join(' + ');
         sentType = 'audio';
         logSummary = `[Nota de voz: ${titles} (${built.durationSec}s)]`;
+      } catch (audioErr) {
+        audioFailed = true;
+        console.warn(`[SaaS Bot #${tenantId}] Error armando/enviando nota de voz de biblioteca:`, audioErr.message);
+      }
 
-        const sentFollowups = new Set();
-        for (const picked of decision.pickedAudios) {
-          const cleanFollowup = picked.followup_text ? String(picked.followup_text).trim() : '';
-          if (picked.image_path && fs.existsSync(picked.image_path)) {
-            await sendHumanImage(sess.client, sendTargetJid, picked.image_path, cleanFollowup);
-            sentType = 'flow';
-            logSummary += `\n[Imagen: ${picked.image_filename || 'adjunta'}]`;
-            if (cleanFollowup) {
-              logSummary += `\n${cleanFollowup}`;
-              sentFollowups.add(cleanFollowup);
-            }
-          } else if (cleanFollowup && !sentFollowups.has(cleanFollowup)) {
-            await sleep(randomBetween(900, 1800));
-            await sendHumanText(sess.client, sendTargetJid, cleanFollowup);
-            sentType = 'audio+text';
+      const sentFollowups = new Set();
+      for (const picked of decision.pickedAudios) {
+        const cleanFollowup = picked.followup_text ? String(picked.followup_text).trim() : '';
+        if (picked.image_path && fs.existsSync(picked.image_path)) {
+          await sendHumanImage(sess.client, sendTargetJid, picked.image_path, cleanFollowup).catch(imgErr => {
+            console.warn(`[SaaS Bot #${tenantId}] Error enviando imagen:`, imgErr.message);
+          });
+          sentType = 'flow';
+          logSummary += `${logSummary ? '\n' : ''}[Imagen: ${picked.image_filename || 'adjunta'}]`;
+          if (cleanFollowup) {
             logSummary += `\n${cleanFollowup}`;
             sentFollowups.add(cleanFollowup);
           }
-        }
-
-        if (decision.mode === 'audio_and_text' && decision.replyText && !sentFollowups.has(decision.replyText.trim())) {
-          await sleep(randomBetween(1000, 2200));
-          await sendHumanText(sess.client, sendTargetJid, decision.replyText);
-          sentType = sentType === 'flow' ? 'flow' : 'audio+text';
-          logSummary += `\n${decision.replyText}`;
-        }
-      } catch (audioErr) {
-        console.warn(`[SaaS Bot #${tenantId}] Error armando nota de voz de biblioteca:`, audioErr.message);
-        if (decision.replyText) {
-          await sendHumanText(sess.client, sendTargetJid, decision.replyText);
-          logSummary = decision.replyText;
-        } else {
-          return;
+        } else if (cleanFollowup && !sentFollowups.has(cleanFollowup)) {
+          await sleep(randomBetween(900, 1800));
+          await sendHumanText(sess.client, sendTargetJid, cleanFollowup);
+          sentType = audioFailed ? 'text' : 'audio+text';
+          logSummary += `${logSummary ? '\n' : ''}${cleanFollowup}`;
+          sentFollowups.add(cleanFollowup);
         }
       }
+
+      if ((decision.mode === 'audio_and_text' || audioFailed) && decision.replyText && !sentFollowups.has(decision.replyText.trim())) {
+        await sleep(randomBetween(1000, 2200));
+        await sendHumanText(sess.client, sendTargetJid, decision.replyText);
+        sentType = audioFailed ? 'text' : (sentType === 'flow' ? 'flow' : 'audio+text');
+        logSummary += `${logSummary ? '\n' : ''}${decision.replyText}`;
+      }
+
+      if (!logSummary) {
+        return;
+      }
+    } else if (decision.mode === 'handoff') {
+      return;
     } else if (decision.replyText) {
       await sendHumanText(sess.client, sendTargetJid, decision.replyText);
       logSummary = decision.replyText;
@@ -1365,8 +1489,9 @@ async function processHumanTenantBatch(tenantId, remoteJid, batchItems) {
       return;
     }
 
+    const richHistoryContent = buildRichAudioHistorySummary(decision.pickedAudios, decision.mode, decision.replyText, decision.reason) || logSummary;
     history.push({ role: 'user', content: aiIncomingText });
-    history.push({ role: 'assistant', content: logSummary });
+    history.push({ role: 'assistant', content: richHistoryContent });
     chatHistories.set(histKey, history.slice(-12));
   } else {
     // Flujo clásico (texto o ElevenLabs TTS) si el cliente no ha subido audios pregrabados
@@ -1850,6 +1975,9 @@ async function startTenantSession(tenantId, options = {}) {
         }
 
         const targetChat = await resolveCanonicalChatJid(id, client, rawTargetChat, msg).catch(() => rawTargetChat);
+        if (isProgrammaticOutboundActive(id, targetChat) || isProgrammaticOutboundActive(id, rawTargetChat)) {
+          return;
+        }
 
         const tenant = await getTenantById(id).catch(() => null);
         const pauseMins = tenant && tenant.human_pause_minutes !== undefined ? Number(tenant.human_pause_minutes) : 30;
@@ -2078,6 +2206,12 @@ async function sendManualFlowToChat(tenantId, chatId, { audioIds = [], text = ''
   let logSummary = '';
   let msgType = 'human';
 
+  markProgrammaticOutbound(id, chatId, 25000);
+  const replyJid = canonicalToReplyJidCache.get(`${id}:${chatId}`) || chatId;
+  if (replyJid !== chatId) {
+    markProgrammaticOutbound(id, replyJid, 25000);
+  }
+
   if (cleanIds.length > 0) {
     const [rows] = await pool.query(
       `SELECT id, title, file_path, image_path, image_filename, followup_text
@@ -2095,7 +2229,7 @@ async function sendManualFlowToChat(tenantId, chatId, { audioIds = [], text = ''
       ordered.map(r => r.file_path),
       { pauseMs: 350 }
     );
-    await sendHumanVoiceNote(mem.client, chatId, built.oggBuffer, built.durationSec);
+    await sendHumanVoiceNote(mem.client, replyJid, built.oggBuffer, built.durationSec);
     logSummary = `[Envío rápido: ${ordered.map(r => r.title).join(' + ')} (${built.durationSec}s)]`;
     msgType = 'manual_flow';
 
@@ -2103,7 +2237,7 @@ async function sendManualFlowToChat(tenantId, chatId, { audioIds = [], text = ''
     for (const item of ordered) {
       const followup = item.followup_text ? String(item.followup_text).trim() : '';
       if (item.image_path && fs.existsSync(item.image_path)) {
-        await sendHumanImage(mem.client, chatId, item.image_path, followup);
+        await sendHumanImage(mem.client, replyJid, item.image_path, followup);
         logSummary += `\n[Imagen: ${item.image_filename || 'adjunta'}]`;
         if (followup) {
           logSummary += `\n${followup}`;
@@ -2111,7 +2245,7 @@ async function sendManualFlowToChat(tenantId, chatId, { audioIds = [], text = ''
         }
       } else if (followup && !sentFollowups.has(followup)) {
         await sleep(randomBetween(900, 1700));
-        await sendHumanText(mem.client, chatId, followup);
+        await sendHumanText(mem.client, replyJid, followup);
         logSummary += `\n${followup}`;
         sentFollowups.add(followup);
       }
@@ -2120,7 +2254,7 @@ async function sendManualFlowToChat(tenantId, chatId, { audioIds = [], text = ''
 
   if (cleanText) {
     if (cleanIds.length > 0) await sleep(randomBetween(800, 1500));
-    await sendHumanText(mem.client, chatId, cleanText);
+    await sendHumanText(mem.client, replyJid, cleanText);
     logSummary = logSummary ? `${logSummary}\n${cleanText}` : cleanText;
   }
 
@@ -2500,6 +2634,8 @@ async function simulateTenantChatTurn(tenantId, { messages = [], history = [], h
   }
   const incomingText = cleanMessages.join('\n');
 
+  const debugTimeContext = getColombiaDateTimeContext();
+
   if (humanPaused) {
     return {
       pausedByHuman: true,
@@ -2508,7 +2644,22 @@ async function simulateTenantChatTurn(tenantId, { messages = [], history = [], h
       pickedAudios: [],
       replyText: '',
       reason: `Chat en control manual (${tenant.human_pause_minutes ?? 30} min): el bot permanece en silencio mientras el asesor atiende.`,
-      assistantHistorySummary: ''
+      assistantHistorySummary: '',
+      debugTimeContext
+    };
+  }
+
+  if (detectExplicitHumanHandoffRequest(incomingText)) {
+    return {
+      pausedByHuman: false,
+      silentHandoff: true,
+      mode: 'handoff',
+      incomingText,
+      pickedAudios: [],
+      replyText: '',
+      reason: 'El cliente solicitó atención con un asesor humano; el bot guarda silencio y deriva el chat.',
+      assistantHistorySummary: '',
+      debugTimeContext
     };
   }
 
@@ -2540,6 +2691,7 @@ async function simulateTenantChatTurn(tenantId, { messages = [], history = [], h
     const pickedAudios = decision.pickedAudios.map(a => ({
       id: Number(a.id),
       title: a.title,
+      trigger_description: a.trigger_description || '',
       duration_sec: Number(a.duration_sec || 5),
       hasImage: Boolean(a.image_path && fs.existsSync(a.image_path)),
       image_filename: a.image_filename || null,
@@ -2547,33 +2699,11 @@ async function simulateTenantChatTurn(tenantId, { messages = [], history = [], h
     }));
 
     const cleanReply = String(decision.replyText || '').trim();
-    const silentHandoff = pickedAudios.length === 0 && !cleanReply;
+    const silentHandoff = decision.mode === 'handoff' || (pickedAudios.length === 0 && !cleanReply);
 
     let assistantHistorySummary = '';
     if (!silentHandoff) {
-      if ((decision.mode === 'audio' || decision.mode === 'audio_and_text') && pickedAudios.length > 0) {
-        const titles = pickedAudios.map(a => a.title).join(' + ');
-        const totalDur = pickedAudios.reduce((acc, a) => acc + (Number(a.duration_sec) || 5), 0);
-        assistantHistorySummary = `[Nota de voz: ${titles} (${totalDur}s)]`;
-        const sentFollowups = new Set();
-        for (const picked of pickedAudios) {
-          if (picked.hasImage) {
-            assistantHistorySummary += `\n[Imagen: ${picked.image_filename || 'adjunta'}]`;
-            if (picked.followup_text) {
-              assistantHistorySummary += `\n${picked.followup_text}`;
-              sentFollowups.add(picked.followup_text);
-            }
-          } else if (picked.followup_text && !sentFollowups.has(picked.followup_text)) {
-            assistantHistorySummary += `\n${picked.followup_text}`;
-            sentFollowups.add(picked.followup_text);
-          }
-        }
-        if (decision.mode === 'audio_and_text' && cleanReply && !sentFollowups.has(cleanReply)) {
-          assistantHistorySummary += `\n${cleanReply}`;
-        }
-      } else if (cleanReply) {
-        assistantHistorySummary = cleanReply;
-      }
+      assistantHistorySummary = buildRichAudioHistorySummary(pickedAudios, decision.mode, cleanReply, decision.reason);
     }
 
     return {
@@ -2581,17 +2711,18 @@ async function simulateTenantChatTurn(tenantId, { messages = [], history = [], h
       silentHandoff,
       mode: silentHandoff ? 'handoff' : decision.mode,
       incomingText,
-      pickedAudios,
+      pickedAudios: pickedAudios.map(({ trigger_description, ...rest }) => rest),
       replyText: cleanReply,
       reason: decision.reason || (silentHandoff ? 'Consulta reservada para asesor humano (el bot guardó silencio; no cuenta como mensaje enviado).' : ''),
-      assistantHistorySummary
+      assistantHistorySummary,
+      debugTimeContext
     };
   }
 
   const systemInstruction = [
     tenant.system_prompt || `Eres el asistente virtual oficial de ${tenant.business_name}.`,
     `Tono de atención: ${tenant.bot_tone || 'amigable'}.`,
-    getColombiaDateTimeContext(),
+    debugTimeContext,
     tenant.business_description ? `Descripción del negocio: ${tenant.business_description}` : '',
     tenant.knowledge_base ? `BASE DE CONOCIMIENTO:\n${tenant.knowledge_base}` : '',
     liveDataContext || '',
@@ -2620,7 +2751,8 @@ async function simulateTenantChatTurn(tenantId, { messages = [], history = [], h
     reason: silentHandoff
       ? 'Consulta reservada para asesor humano (el bot guardó silencio; no cuenta como mensaje enviado).'
       : 'Respuesta en texto generada con tus instrucciones (sin audios activos).',
-    assistantHistorySummary: trimmedReply
+    assistantHistorySummary: trimmedReply,
+    debugTimeContext
   };
 }
 
@@ -2860,6 +2992,8 @@ module.exports = {
   getChatPauseState,
   setChatPauseState,
   resolveStoredChatLid,
+  detectExplicitHumanHandoffRequest,
+  buildRichAudioHistorySummary,
   autoRestoreSavedSessions,
   getCurrentMonthKey,
   parseDecisionMeta,
