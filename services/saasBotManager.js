@@ -61,7 +61,8 @@ function buildRichAudioHistorySummary(pickedAudios = [], mode = 'audio', replyTe
   if (Array.isArray(pickedAudios) && pickedAudios.length > 0) {
     const ids = pickedAudios.map(a => Number(a.id)).join(', ');
     const titles = pickedAudios.map(a => a.title).join(' + ');
-    const totalDur = pickedAudios.reduce((acc, a) => acc + (Number(a.duration_sec) || 5), 0);
+    const audioItems = pickedAudios.filter(a => a.hasAudio !== false && (!('file_path' in a) || Boolean(a.file_path && fs.existsSync(a.file_path))));
+    const totalDur = audioItems.reduce((acc, a) => acc + (Number(a.duration_sec) || 5), 0);
     const triggers = pickedAudios
       .map(a => {
         const desc = String(a.trigger_description || '').replace(/\s+/g, ' ').trim();
@@ -70,8 +71,10 @@ function buildRichAudioHistorySummary(pickedAudios = [], mode = 'audio', replyTe
       .filter(Boolean)
       .join(' | ');
 
-    let header = `[Nota de voz enviada - IDs: ${ids} | ${titles} (${totalDur}s)`;
-    if (triggers) header += ` | Contexto/Pregunta del audio: ${triggers}`;
+    let header = audioItems.length > 0
+      ? `[Nota de voz enviada - IDs: ${ids} | ${titles} (${totalDur}s)`
+      : `[Flujo de respuesta enviado - IDs: ${ids} | ${titles}`;
+    if (triggers) header += ` | Contexto/Pregunta: ${triggers}`;
     header += ']';
     parts.push(header);
 
@@ -970,6 +973,7 @@ function sanitizeTenant(tenant) {
     ...rest,
     dashboard_prefs: parseDashboardPrefs(dashboard_prefs),
     enabled_modules: parseEnabledModules(enabled_modules),
+    billingBreakdown: getTenantBillingBreakdown(tenant),
     has_elevenlabs_key: Boolean(elevenlabs_api_key && String(elevenlabs_api_key).trim()),
     elevenlabs_api_key_masked: elevenlabs_api_key
       ? `${String(elevenlabs_api_key).slice(0, 6)}...${String(elevenlabs_api_key).slice(-4)}`
@@ -1452,16 +1456,24 @@ async function processHumanTenantBatch(tenantId, remoteJid, batchItems) {
     if ((decision.mode === 'audio' || decision.mode === 'audio_and_text') && decision.pickedAudios.length > 0) {
       markAutoSending();
       let audioFailed = false;
-      try {
-        const audioPaths = decision.pickedAudios.map(a => a.file_path);
-        const built = await elevenLabsService.buildFreshWhatsAppVoiceNoteFromFiles(audioPaths, { pauseMs: 350 });
-        await sendHumanVoiceNote(sess.client, sendTargetJid, built.oggBuffer, built.durationSec);
-        const titles = decision.pickedAudios.map(a => a.title).join(' + ');
-        sentType = 'audio';
-        logSummary = `[Nota de voz: ${titles} (${built.durationSec}s)]`;
-      } catch (audioErr) {
-        audioFailed = true;
-        console.warn(`[SaaS Bot #${tenantId}] Error armando/enviando nota de voz de biblioteca:`, audioErr.message);
+      const validAudioPaths = decision.pickedAudios
+        .map(a => a.file_path)
+        .filter(p => p && fs.existsSync(p));
+
+      if (validAudioPaths.length > 0) {
+        try {
+          const built = await elevenLabsService.buildFreshWhatsAppVoiceNoteFromFiles(validAudioPaths, { pauseMs: 350 });
+          await sendHumanVoiceNote(sess.client, sendTargetJid, built.oggBuffer, built.durationSec);
+          const titles = decision.pickedAudios
+            .filter(a => a.file_path && fs.existsSync(a.file_path))
+            .map(a => a.title)
+            .join(' + ');
+          sentType = 'audio';
+          logSummary = `[Nota de voz: ${titles} (${built.durationSec}s)]`;
+        } catch (audioErr) {
+          audioFailed = true;
+          console.warn(`[SaaS Bot #${tenantId}] Error armando/enviando nota de voz de biblioteca:`, audioErr.message);
+        }
       }
 
       const sentFollowups = new Set();
@@ -2243,16 +2255,21 @@ async function sendManualFlowToChat(tenantId, chatId, { audioIds = [], text = ''
       throw new Error('Audio o flujo no encontrado.');
     }
 
-    const built = await elevenLabsService.buildFreshWhatsAppVoiceNoteFromFiles(
-      ordered.map(r => r.file_path),
-      { pauseMs: 350 }
-    );
-    try {
-      await sendHumanVoiceNote(mem.client, replyJid, built.oggBuffer, built.durationSec);
-    } catch (voiceErr) {
-      throw new Error(`No se pudo entregar la nota de voz por WhatsApp (${voiceErr.message}).`);
+    const validAudioPaths = ordered.map(r => r.file_path).filter(p => p && fs.existsSync(p));
+    if (validAudioPaths.length > 0) {
+      const built = await elevenLabsService.buildFreshWhatsAppVoiceNoteFromFiles(
+        validAudioPaths,
+        { pauseMs: 350 }
+      );
+      try {
+        await sendHumanVoiceNote(mem.client, replyJid, built.oggBuffer, built.durationSec);
+      } catch (voiceErr) {
+        throw new Error(`No se pudo entregar la nota de voz por WhatsApp (${voiceErr.message}).`);
+      }
+      logSummary = `[Envío rápido: ${ordered.map(r => r.title).join(' + ')} (${built.durationSec}s)]`;
+    } else {
+      logSummary = `[Envío rápido: ${ordered.map(r => r.title).join(' + ')}]`;
     }
-    logSummary = `[Envío rápido: ${ordered.map(r => r.title).join(' + ')} (${built.durationSec}s)]`;
     msgType = 'manual_flow';
 
     const sentFollowups = new Set();
@@ -2714,7 +2731,8 @@ async function simulateTenantChatTurn(tenantId, { messages = [], history = [], h
       id: Number(a.id),
       title: a.title,
       trigger_description: a.trigger_description || '',
-      duration_sec: Number(a.duration_sec || 5),
+      hasAudio: Boolean(a.file_path && fs.existsSync(a.file_path)),
+      duration_sec: a.file_path && fs.existsSync(a.file_path) ? Number(a.duration_sec || 5) : 0,
       hasImage: Boolean(a.image_path && fs.existsSync(a.image_path)),
       image_filename: a.image_filename || null,
       followup_text: a.followup_text ? String(a.followup_text).trim() : ''
@@ -2780,7 +2798,15 @@ async function simulateTenantChatTurn(tenantId, { messages = [], history = [], h
 
 const saasBillingLastReminderDate = new Map();
 
-function calculateTenantMonthlyTotal(tenant) {
+const SAAS_ADDON_CATALOG = {
+  crm_sheets: { key: 'crm_sheets', label: 'Datos & Sheets en Vivo', price: 25000 },
+  voice_stt: { key: 'voice_stt', label: 'Transcripción de Audios Entrantes (STT)', price: 15000 },
+  lead_crm: { key: 'lead_crm', label: 'Calificación de Leads IA (CRM)', price: 20000 },
+  scheduled_followups: { key: 'scheduled_followups', label: 'Seguimientos Programados por Chat', price: 20000 },
+  custom_debounce: { key: 'custom_debounce', label: 'Ventana de Agrupación Configurable (30s)', price: 10000 }
+};
+
+function getTenantBillingBreakdown(tenant) {
   const plan = String(tenant?.plan_name || '').toLowerCase();
   let base = Number(tenant?.amount_paid || 0);
   if (!base || base <= 0) {
@@ -2788,38 +2814,103 @@ function calculateTenantMonthlyTotal(tenant) {
     else if (plan.includes('starter') || plan.includes('10')) base = 10000;
     else base = 30000;
   }
-  const modules = parseEnabledModules(tenant?.enabled_modules);
+
   let includedSlots = 0;
   if (plan.includes('scale') || plan.includes('60')) includedSlots = 3;
   else if (plan.includes('pro') || plan.includes('básico') || plan.includes('basico') || plan.includes('30') || plan.includes('retailer')) includedSlots = 1;
 
-  const extraModules = Math.max(0, modules.length - includedSlots);
-  const addonCost = extraModules * 25000;
-  return base + addonCost;
+  const rawModules = parseEnabledModules(tenant?.enabled_modules);
+  // Garantizar que crm_sheets ocupe primero el cupo incluido si está activo
+  const orderedModules = [
+    ...rawModules.filter(m => m === 'crm_sheets'),
+    ...rawModules.filter(m => m !== 'crm_sheets')
+  ];
+
+  const items = orderedModules.map((modKey, idx) => {
+    const entry = SAAS_ADDON_CATALOG[modKey] || { key: modKey, label: modKey, price: 25000 };
+    const included = idx < includedSlots;
+    return {
+      key: entry.key,
+      label: entry.label,
+      unitPrice: entry.price,
+      included,
+      charge: included ? 0 : entry.price
+    };
+  });
+
+  const addonCost = items.reduce((acc, it) => acc + it.charge, 0);
+  return {
+    planName: tenant?.plan_name || 'Plan Básico 30K',
+    basePrice: base,
+    includedSlots,
+    modules: items,
+    addonCost,
+    totalMonthly: base + addonCost
+  };
+}
+
+function calculateTenantMonthlyTotal(tenant) {
+  return getTenantBillingBreakdown(tenant).totalMonthly;
 }
 
 function formatBotBillingMessage(tenant, daysLeft) {
-  const totalMonthly = calculateTenantMonthlyTotal(tenant);
+  const breakdown = getTenantBillingBreakdown(tenant);
+  const totalMonthly = breakdown.totalMonthly;
   const expStr = tenant.expires_at
     ? new Date(tenant.expires_at).toLocaleDateString('es-CO', { day: '2-digit', month: 'short', year: 'numeric' })
     : 'hoy';
   const statusLine = daysLeft > 0
-    ? `tu plan *${tenant.plan_name || 'Bot Studio'}* vence en *${daysLeft} día(s)* (${expStr}).`
+    ? `tu plan *${breakdown.planName}* vence en *${daysLeft} día(s)* (${expStr}).`
     : daysLeft === 0
-      ? `tu plan *${tenant.plan_name || 'Bot Studio'}* vence *hoy* (${expStr}).`
-      : `tu plan *${tenant.plan_name || 'Bot Studio'}* venció el *${expStr}*.`;
+      ? `tu plan *${breakdown.planName}* vence *hoy* (${expStr}).`
+      : `tu plan *${breakdown.planName}* venció el *${expStr}*.`;
 
-  const modules = parseEnabledModules(tenant.enabled_modules);
-  const modText = modules.length > 0 ? `\n🧩 *Módulos activos:* ${modules.join(', ')}` : '';
+  const breakdownLines = [
+    `• ${breakdown.planName}: $${breakdown.basePrice.toLocaleString('es-CO')} COP`
+  ];
+  for (const mod of breakdown.modules) {
+    if (mod.included) {
+      breakdownLines.push(`• ${mod.label}: Incluido ($0)`);
+    } else {
+      breakdownLines.push(`• ${mod.label}: +$${mod.charge.toLocaleString('es-CO')} COP`);
+    }
+  }
 
   return (
     `🤖 *Aviso de Renovación — Sheerit Bot Studio*\n\n` +
-    `Hola ${tenant.owner_name || tenant.business_name}! 👋 Te recordamos que ${statusLine}${modText}\n\n` +
+    `Hola ${tenant.owner_name || tenant.business_name}! 👋 Te recordamos que ${statusLine}\n\n` +
+    `📦 *Desglose de tu factura mensual:*\n${breakdownLines.join('\n')}\n\n` +
     `💰 *Total a transferir:* $${totalMonthly.toLocaleString('es-CO')} COP\n` +
     `🔑 *Llave Bre-V (Nequi / Daviplata / Bancos):* \`0087387259\`\n` +
     `🏦 *Bancolombia Ahorros:* \`46772753713\` (CC: \`1032936324\`)\n\n` +
     `Envíanos el comprobante por aquí para renovar tus 30 días de inmediato sin interrumpir tu bot de WhatsApp. 🙌`
   );
+}
+
+async function resetTenantChatContext(tenantId, chatId) {
+  const id = Number(tenantId);
+  const cleanChatId = String(chatId || '').trim();
+  if (!id || !cleanChatId) throw new Error('Chat inválido para reiniciar.');
+
+  const variants = new Set([cleanChatId]);
+  const replyJid = canonicalToReplyJidCache.get(`${id}:${cleanChatId}`);
+  if (replyJid) variants.add(replyJid);
+
+  for (const jid of variants) {
+    const key = `${id}:${jid}`;
+    chatHistories.delete(key);
+    humanPausedChats.delete(key);
+    const batch = incomingBatches.get(key);
+    if (batch?.timer) clearTimeout(batch.timer);
+    incomingBatches.delete(key);
+  }
+
+  await pool.query(
+    'DELETE FROM saas_bot_messages_log WHERE tenant_id = ? AND customer_jid = ?',
+    [id, cleanChatId]
+  );
+
+  return { reset: true, chatId: cleanChatId };
 }
 
 async function runSaasBillingCheck(waClient = null) {
@@ -3025,6 +3116,9 @@ module.exports = {
   revertTenantImprovement,
   handleEscalateCoreCommand,
   calculateTenantMonthlyTotal,
+  getTenantBillingBreakdown,
+  SAAS_ADDON_CATALOG,
+  resetTenantChatContext,
   formatBotBillingMessage,
   runSaasBillingCheck,
   createSaasBugTicket,

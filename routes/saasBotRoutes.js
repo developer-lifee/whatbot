@@ -810,7 +810,9 @@ function registerSaasBotRoutes(app, routeContext = {}) {
       await saasBotManager.ensureSaasBotTables();
       const [rows] = await pool.query(
         `SELECT id, tenant_id, title, trigger_description, original_filename,
-                image_filename, followup_text, (image_path IS NOT NULL AND image_path <> '') AS has_image,
+                image_filename, followup_text,
+                (file_path IS NOT NULL AND file_path <> '') AS has_audio,
+                (image_path IS NOT NULL AND image_path <> '') AS has_image,
                 duration_sec, is_active, created_at
          FROM saas_bot_audios
          WHERE tenant_id = ?
@@ -830,21 +832,27 @@ function registerSaasBotRoutes(app, routeContext = {}) {
     const tmpImage = imageFile ? imageFile.path : null;
     try {
       await saasBotManager.ensureSaasBotTables();
-      if (!audioFile) {
-        return res.status(400).json({ success: false, message: 'Debes adjuntar un archivo de audio.' });
-      }
       const title = String(req.body?.title || '').trim();
       const triggerDesc = String(req.body?.trigger_description || '').trim();
       const followupText = String(req.body?.followup_text || '').trim() || null;
       if (!title || !triggerDesc) {
-        return res.status(400).json({ success: false, message: 'Indica el título del audio y cuándo debe enviarlo el bot.' });
+        return res.status(400).json({ success: false, message: 'Indica el título del flujo y cuándo debe enviarlo el bot.' });
+      }
+      if (!audioFile && !followupText && !imageFile) {
+        return res.status(400).json({ success: false, message: 'Adjunta un audio, una imagen o escribe un texto para guardar el flujo.' });
       }
 
       const tenantDir = path.join(AUDIO_UPLOADS_ROOT, `tenant_${req.tenantId}`);
       fs.mkdirSync(tenantDir, { recursive: true });
-      const finalPath = path.join(tenantDir, `${Date.now()}_${crypto.randomBytes(4).toString('hex')}.mp3`);
 
-      const durationSec = await elevenLabsService.normalizeUploadedAudioToMp3(tmpAudio, finalPath);
+      let finalPath = '';
+      let originalAudioName = null;
+      let durationSec = 0;
+      if (audioFile && tmpAudio) {
+        finalPath = path.join(tenantDir, `${Date.now()}_${crypto.randomBytes(4).toString('hex')}.mp3`);
+        durationSec = await elevenLabsService.normalizeUploadedAudioToMp3(tmpAudio, finalPath);
+        originalAudioName = audioFile.originalname || 'audio.mp3';
+      }
 
       let finalImagePath = null;
       let originalImageName = null;
@@ -859,12 +867,14 @@ function registerSaasBotRoutes(app, routeContext = {}) {
         `INSERT INTO saas_bot_audios
          (tenant_id, title, trigger_description, file_path, original_filename, image_path, image_filename, followup_text, duration_sec, is_active)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
-        [req.tenantId, title, triggerDesc, finalPath, audioFile.originalname || 'audio.mp3', finalImagePath, originalImageName, followupText, durationSec]
+        [req.tenantId, title, triggerDesc, finalPath, originalAudioName, finalImagePath, originalImageName, followupText, durationSec]
       );
 
       const [[created]] = await pool.query(
         `SELECT id, tenant_id, title, trigger_description, original_filename,
-                image_filename, followup_text, (image_path IS NOT NULL AND image_path <> '') AS has_image,
+                image_filename, followup_text,
+                (file_path IS NOT NULL AND file_path <> '') AS has_audio,
+                (image_path IS NOT NULL AND image_path <> '') AS has_image,
                 duration_sec, is_active, created_at
          FROM saas_bot_audios WHERE id = ?`,
         [ins.insertId]
@@ -1160,6 +1170,16 @@ function registerSaasBotRoutes(app, routeContext = {}) {
     }
   });
 
+  app.post('/api/saas-bot/chats/:chatId/reset', requireSaasTenant, async (req, res) => {
+    try {
+      const chatId = decodeURIComponent(String(req.params.chatId || ''));
+      const result = await saasBotManager.resetTenantChatContext(req.tenantId, chatId);
+      res.json({ success: true, ...result });
+    } catch (err) {
+      res.status(400).json({ success: false, message: err.message });
+    }
+  });
+
   app.post('/api/saas-bot/chats/:chatId/send-manual', requireSaasTenant, express.json(), async (req, res) => {
     try {
       const chatId = decodeURIComponent(String(req.params.chatId || ''));
@@ -1260,6 +1280,7 @@ function registerSaasBotRoutes(app, routeContext = {}) {
       const [rows] = await pool.query('SELECT * FROM saas_bot_tenants ORDER BY id DESC');
       res.json({
         success: true,
+        addonCatalog: Object.values(saasBotManager.SAAS_ADDON_CATALOG),
         tenants: rows.map(r => ({
           ...saasBotManager.sanitizeTenant(r),
           liveSession: saasBotManager.getTenantSessionState(r.id)
@@ -1274,9 +1295,16 @@ function registerSaasBotRoutes(app, routeContext = {}) {
     try {
       const pwd = req.headers['x-admin-password'] || req.body?.password || req.query.password;
       if (pwd !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
+      const tenantId = Number(req.params.id);
       const modules = Array.isArray(req.body?.modules) ? req.body.modules : [];
-      const enabled_modules = await saasBotManager.setTenantEnabledModules(Number(req.params.id), modules);
-      res.json({ success: true, tenantId: Number(req.params.id), enabled_modules });
+      const enabled_modules = await saasBotManager.setTenantEnabledModules(tenantId, modules);
+      const updated = await saasBotManager.getTenantById(tenantId);
+      res.json({
+        success: true,
+        tenantId,
+        enabled_modules,
+        billingBreakdown: updated ? saasBotManager.getTenantBillingBreakdown(updated) : null
+      });
     } catch (err) {
       res.status(400).json({ success: false, message: err.message });
     }

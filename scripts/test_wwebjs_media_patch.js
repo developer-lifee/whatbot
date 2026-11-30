@@ -204,7 +204,25 @@ async function runTests() {
         'Te entiendo. El pago es contraentrega.',
         'Cliente pregunta ubicación'
     );
-    assert(hist.includes('IDs: 27') && hist.includes('Contexto/Pregunta del audio:'));
+    assert(hist.includes('IDs: 27') && hist.includes('Contexto/Pregunta:'));
+    const textOnlyHist = mgr.buildRichAudioHistorySummary(
+        [{ id: 50, title: 'Lista precios', hasAudio: false, trigger_description: 'Enviar precios', followup_text: 'Tarro x1: $89.900' }],
+        'audio',
+        '',
+        'Flujo de texto'
+    );
+    assert(textOnlyHist.includes('Flujo de respuesta enviado') && textOnlyHist.includes('Tarro x1: $89.900'));
+
+    const b1 = mgr.getTenantBillingBreakdown({ plan_name: 'Plan Básico 30K', amount_paid: 30000, enabled_modules: JSON.stringify(['crm_sheets']) });
+    assert.strictEqual(b1.totalMonthly, 30000);
+    const b2 = mgr.getTenantBillingBreakdown({ plan_name: 'Plan Básico 30K', amount_paid: 30000, enabled_modules: JSON.stringify(['voice_stt', 'crm_sheets', 'scheduled_followups']) });
+    assert.strictEqual(b2.totalMonthly, 65000);
+    assert.strictEqual(b2.modules[0].key, 'crm_sheets');
+    assert.strictEqual(b2.modules[0].included, true);
+    const billMsg = mgr.formatBotBillingMessage({ owner_name: 'Johann', business_name: 'Kromex', plan_name: 'Plan Básico 30K', amount_paid: 30000, enabled_modules: JSON.stringify(['voice_stt', 'crm_sheets', 'scheduled_followups']) }, 2);
+    assert(billMsg.includes('Datos & Sheets en Vivo: Incluido ($0)'));
+    assert(billMsg.includes('Transcripción de Audios Entrantes (STT): +$15.000 COP'));
+    assert(billMsg.includes('Total a transferir:* $65.000 COP'));
     console.log('   ✅ saasBotManager.js verificado OK.');
 
     console.log('\n🎉 ALL_TESTS_PASSED');
