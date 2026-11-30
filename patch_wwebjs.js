@@ -207,5 +207,144 @@ if (fs.existsSync(messagePath)) {
     }
 }
 
+// 4. Patch Utils.js: sanitize mediaOptions spread (__x_id / id collision) and wrap sendSeen defensively
+const utilsPath = path.join(wwebjsRoot, 'src/util/Injected/Utils.js');
+if (fs.existsSync(utilsPath)) {
+    let utilsContent = fs.readFileSync(utilsPath, 'utf8');
+    let utilsModified = false;
+
+    // Patch 4A: Sanitize mediaOptions & mediaOptions.toJSON() in window.WWebJS.sendMessage
+    const mediaTarget = `        const ephemeralFields = window.Store.EphemeralFields.getEphemeralFields(chat);
+
+        const message = {
+            ...options,
+            id: newMsgKey,
+            ack: 0,
+            body: content,
+            from: from,
+            to: chat.id,
+            local: true,
+            self: 'out',
+            t: parseInt(new Date().getTime() / 1000),
+            isNewMsg: true,
+            type: 'chat',
+            ...ephemeralFields,
+            ...mediaOptions,
+            ...(mediaOptions.toJSON ? mediaOptions.toJSON() : {}),`;
+
+    const mediaRepl = `        const ephemeralFields = window.Store.EphemeralFields.getEphemeralFields(chat);
+
+        // Sanitize MediaData fields so internal __x_id / id properties do not overwrite newMsgKey
+        const safeMediaFields = {};
+        if (mediaOptions && typeof mediaOptions === 'object') {
+            const rawMediaJson = typeof mediaOptions.toJSON === 'function' ? mediaOptions.toJSON() : {};
+            const sources = [mediaOptions, rawMediaJson];
+            for (const src of sources) {
+                if (!src || typeof src !== 'object') continue;
+                for (const key of Object.keys(src)) {
+                    if (
+                        key === 'id' ||
+                        key === '__x_id' ||
+                        key.startsWith('__x_') ||
+                        key === '_events' ||
+                        key === 'parent' ||
+                        key === 'collection'
+                    ) {
+                        continue;
+                    }
+                    if (src[key] !== undefined) {
+                        safeMediaFields[key] = src[key];
+                    }
+                }
+            }
+        }
+
+        const message = {
+            ...options,
+            id: newMsgKey,
+            ack: 0,
+            body: content,
+            from: from,
+            to: chat.id,
+            local: true,
+            self: 'out',
+            t: parseInt(new Date().getTime() / 1000),
+            isNewMsg: true,
+            type: 'chat',
+            ...ephemeralFields,
+            ...safeMediaFields,`;
+
+    if (utilsContent.includes('safeMediaFields')) {
+        console.log('Utils.js: mediaOptions sanitizer already present');
+    } else if (utilsContent.includes(mediaTarget)) {
+        utilsContent = utilsContent.replace(mediaTarget, mediaRepl);
+        // Ensure id and __x_id are strictly enforced right after message construction
+        const postMsgTarget = `            ...extraOptions
+        };`;
+        const postMsgRepl = `            ...extraOptions
+        };
+        delete message.__x_id;
+        message.id = newMsgKey;`;
+        if (utilsContent.includes(postMsgTarget)) {
+            utilsContent = utilsContent.replace(postMsgTarget, postMsgRepl);
+        }
+        utilsModified = true;
+        console.log('Utils.js: mediaOptions sanitizer patched successfully');
+    } else {
+        console.warn('Utils.js: mediaTarget NOT found');
+    }
+
+    // Patch 4B: Defensive sendSeen wrapper so memoizer/Store errors never abort message sending
+    const sendSeenTarget = `    window.WWebJS.sendSeen = async (chatId) => {
+        const chat = await window.WWebJS.getChat(chatId, { getAsModel: false });
+        if (chat) {
+            window.Store.WAWebStreamModel.Stream.markAvailable();
+            await window.Store.SendSeen.sendSeen({
+                chat: chat,
+                threadId: undefined
+            });         
+            window.Store.WAWebStreamModel.Stream.markUnavailable();
+            return true;
+        }
+        return false;
+    };`;
+
+    const sendSeenRepl = `    window.WWebJS.sendSeen = async (chatId) => {
+        // __whatbotSendSeenPatched
+        try {
+            const chat = await window.WWebJS.getChat(chatId, { getAsModel: false });
+            if (chat) {
+                window.Store.WAWebStreamModel.Stream.markAvailable();
+                try {
+                    await window.Store.SendSeen.sendSeen({
+                        chat: chat,
+                        threadId: undefined
+                    });
+                } finally {
+                    window.Store.WAWebStreamModel.Stream.markUnavailable();
+                }
+                return true;
+            }
+        } catch (_) {
+            return false;
+        }
+        return false;
+    };`;
+
+    if (utilsContent.includes('__whatbotSendSeenPatched')) {
+        console.log('Utils.js: sendSeen defensive wrapper already present');
+    } else if (utilsContent.includes(sendSeenTarget)) {
+        utilsContent = utilsContent.replace(sendSeenTarget, sendSeenRepl);
+        utilsModified = true;
+        console.log('Utils.js: sendSeen defensive wrapper patched successfully');
+    } else {
+        console.warn('Utils.js: sendSeenTarget NOT found');
+    }
+
+    if (utilsModified) {
+        fs.writeFileSync(utilsPath, utilsContent);
+    }
+}
+
 console.log('Done!');
 

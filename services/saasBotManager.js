@@ -1238,9 +1238,18 @@ async function sendHumanVoiceNote(client, chatId, oggBuffer, durationSec = 5) {
       sent = await client.sendMessage(chatId, media, { sendAudioAsVoice: true, sendSeen: false });
     } catch (pttErr) {
       console.warn(`[SaaS Bot] Falló envío PTT (${pttErr.message}), reintentando como audio estándar...`);
-      sent = await client.sendMessage(chatId, media, { sendAudioAsVoice: false, sendSeen: false });
+      try {
+        sent = await client.sendMessage(chatId, media, { sendAudioAsVoice: false, sendSeen: false });
+      } catch (stdErr) {
+        console.error(`[SaaS Bot] Falló también reintento como audio estándar (${stdErr.message})`);
+        throw stdErr;
+      }
+    }
+    if (!sent || !sent.id) {
+      throw new Error('WhatsApp Web no devolvió ID de mensaje al enviar la nota de voz.');
     }
     markBotSentMessage(sent);
+    return sent;
   } finally {
     if (chat) await chat.clearState().catch(() => {});
   }
@@ -2238,7 +2247,11 @@ async function sendManualFlowToChat(tenantId, chatId, { audioIds = [], text = ''
       ordered.map(r => r.file_path),
       { pauseMs: 350 }
     );
-    await sendHumanVoiceNote(mem.client, replyJid, built.oggBuffer, built.durationSec);
+    try {
+      await sendHumanVoiceNote(mem.client, replyJid, built.oggBuffer, built.durationSec);
+    } catch (voiceErr) {
+      throw new Error(`No se pudo entregar la nota de voz por WhatsApp (${voiceErr.message}).`);
+    }
     logSummary = `[Envío rápido: ${ordered.map(r => r.title).join(' + ')} (${built.durationSec}s)]`;
     msgType = 'manual_flow';
 
