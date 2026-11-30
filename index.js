@@ -1590,6 +1590,23 @@ async function approveBoldOrder(orderId) {
 
     const manualItems = results.filter(res => res.status !== 'success');
 
+    const buildManualSlotsAlertDetail = async (itemsList = []) => {
+        const reservedItems = itemsList.filter(i => i.reservedInExcel);
+        const unreservedItems = itemsList.filter(i => !i.reservedInExcel);
+        const parts = [];
+        if (reservedItems.length > 0) {
+            const lines = reservedItems.map(item =>
+                `• *${(item.name || '').toUpperCase()}:* ${item.correo || 'Sin correo'} (Fila ${item.rowIndex} · vence ${item.vencimiento || 'N/A'})`
+            );
+            parts.push(`✅ *Ya registrado en Excel (solo falta tu activación/invitación manual):*\n${lines.join('\n')}`);
+        }
+        if (unreservedItems.length > 0) {
+            const suggested = await suggestFreeSlotsForManualItems(unreservedItems).catch(() => '');
+            if (suggested) parts.push(suggested);
+        }
+        return parts.join('\n\n');
+    };
+
     // Intentar entrega por WhatsApp de forma segura sin abortar la aprobación en BD si falla el socket
     try {
         if (client && client.pupPage) {
@@ -1608,10 +1625,10 @@ async function approveBoldOrder(orderId) {
                 try {
                     const groupChat = await client.getChatById(GROUP_ID);
                     if (groupChat) {
-                        const suggestedSlotsText = await suggestFreeSlotsForManualItems(manualItems).catch(() => '');
+                        const slotsDetail = await buildManualSlotsAlertDetail(manualItems);
                         await groupChat.sendMessage(`🚨 *ACTIVACIÓN MANUAL PARCIAL REQUERIDA* (@${phoneId.replace('@c.us', '')})\n` +
                             `Servicios manuales: ${manualPlats}\n` +
-                            `Por favor, envíale la invitación manualmente.${suggestedSlotsText ? `\n\n${suggestedSlotsText}` : ''}`);
+                            `Por favor, envíale la invitación manualmente.${slotsDetail ? `\n\n${slotsDetail}` : ''}`);
                     }
                 } catch (e) { }
             }
@@ -1709,13 +1726,13 @@ async function approveBoldOrder(orderId) {
                             const alertFooter = hasOutOfStock
                                 ? `No hay cupos libres en Excel para *${platformsStr}*. Por favor, repón una cuenta en Excel y envía las credenciales al cliente.`
                                 : `Por favor, un asesor debe enviarle la invitación o acceso manualmente.`;
-                            const suggestedSlotsText = !hasOutOfStock
-                                ? await suggestFreeSlotsForManualItems(newManualItems).catch(() => '')
+                            const slotsDetail = !hasOutOfStock
+                                ? await buildManualSlotsAlertDetail(newManualItems)
                                 : '';
                             await groupChat.sendMessage(`${alertHeader}${ticketTag} (@${phoneId.replace('@c.us', '')})\n` +
                                 `Servicios: ${platformsStr}\n` +
                                 `Monto: ${customerData.amount || ''}\n` +
-                                `${alertFooter}${suggestedSlotsText ? `\n\n${suggestedSlotsText}` : ''}`);
+                                `${alertFooter}${slotsDetail ? `\n\n${slotsDetail}` : ''}`);
                         }
                     } catch (e) { }
 

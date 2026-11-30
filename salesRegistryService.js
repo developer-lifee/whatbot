@@ -63,6 +63,20 @@ function isSamePlatformFamily(name1, name2) {
     const isExtra2 = n2.includes('extra') || name2.toLowerCase().includes('extra');
     if (isExtra1 !== isExtra2) return false;
 
+    // REGLA CRÍTICA 5: Compartida vs Personal/Correo Propio/Familiar NUNCA deben mezclarse
+    const isCompartida1 = n1.includes('compartida') || name1.toLowerCase().includes('compartida');
+    const isCompartida2 = n2.includes('compartida') || name2.toLowerCase().includes('compartida');
+    if (isCompartida1 !== isCompartida2) {
+        return false;
+    }
+
+    // REGLA CRÍTICA 6: ChatGPT Plus (4x a 6x) / Alta Capacidad NUNCA debe cruzarse con ChatGPT Estándar / Normal
+    const isGptHigh1 = n1.includes('4x') || n1.includes('6x') || name1.toLowerCase().includes('4x') || name1.toLowerCase().includes('6x');
+    const isGptHigh2 = n2.includes('4x') || n2.includes('6x') || name2.toLowerCase().includes('4x') || name2.toLowerCase().includes('6x');
+    if (isGptHigh1 !== isGptHigh2) {
+        return false;
+    }
+
     if (n1 === n2) return true;
 
     // REGLA CRÍTICA CLAUDE: Los tiers de Claude (Pro, Pro x2, Max, Max x5) NUNCA deben mezclarse entre sí
@@ -82,20 +96,6 @@ function isSamePlatformFamily(name1, name2) {
     // REGLA CRÍTICA 4: Tiers específicos que NO deben cruzarse con planes estándar
     const specificTiers = ['hbo_platino', 'netflix_extra', 'spotify_owner', 'youtube_owner', 'appletv', 'appleone'];
     if (specificTiers.includes(n1) || specificTiers.includes(n2)) {
-        return false;
-    }
-
-    // REGLA CRÍTICA 5: Compartida vs Personal/Correo Propio/Familiar NUNCA deben mezclarse
-    const isCompartida1 = n1.includes('compartida') || name1.toLowerCase().includes('compartida');
-    const isCompartida2 = n2.includes('compartida') || name2.toLowerCase().includes('compartida');
-    if (isCompartida1 !== isCompartida2) {
-        return false;
-    }
-
-    // REGLA CRÍTICA 6: ChatGPT Plus (4x a 6x) / Alta Capacidad NUNCA debe cruzarse con ChatGPT Estándar / Normal
-    const isGptHigh1 = n1.includes('4x') || n1.includes('6x') || name1.toLowerCase().includes('4x') || name1.toLowerCase().includes('6x');
-    const isGptHigh2 = n2.includes('4x') || n2.includes('6x') || name2.toLowerCase().includes('4x') || name2.toLowerCase().includes('6x');
-    if (isGptHigh1 !== isGptHigh2) {
         return false;
     }
 
@@ -194,28 +194,33 @@ function parseExcelDate(dateStr) {
  * Busca un cupo disponible para una plataforma específica.
  * Un cupo es "disponible" si la plataforma coincide y el campo 'whatsapp' o 'Nombre' está vacío.
  */
-function findAvailableSlot(platformName, allRows, targetEmail = null) {
-    const targetPlatform = normalizeStreamingName(platformName);
+function findAvailableSlot(platformName, allRows, targetEmail = null, options = {}) {
     const config = getAvailabilityConfig();
     const cleanTargetEmail = targetEmail ? targetEmail.toString().toLowerCase().trim() : null;
+    const allowManualImmediate = Boolean(options && options.allowManualImmediate);
+    const { getJsDateFromExcel } = require('./apiService');
+    const bogotaToday = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Bogota' }).format(new Date());
+
+    const candidates = [];
 
     for (let i = 0; i < allRows.length; i++) {
         const row = allRows[i];
-        const rowStreaming = normalizeStreamingName(row.Streaming || row.Plataforma);
+        const rawRowStreaming = (row.Streaming || row.Plataforma || row.streaming || "").toString().trim();
+        const rowStreaming = normalizeStreamingName(rawRowStreaming);
 
         if (!rowStreaming) continue;
 
-        // Si la plataforma coincide
-        if (rowStreaming === targetPlatform || isSamePlatformFamily(rowStreaming, targetPlatform)) {
+        // Si la plataforma coincide respetando reglas estrictas de tiers/compartida
+        if (isSamePlatformFamily(rawRowStreaming, platformName)) {
             const email = (row.correo || row.Correo || "").toString().toLowerCase().trim();
             if (cleanTargetEmail && email !== cleanTargetEmail) {
                 continue;
             }
-            if (email && config[email] && config[email].immediate === false) {
+            if (!allowManualImmediate && email && config[email] && config[email].immediate === false) {
                 continue;
             }
 
-            const whatsapp = (row.whatsapp || row.whatsapp || "").toString().trim();
+            const whatsapp = (row.whatsapp || "").toString().trim();
             const nombre = (row.Nombre || row.nombre || "").toString().trim();
 
             // Solo usamos filas que están vacías o marcadas como 'libre' (STOCK real)
@@ -247,11 +252,34 @@ function findAvailableSlot(platformName, allRows, targetEmail = null) {
                     }
                 }
 
-                return { rowData: row, index: i + 2 };
+                // Evaluar vigencia para priorizar cuentas vigentes sobre sin fecha o vencidas
+                const rawExp = row.vencimiento ?? row.fechaCuenta ?? row.Columna4 ?? '';
+                let expRank = 1; // 0 = vigente, 1 = sin fecha, 2 = vencida
+                if (rawExp !== '' && rawExp !== null && rawExp !== undefined) {
+                    const parsed = (rawExp instanceof Date) ? rawExp : getJsDateFromExcel(rawExp);
+                    let expStr = '';
+                    if (parsed && !isNaN(parsed.getTime())) {
+                        expStr = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Bogota' }).format(parsed);
+                    } else if (/^\d{4}-\d{2}-\d{2}$/.test(String(rawExp).trim())) {
+                        expStr = String(rawExp).trim();
+                    }
+                    if (expStr) {
+                        expRank = expStr >= bogotaToday ? 0 : 2;
+                    }
+                }
+
+                const candidate = { rowData: row, index: i + 2, expRank };
+                if (expRank === 0) {
+                    return { rowData: candidate.rowData, index: candidate.index };
+                }
+                candidates.push(candidate);
             }
         }
     }
-    return null;
+
+    if (candidates.length === 0) return null;
+    candidates.sort((a, b) => a.expRank - b.expRank);
+    return { rowData: candidates[0].rowData, index: candidates[0].index };
 }
 
 /**
@@ -874,28 +902,18 @@ async function recordNewSale(userId, userState, paymentMethod, overrideMonths = 
             // Verificar disponibilidad manual o por stock
             const { getPlatformAvailability } = require('./availabilityService');
             const availability = await getPlatformAvailability(platformName);
-            if (!availability.immediate) {
-                if (availability.available === false) {
-                    console.log(`[Sales Registry] ${platformName} sin stock disponible (${availability.reason}). Saltando registro automático.`);
-                    results.push({ name: platformName, status: 'out_of_stock', reason: availability.reason });
-                } else {
-                    console.log(`[Sales Registry] ${platformName} no tiene entrega inmediata (${availability.reason}). Saltando registro automático.`);
-                    results.push({ name: platformName, status: 'manual_invitation_required', reason: availability.reason });
-                }
+            if (!availability.immediate && availability.available === false) {
+                console.log(`[Sales Registry] ${platformName} sin stock disponible (${availability.reason}). Saltando registro automático.`);
+                results.push({ name: platformName, status: 'out_of_stock', reason: availability.reason });
                 continue;
             }
 
-            // Verificamos si es un PLAN FAMILIAR (Saltar si es venta nueva, pero NO si es renovación)
+            // Verificamos si es un PLAN FAMILIAR o de entrega manual (si hay cupo en Excel, se reserva automáticamente la fila)
             const isFamilyPlan = FAMILY_KEYWORDS.some(key => lowerName.includes(key));
-
-            if (isFamilyPlan) {
-                console.log(`[Sales Registry] ${platformName} es un plan FAMILIAR. Saltando registro automático.`);
-                results.push({ name: platformName, status: 'manual_invitation_required' });
-                continue;
-            }
+            const isManualDelivery = isFamilyPlan || (!availability.immediate && availability.available !== false);
 
             const preferredEmail = item.preferredEmail || item.correo || null;
-            const slot = findAvailableSlot(platformName, allRows, preferredEmail);
+            const slot = findAvailableSlot(platformName, allRows, preferredEmail, { allowManualImmediate: isManualDelivery });
 
             if (slot) {
                 let fixedDayNew = null;
@@ -945,6 +963,7 @@ async function recordNewSale(userId, userState, paymentMethod, overrideMonths = 
                 const obsOverdueTag = overdueAdjustment
                     ? ` | -${overdueAdjustment.daysDeducted}d mora previa ($${overdueAdjustment.totalDebtAmount})`
                     : '';
+                const obsPrefix = isManualDelivery ? 'Reserva Auto Manual' : 'Venta Auto';
                 const updates = {
                     "whatsapp": name,
                     "numero": finalPhoneToWrite,
@@ -952,7 +971,7 @@ async function recordNewSale(userId, userState, paymentMethod, overrideMonths = 
                     "apellido": lastName,
                     "deben": nextPaymentDate,
                     "Columna4": nextPaymentDate,
-                    "observaciones": `Venta Auto (${nextPaymentDate})${obsOverdueTag} - ${new Date().toLocaleDateString()}`
+                    "observaciones": `${obsPrefix} (${nextPaymentDate})${obsOverdueTag} - ${new Date().toLocaleDateString()}`
                 };
 
                 console.log(`[Sales Registry] Enviando actualización a Azure:`, JSON.stringify(updates, null, 2));
@@ -973,22 +992,37 @@ async function recordNewSale(userId, userState, paymentMethod, overrideMonths = 
                 // Marcar el row en nuestro array local como usado para evitar colisiones
                 if (allRows[slot.index - 2]) {
                     allRows[slot.index - 2].whatsapp = phone;
+                    allRows[slot.index - 2].Nombre = firstName || name;
                     allRows[slot.index - 2].deben = nextPaymentDate;
                     allRows[slot.index - 2].Columna4 = nextPaymentDate;
                 }
-                results.push({ 
-                    name: slot.rowData.Streaming || platformName, 
-                    status: 'success', 
-                    rowNumber: slot.index, 
-                    type: 'new_sale',
-                    correo: slot.rowData.correo || slot.rowData.Correo || "",
-                    contraseña: slot.rowData.contraseña || slot.rowData.Contraseña || slot.rowData.password || "",
-                    pin: slot.rowData["pin perfil"] || slot.rowData.pin || "",
-                    vencimiento: nextPaymentDate,
-                    overdueAdjustment: overdueAdjustment || null,
-                    "customer mail": slot.rowData["customer mail"] || slot.rowData["Customer Mail"] || "",
-                    customerMail: slot.rowData["customer mail"] || slot.rowData["Customer Mail"] || ""
-                });
+
+                if (isManualDelivery) {
+                    console.log(`[Sales Registry] ✅ Cupo reservado automáticamente en fila ${slot.index} (${slot.rowData.correo || slot.rowData.Correo || 'sin correo'}) para activación manual de ${platformName}.`);
+                    results.push({
+                        name: slot.rowData.Streaming || platformName,
+                        status: 'manual_invitation_required',
+                        type: 'new_sale',
+                        reservedInExcel: true,
+                        rowIndex: slot.index,
+                        correo: slot.rowData.correo || slot.rowData.Correo || "",
+                        vencimiento: nextPaymentDate
+                    });
+                } else {
+                    results.push({ 
+                        name: slot.rowData.Streaming || platformName, 
+                        status: 'success', 
+                        rowNumber: slot.index, 
+                        type: 'new_sale',
+                        correo: slot.rowData.correo || slot.rowData.Correo || "",
+                        contraseña: slot.rowData.contraseña || slot.rowData.Contraseña || slot.rowData.password || "",
+                        pin: slot.rowData["pin perfil"] || slot.rowData.pin || "",
+                        vencimiento: nextPaymentDate,
+                        overdueAdjustment: overdueAdjustment || null,
+                        "customer mail": slot.rowData["customer mail"] || slot.rowData["Customer Mail"] || "",
+                        customerMail: slot.rowData["customer mail"] || slot.rowData["Customer Mail"] || ""
+                    });
+                }
 
                 // Registrar ingreso automático en Flujo de Caja Real si es pago por transferencia / Nequi / Bre-B / Admin
                 const salePlatName = slot.rowData.Streaming || platformName;
@@ -1045,7 +1079,11 @@ async function recordNewSale(userId, userState, paymentMethod, overrideMonths = 
                 }
             } else {
                 console.log(`[Sales Registry] NO se encontró cupo disponible para ${platformName}.`);
-                results.push({ name: platformName, status: 'no_slots_found' });
+                if (isManualDelivery) {
+                    results.push({ name: platformName, status: 'manual_invitation_required', reservedInExcel: false });
+                } else {
+                    results.push({ name: platformName, status: 'no_slots_found' });
+                }
             }
         }
         return results;
