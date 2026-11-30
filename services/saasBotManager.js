@@ -17,12 +17,110 @@ const incomingBatches = new Map(); // `${tenantId}:${chatId}` -> { items: [], ti
 const tenantQueues = new Map(); // tenantId -> Promise chain
 const humanPausedChats = new Map(); // `${tenantId}:${chatId}` -> { pausedUntil, reason, updatedAt }
 const botSentMessageIds = new Set();
+const processedHumanMsgIds = new Set();
+const lidToCanonicalCache = new Map(); // `${tenantId}:${lidJid}` -> `${phone}@c.us`
+const canonicalToReplyJidCache = new Map(); // `${tenantId}:${phone}@c.us` -> original reply JID
 
 function markBotSentMessage(sentMsg) {
   const id = sentMsg?.id?._serialized;
   if (!id) return;
   botSentMessageIds.add(id);
   setTimeout(() => botSentMessageIds.delete(id), 60000);
+}
+
+function markHumanMsgProcessed(msgId) {
+  if (!msgId) return false;
+  if (processedHumanMsgIds.has(msgId)) return true;
+  processedHumanMsgIds.add(msgId);
+  setTimeout(() => processedHumanMsgIds.delete(msgId), 120000);
+  return false;
+}
+
+function isLidJid(jid) {
+  const str = String(jid || '');
+  if (str.endsWith('@lid')) return true;
+  const digits = str.replace(/@.*/, '').replace(/\D/g, '');
+  return digits.length > 13;
+}
+
+async function resolveCanonicalChatJid(tenantId, client, rawJid, msg = null) {
+  const original = String(rawJid || '').trim();
+  if (!original || !isLidJid(original)) return original;
+
+  const cacheKey = `${Number(tenantId)}:${original}`;
+  const cached = lidToCanonicalCache.get(cacheKey);
+  if (cached) return cached;
+
+  const lidDigits = original.replace(/@.*/, '').replace(/\D/g, '');
+  let resolvedPhone = '';
+
+  if (client && typeof client.getContactLidAndPhone === 'function') {
+    try {
+      const res = await Promise.race([
+        client.getContactLidAndPhone([original]),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 2000))
+      ]);
+      const item = Array.isArray(res) ? res[0] : res;
+      const pnCand = String(item?.pn || '').replace(/@.*/, '').replace(/\D/g, '');
+      if (pnCand && pnCand.length >= 10 && pnCand.length <= 13 && pnCand !== lidDigits) {
+        resolvedPhone = pnCand;
+      }
+    } catch (_) {}
+  }
+
+  if (!resolvedPhone && msg && typeof msg.getContact === 'function') {
+    try {
+      const contact = await Promise.race([
+        msg.getContact(),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 2000))
+      ]);
+      const numCand = String(contact?.number || '').replace(/\D/g, '');
+      if (numCand && numCand.length >= 10 && numCand.length <= 13 && numCand !== lidDigits) {
+        resolvedPhone = numCand;
+      }
+    } catch (_) {}
+  }
+
+  if (!resolvedPhone && client && typeof client.getContactById === 'function') {
+    try {
+      const contact = await Promise.race([
+        client.getContactById(original),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 2000))
+      ]);
+      const numCand = String(contact?.number || '').replace(/\D/g, '');
+      if (numCand && numCand.length >= 10 && numCand.length <= 13 && numCand !== lidDigits) {
+        resolvedPhone = numCand;
+      }
+    } catch (_) {}
+  }
+
+  if (resolvedPhone) {
+    const canonical = `${resolvedPhone}@c.us`;
+    lidToCanonicalCache.set(cacheKey, canonical);
+    canonicalToReplyJidCache.set(`${Number(tenantId)}:${canonical}`, original);
+    // Migrar filas previas de ese @lid en segundo plano para unificar el historial en Chats en Vivo
+    pool.query(
+      'UPDATE saas_bot_messages_log SET customer_jid = ? WHERE tenant_id = ? AND customer_jid = ?',
+      [canonical, Number(tenantId), original]
+    ).catch(() => {});
+    return canonical;
+  }
+
+  return original;
+}
+
+async function resolveStoredChatLid(tenantId, chatId) {
+  const str = String(chatId || '').trim();
+  if (!isLidJid(str)) return { chatId: str, phone: str.replace(/@.*/, ''), isLid: false };
+  const sess = sessions.get(Number(tenantId));
+  const client = sess?.status === 'CONNECTED' ? sess.client : null;
+  const resolved = await resolveCanonicalChatJid(tenantId, client, str, null);
+  const stillLid = isLidJid(resolved);
+  return {
+    chatId: resolved,
+    phone: resolved.replace(/@.*/, ''),
+    isLid: stillLid
+  };
 }
 
 function getChatPauseState(tenantId, chatId) {
@@ -922,6 +1020,46 @@ Responde ÚNICAMENTE con el objeto JSON.`;
  * Decididor IA: evalúa si debe responder con 1 o más audios pregrabados (unidos en una sola nota de voz),
  * con texto, o con audio + dato puntual en texto.
  */
+function getColombiaDateTimeContext() {
+  try {
+    const now = new Date();
+    const dateStr = new Intl.DateTimeFormat('es-CO', {
+      timeZone: 'America/Bogota',
+      weekday: 'long',
+      year: 'numeric',
+      month: 'long',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: true
+    }).format(now);
+    return `FECHA Y HORA ACTUAL EN COLOMBIA (America/Bogota): ${dateStr}.`;
+  } catch {
+    return '';
+  }
+}
+
+function safeParseLlmJson(raw) {
+  const cleaned = String(raw || '')
+    .replace(/^```json\s*/i, '')
+    .replace(/^```\s*/i, '')
+    .replace(/```\s*$/i, '')
+    .trim();
+  if (!cleaned) return null;
+  try {
+    return JSON.parse(cleaned);
+  } catch (_) {
+    const firstBrace = cleaned.indexOf('{');
+    const lastBrace = cleaned.lastIndexOf('}');
+    if (firstBrace !== -1 && lastBrace > firstBrace) {
+      try {
+        return JSON.parse(cleaned.slice(firstBrace, lastBrace + 1));
+      } catch (_) {}
+    }
+    return null;
+  }
+}
+
 async function decideTenantReplyWithAudioLibrary(tenant, activeAudios, history, incomingText, liveDataContext = '') {
   const audioCatalog = activeAudios.map(a => (
     `- ID ${a.id} | Título: "${a.title}" (${a.duration_sec || 5}s) | Cuándo usarlo: ${a.trigger_description}`
@@ -930,6 +1068,7 @@ async function decideTenantReplyWithAudioLibrary(tenant, activeAudios, history, 
   const systemInstruction = [
     tenant.system_prompt || `Eres el asistente virtual oficial de ${tenant.business_name}.`,
     `Tono de atención: ${tenant.bot_tone || 'amigable'}.`,
+    getColombiaDateTimeContext(),
     tenant.business_description ? `Descripción del negocio: ${tenant.business_description}` : '',
     tenant.knowledge_base ? `BASE DE CONOCIMIENTO:\n${tenant.knowledge_base}` : '',
     liveDataContext || '',
@@ -948,17 +1087,38 @@ Reglas para decidir:
 3. Si ningún audio aplica a lo que preguntó el cliente, usa "mode": "text", deja "audio_ids": [] y redacta en "reply_text" una respuesta humana, natural y breve para WhatsApp.`
   ].filter(Boolean).join('\n\n');
 
-  const raw = await callLlmCompletion(
-    [
-      { role: 'system', content: systemInstruction },
-      ...history.slice(-8),
-      { role: 'user', content: incomingText }
-    ],
-    { temperature: 0.35, maxTokens: 600, jsonMode: true }
-  );
+  const llmMessages = [
+    { role: 'system', content: systemInstruction },
+    ...history.slice(-8),
+    { role: 'user', content: incomingText }
+  ];
 
-  const cleaned = raw.replace(/^```json\s*/i, '').replace(/```$/i, '').trim();
-  const parsed = JSON.parse(cleaned);
+  const raw = await callLlmCompletion(llmMessages, { temperature: 0.35, maxTokens: 1000, jsonMode: true });
+  let parsed = safeParseLlmJson(raw);
+
+  if (!parsed || typeof parsed !== 'object') {
+    console.warn(`[SaaS Bot #${tenant.id}] ⚠️ JSON inválido del decididor IA, reintentando con temperatura baja...`);
+    const retryRaw = await callLlmCompletion(
+      [
+        ...llmMessages,
+        { role: 'user', content: 'Devuelve únicamente el objeto JSON válido con las claves mode, audio_ids, reply_text y reason, sin texto adicional.' }
+      ],
+      { temperature: 0.1, maxTokens: 1000, jsonMode: true }
+    );
+    parsed = safeParseLlmJson(retryRaw);
+  }
+
+  if (!parsed || typeof parsed !== 'object') {
+    const fallbackText = String(raw || '').replace(/^```json\s*/i, '').replace(/```$/i, '').trim();
+    const looksLikeBrokenJson = fallbackText.startsWith('{') || fallbackText.includes('"audio_ids"');
+    return {
+      mode: 'text',
+      pickedAudios: [],
+      replyText: looksLikeBrokenJson ? '' : fallbackText.slice(0, 600),
+      reason: 'El motor de IA devolvió una respuesta malformada en este turno; se derivó a revisión sin bloquear el chat.'
+    };
+  }
+
   const validMap = new Map(activeAudios.map(a => [Number(a.id), a]));
   const pickedIds = Array.isArray(parsed.audio_ids)
     ? parsed.audio_ids.map(n => Number(n)).filter(id => validMap.has(id)).slice(0, 4)
@@ -1080,7 +1240,21 @@ function enqueueTenantBatch(tenantId, remoteJid, items) {
 
 async function processHumanTenantBatch(tenantId, remoteJid, batchItems) {
   const tenant = await getTenantById(tenantId);
-  if (!tenant || tenant.status !== 'active' || !tenant.is_bot_active) return;
+  if (!tenant) return;
+
+  const sess = sessions.get(Number(tenantId));
+  const isVoiceMsg = batchItems.some(x => x.isVoice);
+  const combinedText = batchItems.map(x => x.text).filter(Boolean).join('\n').trim();
+  const incomingText = combinedText || (isVoiceMsg ? '[Nota de voz recibida]' : '');
+  if (!incomingText) return;
+
+  // Registrar SIEMPRE el mensaje entrante en Chats en Vivo, incluso si el bot está en pausa global o por chat
+  await logTenantMessage(tenantId, remoteJid, 'in', isVoiceMsg ? 'audio' : 'text', incomingText);
+
+  if (tenant.status !== 'active' || !tenant.is_bot_active) {
+    console.log(`[SaaS Bot #${tenantId}] ⏸️ Bot pausado globalmente — mensaje de ${remoteJid} registrado en Chats en Vivo sin respuesta automática.`);
+    return;
+  }
 
   if (tenant.expires_at && new Date(tenant.expires_at).getTime() < Date.now()) {
     console.warn(`[SaaS Bot #${tenantId}] Suscripción vencida (${tenant.expires_at}).`);
@@ -1092,14 +1266,10 @@ async function processHumanTenantBatch(tenantId, remoteJid, batchItems) {
     return;
   }
 
-  const sess = sessions.get(Number(tenantId));
   if (!sess || !sess.client || sess.status !== 'CONNECTED') return;
 
-  const isVoiceMsg = batchItems.some(x => x.isVoice);
-  const combinedText = batchItems.map(x => x.text).filter(Boolean).join('\n').trim();
-  const incomingText = combinedText || 'Hola, te envié una nota de voz. ¿Me puedes ayudar?';
-
-  await logTenantMessage(tenantId, remoteJid, 'in', isVoiceMsg ? 'audio' : 'text', incomingText);
+  const aiIncomingText = combinedText || 'Hola, te envié una nota de voz. ¿Me puedes ayudar?';
+  const sendTargetJid = canonicalToReplyJidCache.get(`${Number(tenantId)}:${remoteJid}`) || remoteJid;
 
   const pauseState = getChatPauseState(tenantId, remoteJid);
   if (pauseState.isPaused) {
@@ -1109,7 +1279,7 @@ async function processHumanTenantBatch(tenantId, remoteJid, batchItems) {
 
   // Pausa humana antes de marcar mensajes como leídos en WhatsApp Web
   await sleep(randomBetween(1200, 2800));
-  const chat = await sess.client.getChatById(remoteJid).catch(() => null);
+  const chat = await sess.client.getChatById(sendTargetJid).catch(() => sess.client.getChatById(remoteJid).catch(() => null));
   if (chat) {
     await chat.sendSeen().catch(() => {});
   }
@@ -1122,7 +1292,7 @@ async function processHumanTenantBatch(tenantId, remoteJid, batchItems) {
     [tenantId]
   );
 
-  const liveDataContext = await buildLiveDataContextForMessage(tenant, incomingText).catch(() => '');
+  const liveDataContext = await buildLiveDataContextForMessage(tenant, aiIncomingText).catch(() => '');
 
   let sentType = 'text';
   let logSummary = '';
@@ -1131,7 +1301,7 @@ async function processHumanTenantBatch(tenantId, remoteJid, batchItems) {
   if (activeAudios.length > 0) {
     let decision;
     try {
-      decision = await decideTenantReplyWithAudioLibrary(tenant, activeAudios, history, incomingText, liveDataContext);
+      decision = await decideTenantReplyWithAudioLibrary(tenant, activeAudios, history, aiIncomingText, liveDataContext);
     } catch (err) {
       console.error(`[SaaS Bot #${tenantId}] Error en decididor de audios:`, err.message);
       return;
@@ -1148,7 +1318,7 @@ async function processHumanTenantBatch(tenantId, remoteJid, batchItems) {
       try {
         const audioPaths = decision.pickedAudios.map(a => a.file_path);
         const built = await elevenLabsService.buildFreshWhatsAppVoiceNoteFromFiles(audioPaths, { pauseMs: 350 });
-        await sendHumanVoiceNote(sess.client, remoteJid, built.oggBuffer, built.durationSec);
+        await sendHumanVoiceNote(sess.client, sendTargetJid, built.oggBuffer, built.durationSec);
         const titles = decision.pickedAudios.map(a => a.title).join(' + ');
         sentType = 'audio';
         logSummary = `[Nota de voz: ${titles} (${built.durationSec}s)]`;
@@ -1157,7 +1327,7 @@ async function processHumanTenantBatch(tenantId, remoteJid, batchItems) {
         for (const picked of decision.pickedAudios) {
           const cleanFollowup = picked.followup_text ? String(picked.followup_text).trim() : '';
           if (picked.image_path && fs.existsSync(picked.image_path)) {
-            await sendHumanImage(sess.client, remoteJid, picked.image_path, cleanFollowup);
+            await sendHumanImage(sess.client, sendTargetJid, picked.image_path, cleanFollowup);
             sentType = 'flow';
             logSummary += `\n[Imagen: ${picked.image_filename || 'adjunta'}]`;
             if (cleanFollowup) {
@@ -1166,7 +1336,7 @@ async function processHumanTenantBatch(tenantId, remoteJid, batchItems) {
             }
           } else if (cleanFollowup && !sentFollowups.has(cleanFollowup)) {
             await sleep(randomBetween(900, 1800));
-            await sendHumanText(sess.client, remoteJid, cleanFollowup);
+            await sendHumanText(sess.client, sendTargetJid, cleanFollowup);
             sentType = 'audio+text';
             logSummary += `\n${cleanFollowup}`;
             sentFollowups.add(cleanFollowup);
@@ -1175,27 +1345,27 @@ async function processHumanTenantBatch(tenantId, remoteJid, batchItems) {
 
         if (decision.mode === 'audio_and_text' && decision.replyText && !sentFollowups.has(decision.replyText.trim())) {
           await sleep(randomBetween(1000, 2200));
-          await sendHumanText(sess.client, remoteJid, decision.replyText);
+          await sendHumanText(sess.client, sendTargetJid, decision.replyText);
           sentType = sentType === 'flow' ? 'flow' : 'audio+text';
           logSummary += `\n${decision.replyText}`;
         }
       } catch (audioErr) {
         console.warn(`[SaaS Bot #${tenantId}] Error armando nota de voz de biblioteca:`, audioErr.message);
         if (decision.replyText) {
-          await sendHumanText(sess.client, remoteJid, decision.replyText);
+          await sendHumanText(sess.client, sendTargetJid, decision.replyText);
           logSummary = decision.replyText;
         } else {
           return;
         }
       }
     } else if (decision.replyText) {
-      await sendHumanText(sess.client, remoteJid, decision.replyText);
+      await sendHumanText(sess.client, sendTargetJid, decision.replyText);
       logSummary = decision.replyText;
     } else {
       return;
     }
 
-    history.push({ role: 'user', content: incomingText });
+    history.push({ role: 'user', content: aiIncomingText });
     history.push({ role: 'assistant', content: logSummary });
     chatHistories.set(histKey, history.slice(-12));
   } else {
@@ -1203,6 +1373,7 @@ async function processHumanTenantBatch(tenantId, remoteJid, batchItems) {
     const systemInstruction = [
       tenant.system_prompt || `Eres el asistente virtual oficial de ${tenant.business_name}.`,
       `Tono de atención: ${tenant.bot_tone || 'amigable'}.`,
+      getColombiaDateTimeContext(),
       tenant.business_description ? `Descripción del negocio: ${tenant.business_description}` : '',
       tenant.knowledge_base ? `BASE DE CONOCIMIENTO:\n${tenant.knowledge_base}` : '',
       liveDataContext || '',
@@ -1214,14 +1385,14 @@ async function processHumanTenantBatch(tenantId, remoteJid, batchItems) {
       replyText = await callLlmCompletion([
         { role: 'system', content: systemInstruction },
         ...history.slice(-8),
-        { role: 'user', content: incomingText }
+        { role: 'user', content: aiIncomingText }
       ], { temperature: 0.5, maxTokens: 550 });
     } catch (err) {
       console.error(`[SaaS Bot #${tenantId}] Error generando respuesta IA:`, err.message);
       return;
     }
 
-    history.push({ role: 'user', content: incomingText });
+    history.push({ role: 'user', content: aiIncomingText });
     history.push({ role: 'assistant', content: replyText });
     chatHistories.set(histKey, history.slice(-12));
 
@@ -1241,14 +1412,14 @@ async function processHumanTenantBatch(tenantId, remoteJid, batchItems) {
         });
         const oggBuf = await elevenLabsService.convertMp3ToWhatsAppOgg(mp3Buf);
         const approxSec = Math.max(4, Math.round(replyText.length / 15));
-        await sendHumanVoiceNote(sess.client, remoteJid, oggBuf, approxSec);
+        await sendHumanVoiceNote(sess.client, sendTargetJid, oggBuf, approxSec);
         sentType = 'audio';
       } catch (voiceErr) {
         console.warn(`[SaaS Bot #${tenantId}] Falló voz ElevenLabs, enviando texto:`, voiceErr.message);
-        await sendHumanText(sess.client, remoteJid, replyText);
+        await sendHumanText(sess.client, sendTargetJid, replyText);
       }
     } else {
-      await sendHumanText(sess.client, remoteJid, replyText);
+      await sendHumanText(sess.client, sendTargetJid, replyText);
     }
     logSummary = replyText;
   }
@@ -1260,16 +1431,22 @@ async function processHumanTenantBatch(tenantId, remoteJid, batchItems) {
   await logTenantMessage(tenantId, remoteJid, 'out', sentType, logSummary, decisionMeta);
 }
 
-function handleIncomingTenantMessage(tenantId, msg) {
-  const remoteJid = msg?.from;
-  if (!remoteJid || remoteJid.endsWith('@g.us') || remoteJid === 'status@broadcast' || remoteJid.includes('@newsletter') || msg.fromMe) {
+async function handleIncomingTenantMessage(tenantId, msg) {
+  const rawJid = msg?.from;
+  if (!rawJid || rawJid.endsWith('@g.us') || rawJid === 'status@broadcast' || rawJid.includes('@newsletter') || msg.fromMe) {
     return;
   }
+
+  const msgId = msg.id?._serialized;
+  if (msgId && markHumanMsgProcessed(`in:${msgId}`)) return;
 
   const isVoiceMsg = msg.type === 'ptt' || msg.type === 'audio';
   const rawText = String(msg.body || '').trim();
 
   if (!rawText && !isVoiceMsg) return;
+
+  const sess = sessions.get(Number(tenantId));
+  const remoteJid = await resolveCanonicalChatJid(tenantId, sess?.client, rawJid, msg).catch(() => rawJid);
 
   // Agrupa ráfagas de mensajes del mismo cliente durante 5.5s antes de procesar en la cola humana
   const batchKey = `${tenantId}:${remoteJid}`;
@@ -1354,7 +1531,22 @@ async function ensureTenantClientReady(id, client, stateObj) {
     if (!client._eventsAttached || (!listenerStatus.attachedFlag && !listenerStatus.hasBinding)) {
       let attachedInPage = false;
       if (listenerStatus.hasBinding) {
-        attachedInPage = true;
+        attachedInPage = await client.pupPage.evaluate(() => {
+          try {
+            if (window.Store && window.Store.Msg && typeof window.onAddMessageEvent === 'function') {
+              if (!window.__whatbotMsgAddAttached) {
+                window.Store.Msg.on('add', (msg) => {
+                  if (msg && msg.isNewMsg && window.WWebJS) {
+                    window.onAddMessageEvent(window.WWebJS.getMessageModel(msg));
+                  }
+                });
+                window.__whatbotMsgAddAttached = true;
+              }
+              return true;
+            }
+          } catch (_) {}
+          return true;
+        }).catch(() => true);
       } else {
         try {
           await Promise.race([
@@ -1363,16 +1555,21 @@ async function ensureTenantClientReady(id, client, stateObj) {
           ]);
           attachedInPage = true;
         } catch (attErr) {
-          console.warn(`[SaaS Bot #${id}] ⚠️ attachEventListeners falló o dio timeout:`, attErr.message);
+          const isAlreadyBound = /already exists/i.test(String(attErr?.message || ''));
+          if (!isAlreadyBound) {
+            console.warn(`[SaaS Bot #${id}] ⚠️ attachEventListeners falló o dio timeout:`, attErr.message);
+          }
           attachedInPage = await client.pupPage.evaluate(() => {
             try {
               if (window.Store && window.Store.Msg && typeof window.onAddMessageEvent === 'function') {
-                window.Store.Msg.off('add');
-                window.Store.Msg.on('add', (msg) => {
-                  if (msg && msg.isNewMsg && window.WWebJS) {
-                    window.onAddMessageEvent(window.WWebJS.getMessageModel(msg));
-                  }
-                });
+                if (!window.__whatbotMsgAddAttached) {
+                  window.Store.Msg.on('add', (msg) => {
+                    if (msg && msg.isNewMsg && window.WWebJS) {
+                      window.onAddMessageEvent(window.WWebJS.getMessageModel(msg));
+                    }
+                  });
+                  window.__whatbotMsgAddAttached = true;
+                }
                 return true;
               }
             } catch (_) {}
@@ -1393,6 +1590,17 @@ async function ensureTenantClientReady(id, client, stateObj) {
       client._readyEmitted = true;
       console.log(`[SaaS Bot #${id}] 🎉 Conexión completada tras autenticación. Emitiendo ready...`);
       client.emit('ready');
+    } else if (stateObj && stateObj.status !== 'CONNECTED') {
+      const phone = client.info?.wid?.user ? String(client.info.wid.user).replace(/\D/g, '') : stateObj.phone;
+      stateObj.status = 'CONNECTED';
+      stateObj.isStarting = false;
+      stateObj.phone = phone;
+      stateObj.lastError = null;
+      await pool.query(
+        'UPDATE saas_bot_tenants SET wa_status = ?, wa_phone = COALESCE(?, wa_phone), last_connected_at = NOW() WHERE id = ?',
+        ['CONNECTED', phone, id]
+      ).catch(() => {});
+      console.log(`[SaaS Bot #${id}] 🔄 Estado restaurado a CONNECTED tras reautenticación interna (${phone || 'OK'}).`);
     }
     return true;
   } catch (err) {
@@ -1539,12 +1747,16 @@ async function startTenantSession(tenantId, options = {}) {
     client.on('authenticated', () => {
       clearStartupWatchdog();
       clearAuthReadyInterval();
-      stateObj.status = 'CONNECTING';
-      stateObj.isStarting = true;
       stateObj.qrDataUrl = null;
       stateObj.pairingCode = null;
+      if (stateObj.status === 'CONNECTED' && client._readyEmitted) {
+        console.log(`[SaaS Bot #${id}] 🔄 Reautenticación interna de WhatsApp Web mientras ya estaba CONNECTED (manteniendo estado).`);
+        ensureTenantClientReady(id, client, stateObj).catch(() => {});
+        return;
+      }
+      stateObj.status = 'CONNECTING';
+      stateObj.isStarting = true;
       stateObj.lastError = 'Sesión vinculada en el celular. Sincronizando chats...';
-      client._eventsAttached = false;
       console.log(`[SaaS Bot #${id}] ✅ [AUTENTICADO] Sesión validada en WhatsApp Web. Verificando estado ready...`);
 
       let checks = 0;
@@ -1630,11 +1842,14 @@ async function startTenantSession(tenantId, options = {}) {
         if (!msg || !msg.fromMe) return;
         const msgId = msg.id?._serialized;
         if (msgId && botSentMessageIds.has(msgId)) return;
+        if (msgId && markHumanMsgProcessed(`out:${msgId}`)) return;
 
-        const targetChat = msg.to || msg.from;
-        if (!targetChat || targetChat.endsWith('@g.us') || targetChat === 'status@broadcast' || targetChat.includes('@newsletter')) {
+        const rawTargetChat = msg.to || msg.from;
+        if (!rawTargetChat || rawTargetChat.endsWith('@g.us') || rawTargetChat === 'status@broadcast' || rawTargetChat.includes('@newsletter')) {
           return;
         }
+
+        const targetChat = await resolveCanonicalChatJid(id, client, rawTargetChat, msg).catch(() => rawTargetChat);
 
         const tenant = await getTenantById(id).catch(() => null);
         const pauseMins = tenant && tenant.human_pause_minutes !== undefined ? Number(tenant.human_pause_minutes) : 30;
@@ -2376,6 +2591,7 @@ async function simulateTenantChatTurn(tenantId, { messages = [], history = [], h
   const systemInstruction = [
     tenant.system_prompt || `Eres el asistente virtual oficial de ${tenant.business_name}.`,
     `Tono de atención: ${tenant.bot_tone || 'amigable'}.`,
+    getColombiaDateTimeContext(),
     tenant.business_description ? `Descripción del negocio: ${tenant.business_description}` : '',
     tenant.knowledge_base ? `BASE DE CONOCIMIENTO:\n${tenant.knowledge_base}` : '',
     liveDataContext || '',
@@ -2643,6 +2859,7 @@ module.exports = {
   simulateTenantChatTurn,
   getChatPauseState,
   setChatPauseState,
+  resolveStoredChatLid,
   autoRestoreSavedSessions,
   getCurrentMonthKey,
   parseDecisionMeta,

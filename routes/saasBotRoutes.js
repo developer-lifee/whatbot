@@ -1102,16 +1102,23 @@ function registerSaasBotRoutes(app, routeContext = {}) {
         [req.tenantId]
       );
 
-      const chats = rows.map(r => {
-        const pauseState = saasBotManager.getChatPauseState(req.tenantId, r.chatId);
+      const chats = await Promise.all(rows.map(async (r) => {
+        const resolved = await saasBotManager.resolveStoredChatLid(req.tenantId, r.chatId).catch(() => ({
+          chatId: r.chatId,
+          phone: String(r.chatId || '').replace(/@.*/, ''),
+          isLid: String(r.chatId || '').endsWith('@lid')
+        }));
+        const pauseState = saasBotManager.getChatPauseState(req.tenantId, resolved.chatId);
         return {
           ...r,
-          phone: String(r.chatId || '').replace(/@.*/, ''),
+          chatId: resolved.chatId,
+          phone: resolved.phone,
+          isLid: resolved.isLid,
           isPaused: pauseState.isPaused,
           pausedUntil: pauseState.pausedUntil,
           pauseReason: pauseState.reason
         };
-      });
+      }));
       res.json({ success: true, chats });
     } catch (err) {
       res.status(500).json({ success: false, message: err.message });
