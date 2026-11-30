@@ -1417,6 +1417,12 @@ async function processHumanTenantBatch(tenantId, remoteJid, batchItems) {
   let sentType = 'text';
   let logSummary = '';
   let decisionMeta = null;
+  const markAutoSending = () => {
+    markProgrammaticOutbound(tenantId, remoteJid, 25000);
+    if (sendTargetJid !== remoteJid) {
+      markProgrammaticOutbound(tenantId, sendTargetJid, 25000);
+    }
+  };
 
   if (activeAudios.length > 0) {
     let decision;
@@ -1435,6 +1441,7 @@ async function processHumanTenantBatch(tenantId, remoteJid, batchItems) {
     };
 
     if ((decision.mode === 'audio' || decision.mode === 'audio_and_text') && decision.pickedAudios.length > 0) {
+      markAutoSending();
       let audioFailed = false;
       try {
         const audioPaths = decision.pickedAudios.map(a => a.file_path);
@@ -1483,6 +1490,7 @@ async function processHumanTenantBatch(tenantId, remoteJid, batchItems) {
     } else if (decision.mode === 'handoff') {
       return;
     } else if (decision.replyText) {
+      markAutoSending();
       await sendHumanText(sess.client, sendTargetJid, decision.replyText);
       logSummary = decision.replyText;
     } else {
@@ -1528,6 +1536,7 @@ async function processHumanTenantBatch(tenantId, remoteJid, batchItems) {
       (tenant.reply_mode === 'voice' || (tenant.reply_mode === 'auto_match' && isVoiceMsg))
     );
 
+    markAutoSending();
     if (shouldReplyVoice) {
       try {
         const mp3Buf = await elevenLabsService.textToSpeechMp3(replyText, {
