@@ -13175,7 +13175,17 @@ async function handleAwaitingPaymentConfirmation(message, userId, isMedia = fals
                                     if (matchedActive.length > 0) {
                                         stateData.isRenewal = true;
                                         stateData.items = matchedActive;
-                                        console.log(`[AUTO-VALIDATE] 🔄 Renovación reconstruida antes de validar precio para ${userId}: ${matchedActive.map(a => a.Streaming).join(', ')}`);
+                                        if (!(Number(stateData.durationMonths) > 1)) {
+                                            try {
+                                                const histDuration = (typeof getDurationMonths === 'function')
+                                                    ? getDurationMonths({ metadata: {} }, `${recentHist || ''} ${(check && check.extractedDetails) || ''}`)
+                                                    : 1;
+                                                if (histDuration > 1) {
+                                                    stateData.durationMonths = histDuration;
+                                                }
+                                            } catch (_) { }
+                                        }
+                                        console.log(`[AUTO-VALIDATE] 🔄 Renovación reconstruida antes de validar precio para ${userId}: ${matchedActive.map(a => a.Streaming).join(', ')}${stateData.durationMonths > 1 ? ` (${stateData.durationMonths} meses)` : ''}`);
                                         return;
                                     }
                                 }
@@ -13349,7 +13359,17 @@ async function handleAwaitingPaymentConfirmation(message, userId, isMedia = fals
                                         if (matchedActive.length > 0) {
                                             stateData.isRenewal = true;
                                             stateData.items = matchedActive;
-                                            console.log(`[AUTO-VALIDATE] 🔄 Renovación reconstruida desde Excel para ${userId}: ${matchedActive.map(a => a.Streaming).join(', ')}`);
+                                            if (!(Number(stateData.durationMonths) > 1)) {
+                                                try {
+                                                    const histDuration = (typeof getDurationMonths === 'function')
+                                                        ? getDurationMonths({ metadata: {} }, `${recentHistForRenewal || ''} ${(check && check.extractedDetails) || ''}`)
+                                                        : 1;
+                                                    if (histDuration > 1) {
+                                                        stateData.durationMonths = histDuration;
+                                                    }
+                                                } catch (_) { }
+                                            }
+                                            console.log(`[AUTO-VALIDATE] 🔄 Renovación reconstruida desde Excel para ${userId}: ${matchedActive.map(a => a.Streaming).join(', ')}${stateData.durationMonths > 1 ? ` (${stateData.durationMonths} meses)` : ''}`);
                                         }
                                     }
                                 } catch (renRecErr) {

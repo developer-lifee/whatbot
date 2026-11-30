@@ -560,6 +560,39 @@ async function recordNewSale(userId, userState, paymentMethod, overrideMonths = 
                     const mRule = findMatchingCustomRule(cRules, realStreamingName);
                     if (mRule && mRule.fixed_billing_day) fixedDay = mRule.fixed_billing_day;
                 } catch (_) {}
+
+                // Respaldo de duración multimensual: si itemMonths es null o 1 pero userState.total supera claramente el precio mensual de la fila, derivar meses proporcionales
+                if ((!itemMonths || itemMonths === 1) && Number(userState.total) > 0) {
+                    try {
+                        const { getPlatformPriceFromExcel } = require('./billingService');
+                        const { getPlatformKnowledge } = require('./apiService');
+                        const plats = await getPlatformKnowledge().catch(() => []);
+                        const catalogUnit = Number(getPlatformPriceFromExcel(excelRow, plats)) || 0;
+                        const rawExcelUnit = parseFloat(excelRow['Ingreso Mensual2'] || excelRow['ingreso mensual'] || excelRow.precio || excelRow.Precio || 0);
+                        const unitCandidates = [
+                            catalogUnit,
+                            (!isNaN(rawExcelUnit) && rawExcelUnit >= 4000) ? rawExcelUnit : 0
+                        ].filter((v, idx, arr) => v >= 4000 && arr.indexOf(v) === idx);
+                        const itemsCount = Math.max(1, expandedItems.length);
+                        const paidPerItem = Math.round(Number(userState.total) / itemsCount);
+
+                        for (const monthlyUnit of unitCandidates) {
+                            if (paidPerItem >= monthlyUnit * 1.8) {
+                                const approxMonths = Math.round(paidPerItem / monthlyUnit);
+                                if (approxMonths >= 2 && approxMonths <= 12) {
+                                    const expectedTotal = monthlyUnit * approxMonths;
+                                    const tol = Math.min(3500, Math.max(1500, Math.round(expectedTotal * 0.12)));
+                                    if (Math.abs(paidPerItem - expectedTotal) <= tol) {
+                                        itemMonths = approxMonths;
+                                        console.log(`[Sales Registry] 🔄 Respaldo multimensual: ${realStreamingName} ajustado a ${itemMonths} meses (pagado $${paidPerItem} vs mensual $${monthlyUnit}).`);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    } catch (_) {}
+                }
+
                 const nextPaymentDate = calculateNextPaymentDate(itemSubscriptionType, itemMonths, baseDate, fixedDay);
 
                 console.log(`[Sales Registry] RENOVACIÓN detectada para ${realStreamingName} en fila ${targetRow}. Nueva fecha: ${nextPaymentDate}`);
@@ -585,7 +618,7 @@ async function recordNewSale(userId, userState, paymentMethod, overrideMonths = 
                         const { getPlatformPriceFromExcel } = require('./billingService');
                         const { getPlatformKnowledge } = require('./aiService');
                         const plats = await getPlatformKnowledge().catch(() => []);
-                        directRenewalPrice = getPlatformPriceFromExcel(excelRow, plats) * itemMonths;
+                        directRenewalPrice = getPlatformPriceFromExcel(excelRow, plats) * (itemMonths || 1);
                     } catch (pErr) { }
                 }
 
@@ -798,6 +831,39 @@ async function recordNewSale(userId, userState, paymentMethod, overrideMonths = 
                     const mRule = findMatchingCustomRule(cRules, (matchedRow && matchedRow.Streaming) || platformName);
                     if (mRule && mRule.fixed_billing_day) fixedDayAuto = mRule.fixed_billing_day;
                 } catch (_) {}
+
+                // Respaldo de duración multimensual para renovación auto-detectada
+                if (matchedRow && (!itemMonths || itemMonths === 1) && Number(userState.total) > 0) {
+                    try {
+                        const { getPlatformPriceFromExcel } = require('./billingService');
+                        const { getPlatformKnowledge } = require('./apiService');
+                        const plats = await getPlatformKnowledge().catch(() => []);
+                        const catalogUnit = Number(getPlatformPriceFromExcel(matchedRow, plats)) || 0;
+                        const rawExcelUnit = parseFloat(matchedRow['Ingreso Mensual2'] || matchedRow['ingreso mensual'] || matchedRow.precio || matchedRow.Precio || 0);
+                        const unitCandidates = [
+                            catalogUnit,
+                            (!isNaN(rawExcelUnit) && rawExcelUnit >= 4000) ? rawExcelUnit : 0
+                        ].filter((v, idx, arr) => v >= 4000 && arr.indexOf(v) === idx);
+                        const itemsCount = Math.max(1, expandedItems.length);
+                        const paidPerItem = Math.round(Number(userState.total) / itemsCount);
+
+                        for (const monthlyUnit of unitCandidates) {
+                            if (paidPerItem >= monthlyUnit * 1.8) {
+                                const approxMonths = Math.round(paidPerItem / monthlyUnit);
+                                if (approxMonths >= 2 && approxMonths <= 12) {
+                                    const expectedTotal = monthlyUnit * approxMonths;
+                                    const tol = Math.min(3500, Math.max(1500, Math.round(expectedTotal * 0.12)));
+                                    if (Math.abs(paidPerItem - expectedTotal) <= tol) {
+                                        itemMonths = approxMonths;
+                                        console.log(`[Sales Registry] 🔄 Respaldo multimensual (auto-detección): ${(matchedRow && matchedRow.Streaming) || platformName} ajustado a ${itemMonths} meses (pagado $${paidPerItem} vs mensual $${monthlyUnit}).`);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    } catch (_) {}
+                }
+
                 const nextPaymentDate = calculateNextPaymentDate(itemSubscriptionType, itemMonths, baseDate, fixedDayAuto);
 
                 const updates = {
@@ -818,7 +884,7 @@ async function recordNewSale(userId, userState, paymentMethod, overrideMonths = 
                         const { getPlatformPriceFromExcel } = require('./billingService');
                         const { getPlatformKnowledge } = require('./aiService');
                         const plats = await getPlatformKnowledge().catch(() => []);
-                        renewalPrice = getPlatformPriceFromExcel(matchedRow, plats) * itemMonths;
+                        renewalPrice = getPlatformPriceFromExcel(matchedRow, plats) * (itemMonths || 1);
                     } catch (pErr) { }
                 }
 

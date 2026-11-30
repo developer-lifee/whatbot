@@ -1004,8 +1004,8 @@ async function adjustDurationToMatchAmount(stateData, paidAmount, userId) {
         // y el monto pagado coincide con el total esperado de esa selección:
         if (stateData.items && Array.isArray(stateData.items) && stateData.items.length > 0) {
             let currentTotal = Number(stateData.total) || 0;
+            const platformsForItems = await getPlatformKnowledge().catch(() => []);
             if (currentTotal <= 0) {
-                const platformsForItems = await getPlatformKnowledge().catch(() => []);
                 currentTotal = stateData.items.reduce((sum, item) => {
                     const itemPrice = Number(item.price || item.precio) || Number(getPlatformPriceFromExcel(item, platformsForItems)) || 0;
                     return sum + itemPrice;
@@ -1015,7 +1015,36 @@ async function adjustDurationToMatchAmount(stateData, paidAmount, userId) {
                 }
             }
             if (currentTotal > 0 && Math.abs(currentTotal - paidAmount) < 500) {
-                console.log(`[Duration Adjuster] 🎯 Respetando selección previa del contexto del chat: ${stateData.items.map(i => i.Streaming || i.name).join(', ')} ($${paidAmount}).`);
+                // Si es renovación y durationMonths aún no es > 1, verificar si paidAmount corresponde a un múltiplo de meses
+                if (stateData.isRenewal && !(Number(stateData.durationMonths) > 1)) {
+                    let unitMonthlySum = 0;
+                    let excelMonthlySum = 0;
+                    stateData.items.forEach(item => {
+                        const catP = Number(getPlatformPriceFromExcel(item, platformsForItems)) || 0;
+                        const rawIng = parseFloat(item["Ingreso Mensual2"] || item["ingreso mensual"] || item.precio || item.Precio || 0);
+                        unitMonthlySum += catP;
+                        excelMonthlySum += (!isNaN(rawIng) && rawIng >= 4000) ? rawIng : catP;
+                    });
+                    const comboDiscPerMonth = stateData.items.length > 1 ? ((stateData.items.length - 1) * 1000) : 0;
+                    const baseCandidates = [unitMonthlySum, excelMonthlySum].filter((v, idx, arr) => v > 0 && arr.indexOf(v) === idx);
+
+                    for (let m = 2; m <= 12; m++) {
+                        let matchedM = false;
+                        for (const baseUnit of baseCandidates) {
+                            const expectedFull = baseUnit * m;
+                            const expectedWithCombo = Math.max(0, expectedFull - (comboDiscPerMonth * m));
+                            const tol = Math.min(3000, Math.max(1000, Math.round(expectedFull * 0.06)));
+                            if (Math.abs(paidAmount - expectedFull) <= tol || (comboDiscPerMonth > 0 && Math.abs(paidAmount - expectedWithCombo) <= tol)) {
+                                stateData.durationMonths = m;
+                                matchedM = true;
+                                console.log(`[Duration Adjuster] ✅ Renovación previa ajustada a ${m} meses por monto pagado $${paidAmount} (base mensual $${baseUnit}).`);
+                                break;
+                            }
+                        }
+                        if (matchedM) break;
+                    }
+                }
+                console.log(`[Duration Adjuster] 🎯 Respetando selección previa del contexto del chat: ${stateData.items.map(i => i.Streaming || i.name).join(', ')} ($${paidAmount}${stateData.durationMonths > 1 ? `, ${stateData.durationMonths} meses` : ''}).`);
                 stateData.total = paidAmount;
                 stateData.leftoverAmount = 0;
                 return;
@@ -1161,17 +1190,28 @@ async function adjustDurationToMatchAmount(stateData, paidAmount, userId) {
                     return;
                 }
 
-                const price = getPlatformPriceFromExcel(acc, platforms);
+                const catalogPrice = getPlatformPriceFromExcel(acc, platforms);
+                const rawExcelPrice = parseFloat(acc["Ingreso Mensual2"] || acc["ingreso mensual"] || acc.precio || acc.Precio || 0);
+                const candidatePrices = [
+                    catalogPrice,
+                    (!isNaN(rawExcelPrice) && rawExcelPrice >= 4000) ? rawExcelPrice : 0
+                ].filter((p, idx, arr) => p > 0 && arr.indexOf(p) === idx);
 
                 for (let m = 1; m <= 12; m++) {
-                    if (price > 0 && Math.abs((price * m) - paidAmount) <= 500) {
-                        console.log(`[Duration Adjuster] ✅ Monto pagado $${paidAmount} coincide con renovación individual de ${acc.Streaming} por ${m} mes(es).`);
-                        stateData.durationMonths = m;
-                        stateData.total = paidAmount;
-                        stateData.items = [acc];
-                        stateData.isRenewal = true;
-                        stateData.leftoverAmount = 0;
-                        return;
+                    for (const unitPrice of candidatePrices) {
+                        const expectedTotal = unitPrice * m;
+                        const tolerance = m === 1
+                            ? 500
+                            : Math.min(3000, Math.max(1000, Math.round(expectedTotal * 0.06)));
+                        if (Math.abs(expectedTotal - paidAmount) <= tolerance) {
+                            console.log(`[Duration Adjuster] ✅ Monto pagado $${paidAmount} coincide con renovación individual de ${acc.Streaming} por ${m} mes(es) (base $${unitPrice}).`);
+                            stateData.durationMonths = m;
+                            stateData.total = paidAmount;
+                            stateData.items = [acc];
+                            stateData.isRenewal = true;
+                            stateData.leftoverAmount = 0;
+                            return;
+                        }
                     }
                 }
             }
