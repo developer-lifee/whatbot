@@ -524,7 +524,7 @@ const {
     handleAutoCobros
 } = require('./billingService');
 
-const { recordNewSale } = require('./salesRegistryService');
+const { recordNewSale, suggestFreeSlotsForManualItems } = require('./salesRegistryService');
 const {
     handleBatchUnanswered,
     showAdminFunctions,
@@ -1527,7 +1527,7 @@ async function approveBoldOrder(orderId) {
 
     console.log(`[Bold Approve] Procesando venta aprobada para orden ${orderId} (${customerData.firstName} ${customerData.lastName})`);
 
-    const { recordNewSale } = require('./salesRegistryService');
+    const { recordNewSale, suggestFreeSlotsForManualItems } = require('./salesRegistryService');
 
     let formattedPhone = (customerData.whatsapp || '').replace(/\D/g, '');
     // Si empieza por 52 pero sigue con numeración celular de Colombia (300-359 con 10 dígitos locales)
@@ -1608,9 +1608,10 @@ async function approveBoldOrder(orderId) {
                 try {
                     const groupChat = await client.getChatById(GROUP_ID);
                     if (groupChat) {
+                        const suggestedSlotsText = await suggestFreeSlotsForManualItems(manualItems).catch(() => '');
                         await groupChat.sendMessage(`🚨 *ACTIVACIÓN MANUAL PARCIAL REQUERIDA* (@${phoneId.replace('@c.us', '')})\n` +
                             `Servicios manuales: ${manualPlats}\n` +
-                            `Por favor, envíale la invitación manualmente.`);
+                            `Por favor, envíale la invitación manualmente.${suggestedSlotsText ? `\n\n${suggestedSlotsText}` : ''}`);
                     }
                 } catch (e) { }
             }
@@ -1708,10 +1709,13 @@ async function approveBoldOrder(orderId) {
                             const alertFooter = hasOutOfStock
                                 ? `No hay cupos libres en Excel para *${platformsStr}*. Por favor, repón una cuenta en Excel y envía las credenciales al cliente.`
                                 : `Por favor, un asesor debe enviarle la invitación o acceso manualmente.`;
+                            const suggestedSlotsText = !hasOutOfStock
+                                ? await suggestFreeSlotsForManualItems(newManualItems).catch(() => '')
+                                : '';
                             await groupChat.sendMessage(`${alertHeader}${ticketTag} (@${phoneId.replace('@c.us', '')})\n` +
                                 `Servicios: ${platformsStr}\n` +
                                 `Monto: ${customerData.amount || ''}\n` +
-                                `${alertFooter}`);
+                                `${alertFooter}${suggestedSlotsText ? `\n\n${suggestedSlotsText}` : ''}`);
                         }
                     } catch (e) { }
 
@@ -8780,7 +8784,7 @@ REGLAS:
             return;
         } else if (command === 'si, prueba de escritura' || command === 'sí, prueba de escritura') {
             await message.reply('🧪 Iniciando prueba de escritura verificada...');
-            const { recordNewSale } = require('./salesRegistryService');
+            const { recordNewSale, suggestFreeSlotsForManualItems } = require('./salesRegistryService');
             const { fetchRawData } = require('./apiService');
 
             // Dummy state para forzar escritura en una fila de Netflix

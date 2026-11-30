@@ -1056,9 +1056,126 @@ async function recordNewSale(userId, userState, paymentMethod, overrideMonths = 
     }
 }
 
+/**
+ * Sugiere cupos libres en Excel para ítems que requieren activación/asignación manual.
+ * Retorna texto formateado para WhatsApp o '' si falla o no hay ítems.
+ */
+async function suggestFreeSlotsForManualItems(items = []) {
+    if (!Array.isArray(items) || items.length === 0) return '';
+    try {
+        const raw = await fetchRawData();
+        const rows = Array.isArray(raw) ? raw : (raw?.data || raw?.rows || []);
+        if (!Array.isArray(rows) || rows.length === 0) return '';
+
+        const { getJsDateFromExcel } = require('./apiService');
+        const bogotaToday = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Bogota' }).format(new Date());
+
+        const seenNames = new Set();
+        const uniquePlatforms = [];
+        for (const item of items) {
+            const rawName = String(item?.name || item || '').trim();
+            if (!rawName) continue;
+            const normKey = rawName.toLowerCase().replace(/\s+/g, ' ');
+            if (seenNames.has(normKey)) continue;
+            seenNames.add(normKey);
+            uniquePlatforms.push(rawName);
+        }
+        if (uniquePlatforms.length === 0) return '';
+
+        const blocks = [];
+        for (const platformName of uniquePlatforms) {
+            const label = platformName.toUpperCase();
+            const groups = new Map();
+
+            rows.forEach((row, index) => {
+                if (!row) return;
+                const nombreVal = String(row.Nombre ?? row.nombre ?? '').trim();
+                const isFree = !nombreVal || /^(libre|disponible|-)$/i.test(nombreVal);
+                if (!isFree) return;
+
+                const rowStreaming = String(row.streaming || row.Streaming || row.plataforma || '').trim();
+                if (!rowStreaming || !isSamePlatformFamily(platformName, rowStreaming)) return;
+
+                const isCompTarget = /compartid/i.test(platformName);
+                const isCompRow = /compartid/i.test(rowStreaming);
+                if (isCompTarget !== isCompRow) return;
+
+                const correo = String(row.correo || row.Correo || '').trim() || 'sin_correo';
+                const rowNum = row._rowNumber || row.row || (index + 2);
+                const rawExp = row.vencimiento ?? row.fechaCuenta ?? row.Columna4 ?? '';
+
+                let expStr = '';
+                let isExpired = false;
+                if (rawExp !== '' && rawExp !== null && rawExp !== undefined) {
+                    const parsed = (rawExp instanceof Date) ? rawExp : getJsDateFromExcel(rawExp);
+                    if (parsed && !isNaN(parsed.getTime())) {
+                        expStr = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Bogota' }).format(parsed);
+                        isExpired = expStr < bogotaToday;
+                    } else {
+                        const strCand = String(rawExp).trim();
+                        if (/^\d{4}-\d{2}-\d{2}$/.test(strCand)) {
+                            expStr = strCand;
+                            isExpired = strCand < bogotaToday;
+                        } else if (strCand) {
+                            expStr = strCand;
+                        }
+                    }
+                }
+
+                const groupKey = `${correo.toLowerCase()}|${rowStreaming.toUpperCase()}`;
+                if (!groups.has(groupKey)) {
+                    groups.set(groupKey, {
+                        correo,
+                        streaming: rowStreaming,
+                        rows: [],
+                        expStr,
+                        isExpired
+                    });
+                }
+                const g = groups.get(groupKey);
+                g.rows.push(rowNum);
+                if (!g.expStr && expStr) {
+                    g.expStr = expStr;
+                    g.isExpired = isExpired;
+                }
+            });
+
+            if (groups.size === 0) {
+                blocks.push(`⚠️ *Sin cupos libres en Excel para ${label}* (revisar/reponer cuenta).`);
+                continue;
+            }
+
+            const sorted = Array.from(groups.values()).sort((a, b) => {
+                const rank = (g) => (g.isExpired ? 2 : (g.expStr ? 0 : 1));
+                const diffRank = rank(a) - rank(b);
+                if (diffRank !== 0) return diffRank;
+                if (b.rows.length !== a.rows.length) return b.rows.length - a.rows.length;
+                return (b.expStr || '').localeCompare(a.expStr || '');
+            }).slice(0, 4);
+
+            const lines = sorted.map(g => {
+                const count = g.rows.length;
+                const filasLabel = count === 1 ? `fila ${g.rows[0]}` : `filas ${g.rows.join(', ')}`;
+                const vencLabel = g.expStr
+                    ? (g.isExpired ? ` · ⚠️ vencida ${g.expStr}` : ` · vence ${g.expStr}`)
+                    : '';
+                return `• ${g.correo} (${count} ${count === 1 ? 'libre' : 'libres'} · ${filasLabel}${vencLabel})`;
+            });
+
+            blocks.push(`💡 *Cupos libres sugeridos en Excel (${label}):*\n${lines.join('\n')}`);
+        }
+
+        return blocks.join('\n\n');
+    } catch (err) {
+        console.warn('[Sales Registry] Error sugiriendo cupos libres:', err.message);
+        return '';
+    }
+}
+
 module.exports = {
     recordNewSale,
     isSamePlatformFamily,
     calculateNextPaymentDate,
-    formatCurrency
+    formatCurrency,
+    suggestFreeSlotsForManualItems
 };
