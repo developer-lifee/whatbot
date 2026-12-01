@@ -28,9 +28,9 @@ const SEED_STREAMING_COSTS = [
   { platform: 'CANVA', email: '', total_cost: 5000, profile_slots: 5, duration_days: 30, expiration_date: null },
   { platform: 'SPOTIFY OWNER', email: '', total_cost: 0, profile_slots: 1, duration_days: 30, expiration_date: null },
   { platform: 'YOUTUBE OWNER', email: '', total_cost: 0, profile_slots: 1, duration_days: 30, expiration_date: null },
-  { platform: 'CLAUDE', email: 'angirosagptplus@gmail.com', total_cost: 85000, profile_slots: 8, duration_days: 31, expiration_date: '2026-10-29' },
-  { platform: 'CLAUDE X2', email: 'nigadiagama@gmail.com', total_cost: 85000, profile_slots: 5, duration_days: 31, expiration_date: '2026-11-14' },
-  { platform: 'CLAUDE MAX X5', email: 'sheeritdediagama@gmail.com', total_cost: 840000, profile_slots: 5, duration_days: 31, expiration_date: '2026-10-02' },
+  { platform: 'CLAUDE PRO', email: 'angirosagptplus@gmail.com', total_cost: 85000, profile_slots: 8, duration_days: 31, expiration_date: '2026-10-29' },
+  { platform: 'CLAUDE PRO X2', email: 'nigadiagama@gmail.com', total_cost: 85000, profile_slots: 5, duration_days: 31, expiration_date: '2026-11-14' },
+  { platform: 'CLAUDE ULTRA', email: 'sheeritdediagama@gmail.com', total_cost: 840000, profile_slots: 5, duration_days: 31, expiration_date: '2026-10-02' },
   { platform: 'CLAUDE MAX', email: 'jordimemesmomazosdick@gmail.com', total_cost: 420000, profile_slots: 8, duration_days: 31, expiration_date: '2026-10-01' },
   { platform: 'PLATZI COMPARTIDA', email: '', total_cost: 0, profile_slots: 5, duration_days: 30, expiration_date: null }
 ];
@@ -50,9 +50,9 @@ const SEED_STREAMING_PRICES = [
   { platform: 'CHATGPT PLUS (4X A 6X)', normal_price: 35000 },
   { platform: 'CHATGPT PRO ($100 USD)', normal_price: 120000 },
   { platform: 'CHATGPT PRO SCALE ($200 USD)', normal_price: 190000 },
-  { platform: 'CLAUDE', normal_price: 20000 },
-  { platform: 'CLAUDE X2', normal_price: 35000 },
-  { platform: 'CLAUDE MAX X5', normal_price: 200000 },
+  { platform: 'CLAUDE PRO', normal_price: 20000 },
+  { platform: 'CLAUDE PRO X2', normal_price: 35000 },
+  { platform: 'CLAUDE ULTRA', normal_price: 200000 },
   { platform: 'CLAUDE MAX', normal_price: 130000 },
   { platform: 'GEMINI', normal_price: 22000 },
   { platform: 'GEMINI COMPARTIDA', normal_price: 10000 },
@@ -75,10 +75,10 @@ const USD_PRICED_PLATFORMS = {
   'CHATGPT PLUS (4X A 6X)': 20,
   'CHATGPT PRO ($100 USD)': 100,
   'CHATGPT PRO SCALE ($200 USD)': 200,
-  'CLAUDE': 20,
-  'CLAUDE X2': 20,
+  'CLAUDE PRO': 20,
+  'CLAUDE PRO X2': 20,
   'CLAUDE MAX': 100,
-  'CLAUDE MAX X5': 200
+  'CLAUDE ULTRA': 200
 };
 const FX_CACHE_TTL_MS = 12 * 60 * 60 * 1000;
 let cachedUsdRate = null;
@@ -700,15 +700,15 @@ function normalizePlatformKey(raw) {
   if (clean.includes('DISNEY')) return 'DISNEY';
   if (clean.includes('CLAUDE')) {
     if (clean.includes('ULTRA') || clean.includes('X5') || clean.includes('5X') || clean.includes('SCALE') || clean.includes('100X')) {
-      return 'CLAUDE MAX X5';
+      return 'CLAUDE ULTRA';
     }
     if (/PRO\s*MAX|PROMAX/i.test(clean) || clean.includes('X2') || clean.includes('2X') || clean.includes('4X') || clean.includes('6X')) {
-      return 'CLAUDE X2';
+      return 'CLAUDE PRO X2';
     }
     if (clean.includes('MAX') || clean.includes('20X') || clean.includes('25X') || clean.includes('50X') || clean.includes('200')) {
       return 'CLAUDE MAX';
     }
-    return 'CLAUDE';
+    return 'CLAUDE PRO';
   }
   if (clean.includes('HBO') || (clean.includes('MAX') && !clean.includes('CLAUDE'))) {
     if (clean.includes('PLATINO')) return 'HBO PLATINO';
@@ -934,7 +934,7 @@ async function calculateDailyAccounting() {
       let paymentSource = 'Catálogo Contabilidad';
 
       // Prioridad 1: En subplanes de Claude y ChatGPT, cruzar con el pago web reciente del cliente (<= 45 días) o notas explícitas
-      const isAiSubplan = ['CLAUDE', 'CLAUDE X2', 'CLAUDE MAX X5', 'CLAUDE MAX', 'GPT', 'CHATGPT PLUS (4X A 6X)', 'CHATGPT PRO ($100 USD)', 'CHATGPT PRO SCALE ($200 USD)'].includes(platKey);
+      const isAiSubplan = ['CLAUDE PRO', 'CLAUDE PRO X2', 'CLAUDE ULTRA', 'CLAUDE MAX', 'GPT', 'CHATGPT PLUS (4X A 6X)', 'CHATGPT PRO ($100 USD)', 'CHATGPT PRO SCALE ($200 USD)'].includes(platKey);
       if (price <= 0 && isAiSubplan) {
         const clientSales = phoneDigits.length >= 7 ? (webSalesByPhone[phoneDigits] || []) : [];
         const isClaudePlat = platKey.includes('CLAUDE');
@@ -957,7 +957,7 @@ async function calculateDailyAccounting() {
             price = normalizeWebSaleToPlanPrice(matchingSale.amount);
           }
           paymentSource = `Pago Web ($${Number(matchingSale.amount).toLocaleString('es-CO')})`;
-        } else if (platKey === 'CLAUDE MAX X5' && /paga\s+(la\s+)?max\b/i.test(obsStr) && !/x5|5x/i.test(obsStr)) {
+        } else if (platKey === 'CLAUDE ULTRA' && /paga\s+(la\s+)?max\b/i.test(obsStr) && !/x5|5x/i.test(obsStr)) {
           price = priceMap['CLAUDE MAX'] || 120000;
           paymentSource = 'Catálogo por nota (Claude Max)';
         }
