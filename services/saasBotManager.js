@@ -1227,6 +1227,51 @@ Reglas para decidir:
   };
 }
 
+function withTimeout(promise, ms, label = 'Operación excedió el tiempo límite') {
+  let timer;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(label)), ms);
+    })
+  ]).finally(() => clearTimeout(timer));
+}
+
+async function transcribeIncomingVoiceMessage(tenantId, msg) {
+  try {
+    let media = null;
+    try {
+      const { downloadMediaDirect } = require('../mediaDecryptService');
+      media = await withTimeout(downloadMediaDirect(msg), 12000, 'Timeout descarga directa de audio');
+    } catch (_) {}
+
+    if ((!media || !media.data) && typeof msg?.downloadMedia === 'function') {
+      media = await withTimeout(msg.downloadMedia(), 15000, 'Timeout downloadMedia de audio').catch(() => null);
+    }
+
+    if (!media || !media.data) {
+      console.warn(`[SaaS Bot #${tenantId}] ⚠️ No se pudo descargar la nota de voz entrante.`);
+      return { ok: false, transcript: '', reason: 'download_failed' };
+    }
+
+    const cleanMime = String(media.mimetype || 'audio/ogg').split(';')[0].trim() || 'audio/ogg';
+    const { transcribeAudioWithGemini } = require('../aiService');
+    const transcript = await withTimeout(
+      transcribeAudioWithGemini({ data: media.data, mimeType: cleanMime }),
+      20000,
+      'Timeout transcribiendo nota de voz'
+    );
+    const cleanTranscript = String(transcript || '').trim();
+    if (!cleanTranscript || cleanTranscript.toLowerCase() === '[inaudible]') {
+      return { ok: false, transcript: '', reason: 'inaudible' };
+    }
+    return { ok: true, transcript: cleanTranscript };
+  } catch (err) {
+    console.warn(`[SaaS Bot #${tenantId}] ⚠️ Error transcribiendo nota de voz entrante: ${err.message}`);
+    return { ok: false, transcript: '', reason: err.message };
+  }
+}
+
 /**
  * Envía nota de voz nativa PTT simulando grabación humana proporcional a la duración (sin marca de reenviado).
  */
@@ -1239,11 +1284,19 @@ async function sendHumanVoiceNote(client, chatId, oggBuffer, durationSec = 5) {
     const media = new MessageMedia('audio/ogg; codecs=opus', oggBuffer.toString('base64'), 'voice.ogg');
     let sent;
     try {
-      sent = await client.sendMessage(chatId, media, { sendAudioAsVoice: true, sendSeen: false });
+      sent = await withTimeout(
+        client.sendMessage(chatId, media, { sendAudioAsVoice: true, sendSeen: false }),
+        35000,
+        'Timeout enviando nota de voz PTT (35s)'
+      );
     } catch (pttErr) {
       console.warn(`[SaaS Bot] Falló envío PTT (${pttErr.message}), reintentando como audio estándar...`);
       try {
-        sent = await client.sendMessage(chatId, media, { sendAudioAsVoice: false, sendSeen: false });
+        sent = await withTimeout(
+          client.sendMessage(chatId, media, { sendAudioAsVoice: false, sendSeen: false }),
+          20000,
+          'Timeout reintento como audio estándar (20s)'
+        );
       } catch (stdErr) {
         console.error(`[SaaS Bot] Falló también reintento como audio estándar (${stdErr.message})`);
         throw stdErr;
@@ -1369,9 +1422,25 @@ async function processHumanTenantBatch(tenantId, remoteJid, batchItems) {
   if (!tenant) return;
 
   const sess = sessions.get(Number(tenantId));
-  const isVoiceMsg = batchItems.some(x => x.isVoice);
-  const combinedText = batchItems.map(x => x.text).filter(Boolean).join('\n').trim();
-  const incomingText = combinedText || (isVoiceMsg ? '[Nota de voz recibida]' : '');
+  const resolvedItems = await Promise.all(
+    batchItems.map(async item => {
+      if (item.voicePromise) {
+        const res = await item.voicePromise.catch(() => ({ ok: false, transcript: '' }));
+        return { ...item, voiceTranscript: res?.ok ? res.transcript : '', voiceFailed: !res?.ok };
+      }
+      return item;
+    })
+  );
+
+  const isVoiceMsg = resolvedItems.some(x => x.isVoice);
+  const voiceTranscripts = resolvedItems.map(x => x.voiceTranscript).filter(Boolean);
+  const voiceFailedOnly = isVoiceMsg && voiceTranscripts.length === 0 && !resolvedItems.some(x => x.text);
+  const combinedText = resolvedItems
+    .map(x => x.text || (x.voiceTranscript ? `[Nota de voz]: "${x.voiceTranscript}"` : ''))
+    .filter(Boolean)
+    .join('\n')
+    .trim();
+  const incomingText = combinedText || (isVoiceMsg ? '[Nota de voz recibida (no se pudo transcribir)]' : '');
   if (!incomingText) return;
 
   // Registrar SIEMPRE el mensaje entrante en Chats en Vivo, incluso si el bot está en pausa global o por chat
@@ -1394,14 +1463,28 @@ async function processHumanTenantBatch(tenantId, remoteJid, batchItems) {
 
   if (!sess || !sess.client || sess.status !== 'CONNECTED') return;
 
-  const aiIncomingText = combinedText || 'Hola, te envié una nota de voz. ¿Me puedes ayudar?';
-  const sendTargetJid = canonicalToReplyJidCache.get(`${Number(tenantId)}:${remoteJid}`) || remoteJid;
-
   const pauseState = getChatPauseState(tenantId, remoteJid);
   if (pauseState.isPaused) {
     console.log(`[SaaS Bot #${tenantId}] ⏸️ Chat ${remoteJid} en control manual hasta ${new Date(pauseState.pausedUntil).toLocaleTimeString('es-CO')} — bot pausado.`);
     return;
   }
+
+  const sendTargetJid = canonicalToReplyJidCache.get(`${Number(tenantId)}:${remoteJid}`) || remoteJid;
+
+  if (voiceFailedOnly) {
+    const fallbackReply = 'Recibí tu nota de voz, pero en este momento no pude escucharla ni procesarla con claridad. ¿Me podrías escribir por aquí qué necesitas para ayudarte de una vez?';
+    await sleep(randomBetween(1200, 2200));
+    await sendHumanText(sess.client, sendTargetJid, fallbackReply);
+    const histKey = `${tenantId}:${remoteJid}`;
+    const history = chatHistories.get(histKey) || [];
+    history.push({ role: 'user', content: '[Nota de voz recibida - no audible]' });
+    history.push({ role: 'assistant', content: fallbackReply });
+    chatHistories.set(histKey, history.slice(-14));
+    await logTenantMessage(tenantId, remoteJid, 'out', 'text', fallbackReply, { reason: 'voice_transcription_failed' });
+    return;
+  }
+
+  const aiIncomingText = combinedText;
 
   if (detectExplicitHumanHandoffRequest(aiIncomingText)) {
     const pauseMins = tenant.human_pause_minutes !== undefined ? Number(tenant.human_pause_minutes) : 30;
@@ -1610,7 +1693,8 @@ async function handleIncomingTenantMessage(tenantId, msg) {
     batch = { items: [], timer: null };
     incomingBatches.set(batchKey, batch);
   }
-  batch.items.push({ text: rawText, isVoice: isVoiceMsg });
+  const voicePromise = isVoiceMsg ? transcribeIncomingVoiceMessage(tenantId, msg) : null;
+  batch.items.push({ text: rawText, isVoice: isVoiceMsg, voicePromise });
 
   if (batch.timer) clearTimeout(batch.timer);
   batch.timer = setTimeout(() => {
