@@ -27,13 +27,13 @@ function getItemPlatformName(item) {
 }
 
 function findMatchingActiveAccount(platformLabel, activeAccounts = []) {
-    if (!platformLabel || !Array.isArray(activeAccounts) || activeAccounts.length === 0) return null;
+    if (!platformLabel || !Array.isArray(activeAccounts) || activeAccounts.length === 0) return [];
     const normTarget = String(platformLabel).toLowerCase().trim();
-    return activeAccounts.find(acc => {
+    return activeAccounts.filter(acc => {
         const accPlat = String(acc.Streaming || acc.Plataforma || '').toLowerCase().trim();
         if (!accPlat) return false;
         return accPlat === normTarget || accPlat.includes(normTarget) || normTarget.includes(accPlat) || isSamePlatformFamily(accPlat, normTarget);
-    }) || null;
+    });
 }
 
 function getDaysRemainingForAccount(acc) {
@@ -131,7 +131,8 @@ async function resolvePaymentCartAndIntent({
         const seenNew = new Set();
 
         for (const p of contextMentionedPlatforms) {
-            const hasActive = Boolean(findMatchingActiveAccount(p.name, userAccounts));
+            const activeMatches = findMatchingActiveAccount(p.name, userAccounts);
+            const hasActive = Array.isArray(activeMatches) ? activeMatches.length > 0 : Boolean(activeMatches);
             if (!hasActive && !seenNew.has(p.name)) {
                 seenNew.add(p.name);
                 candidateNewPlats.push(p);
@@ -276,24 +277,49 @@ async function resolvePaymentCartAndIntent({
                 }
             }
 
-            // También verificar si la suma de TODAS sus cuentas activas coincide con el monto (aunque tengan fechas distintas)
+            // También verificar si la suma de TODAS sus cuentas activas o combinaciones de 2, 3 o más cuentas coincide con el monto (en 1 o múltiples meses)
             let matchingAllAccountsCombo = null;
             if (!matchingSameDateCombo && accountsWithPrices.length > 1 && amount > 0) {
                 const totalAll = accountsWithPrices.reduce((sum, a) => sum + (a.calculatedPrice || 0), 0);
                 const totalAllDisc = Math.max(0, totalAll - 1000 * (accountsWithPrices.length - 1));
-                if (amount === totalAll || amount === totalAllDisc) {
-                    matchingAllAccountsCombo = { items: accountsWithPrices, price: amount };
-                } else {
-                    // Buscar par exacto de cuentas activas cuya suma coincida con amount (ej: HBO Platino + Crunchy)
-                    for (let i = 0; i < accountsWithPrices.length; i++) {
-                        for (let j = i + 1; j < accountsWithPrices.length; j++) {
-                            const pairSum = (accountsWithPrices[i].calculatedPrice || 0) + (accountsWithPrices[j].calculatedPrice || 0);
-                            if (amount === pairSum || amount === pairSum - 1000) {
-                                matchingAllAccountsCombo = { items: [accountsWithPrices[i], accountsWithPrices[j]], price: amount };
+
+                for (let m = 1; m <= 12; m++) {
+                    const expectedAll = totalAll * m;
+                    const expectedAllDisc = Math.max(0, totalAll * m - 1000 * (accountsWithPrices.length - 1) * m);
+                    if (Math.abs(amount - expectedAll) <= 1000 || Math.abs(amount - expectedAllDisc) <= 1000) {
+                        matchingAllAccountsCombo = { items: accountsWithPrices, price: amount, durationMonths: m };
+                        break;
+                    }
+                }
+
+                if (!matchingAllAccountsCombo) {
+                    // Evaluar combinaciones de 2, 3 o más cuentas activas (por 1 mes o múltiples meses)
+                    const candidatePool = accountsWithPrices.slice(0, 12);
+                    const subsets = [];
+                    const buildSubsets = (startIdx, current) => {
+                        if (current.length >= 2 && current.length < candidatePool.length) {
+                            subsets.push([...current]);
+                        }
+                        for (let i = startIdx; i < candidatePool.length; i++) {
+                            current.push(candidatePool[i]);
+                            buildSubsets(i + 1, current);
+                            current.pop();
+                        }
+                    };
+                    buildSubsets(0, []);
+                    // Priorizar combinaciones más grandes (3+ cuentas antes que pares)
+                    subsets.sort((a, b) => b.length - a.length);
+
+                    for (let m = 1; m <= 12 && !matchingAllAccountsCombo; m++) {
+                        for (const subset of subsets) {
+                            const subSum = subset.reduce((s, a) => s + (a.calculatedPrice || 0), 0);
+                            const expectedSub = subSum * m;
+                            const expectedSubDisc = Math.max(0, expectedSub - 1000 * (subset.length - 1) * m);
+                            if (Math.abs(amount - expectedSub) <= 1000 || Math.abs(amount - expectedSubDisc) <= 1000) {
+                                matchingAllAccountsCombo = { items: subset, price: amount, durationMonths: m };
                                 break;
                             }
                         }
-                        if (matchingAllAccountsCombo) break;
                     }
                 }
             }
@@ -302,6 +328,9 @@ async function resolvePaymentCartAndIntent({
             if (chosenCombo) {
                 stateData.items = chosenCombo.items.map(acc => ({ ...acc, isRenewal: true, type: 'renewal' }));
                 stateData.total = chosenCombo.price;
+                if (chosenCombo.durationMonths && chosenCombo.durationMonths > 1) {
+                    stateData.durationMonths = chosenCombo.durationMonths;
+                }
                 stateData.isRenewal = true;
                 stateData.isNewSale = false;
                 stateData.isAutoFilled = true;
@@ -361,12 +390,14 @@ async function resolvePaymentCartAndIntent({
                 const textToSearchPlans = `${targetPlatToUse || ''} ${batchText || ''} ${String(history || '').slice(-1500)}`.toLowerCase();
 
                 for (const plat of matchedPlats) {
-                    const existingActive = !explicitlyWantsNew ? findMatchingActiveAccount(plat.name, userAccounts) : null;
-                    if (existingActive && multiPlats.length > 1) {
-                        const activeWithPrice = accountsWithPrices.find(ap => ap.id === existingActive.id || ap.rowNumber === existingActive.rowNumber) || existingActive;
-                        const accPrice = activeWithPrice.calculatedPrice || plat.price || 0;
-                        catalogPrice += accPrice;
-                        matchedItems.push({ ...existingActive, price: accPrice, isRenewal: true, type: 'renewal' });
+                    const existingActiveList = !explicitlyWantsNew ? findMatchingActiveAccount(plat.name, userAccounts) : [];
+                    if (Array.isArray(existingActiveList) && existingActiveList.length > 0 && multiPlats.length > 1) {
+                        for (const existingActive of existingActiveList) {
+                            const activeWithPrice = accountsWithPrices.find(ap => ap.id === existingActive.id || ap.rowNumber === existingActive.rowNumber) || existingActive;
+                            const accPrice = activeWithPrice.calculatedPrice || plat.price || 0;
+                            catalogPrice += accPrice;
+                            matchedItems.push({ ...existingActive, price: accPrice, isRenewal: true, type: 'renewal' });
+                        }
                         continue;
                     }
 
@@ -534,19 +565,30 @@ async function resolvePaymentCartAndIntent({
 
     // 3. Normalización final ÍTEM POR ÍTEM (evita que una compra nueva pise una renovación o viceversa)
     if (Array.isArray(stateData.items) && stateData.items.length > 0) {
+        const usedAccountKeys = new Set();
         stateData.items = stateData.items.map(item => {
             if (!item) return item;
             // Si ya tiene identidad de fila de Excel y no pidió cuenta nueva explícita -> renovación garantizada
             if (hasExcelAccountIdentity(item) && !explicitlyWantsNew) {
+                const key = item.rowNumber || item._rowNumber || `${item.Streaming || ''}:${item.correo || item.Correo || ''}`;
+                if (key) usedAccountKeys.add(String(key));
                 return { ...item, isRenewal: true, type: 'renewal' };
             }
             // Si coincide con una cuenta activa del cliente (vencida o próxima a vencer <= 15 días) y no pidió cuenta nueva explícita -> vincular fila real de Excel como renovación
             if (!explicitlyWantsNew && userAccounts.length > 0 && item.isRenewal !== false) {
                 const itemPlat = getItemPlatformName(item);
-                const activeMatch = findMatchingActiveAccount(itemPlat, userAccounts);
+                const activeMatches = findMatchingActiveAccount(itemPlat, userAccounts);
+                const activeMatch = Array.isArray(activeMatches)
+                    ? (activeMatches.find(m => {
+                        const k = m.rowNumber || m._rowNumber || `${m.Streaming || ''}:${m.correo || m.Correo || ''}`;
+                        return !usedAccountKeys.has(String(k));
+                    }) || activeMatches[0] || null)
+                    : activeMatches;
                 if (activeMatch) {
                     const daysRem = getDaysRemainingForAccount(activeMatch);
                     if (daysRem === null || daysRem <= 15 || stateData.isRenewal === true) {
+                        const key = activeMatch.rowNumber || activeMatch._rowNumber || `${activeMatch.Streaming || ''}:${activeMatch.correo || activeMatch.Correo || ''}`;
+                        if (key) usedAccountKeys.add(String(key));
                         return { ...activeMatch, ...item, rowNumber: activeMatch.rowNumber || activeMatch._rowNumber, correo: activeMatch.correo || activeMatch.Correo, isRenewal: true, type: 'renewal' };
                     }
                 }

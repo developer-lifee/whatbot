@@ -1164,9 +1164,64 @@ async function adjustDurationToMatchAmount(stateData, paidAmount, userId) {
             }
         }
 
+        // 1.3b Validar suma total de TODAS las cuentas activas de userAccounts (1 mes y múltiplos de meses, con y sin descuento de combo)
+        // Incluso si tienen fechas de corte distintas o más de 10 días de vigencia
+        let maxSingleUnitPrice = 0;
+        userAccounts.forEach(acc => {
+            const catP = getPlatformPriceFromExcel(acc, platforms);
+            const rawIng = parseFloat(acc["Ingreso Mensual2"] || acc["ingreso mensual"] || acc.precio || acc.Precio || 0);
+            const candidateMax = Math.max(catP || 0, (!isNaN(rawIng) && rawIng >= 4000) ? rawIng : 0);
+            if (candidateMax > maxSingleUnitPrice) maxSingleUnitPrice = candidateMax;
+        });
+
+        if (userAccounts.length > 1) {
+            let totalAllBase = 0;
+            let totalAllExcel = 0;
+            userAccounts.forEach(acc => {
+                const catP = getPlatformPriceFromExcel(acc, platforms);
+                const rawIng = parseFloat(acc["Ingreso Mensual2"] || acc["ingreso mensual"] || acc.precio || acc.Precio || 0);
+                totalAllBase += catP;
+                totalAllExcel += (!isNaN(rawIng) && rawIng >= 4000) ? rawIng : catP;
+            });
+
+            const allWithDiscount = Math.max(0, totalAllBase - ((userAccounts.length - 1) * 1000));
+            const allExcelWithDiscount = Math.max(0, totalAllExcel - ((userAccounts.length - 1) * 1000));
+
+            if (Math.abs(paidAmount - allWithDiscount) <= 2000 ||
+                Math.abs(paidAmount - totalAllBase) <= 2000 ||
+                (totalAllExcel > 0 && (Math.abs(paidAmount - totalAllExcel) <= 2000 || Math.abs(paidAmount - allExcelWithDiscount) <= 2000))) {
+                console.log(`[Duration Adjuster] ✅ Cliente tiene ${userAccounts.length} cuentas activas totales y el monto $${paidAmount} cubre la renovación completa (1 mes). Renovando todas.`);
+                stateData.durationMonths = 1;
+                stateData.total = paidAmount;
+                stateData.items = userAccounts;
+                stateData.isRenewal = true;
+                stateData.leftoverAmount = 0;
+                return;
+            }
+
+            for (let m = 2; m <= 12; m++) {
+                const multiAllDisc = Math.max(0, (totalAllBase * m) - ((userAccounts.length - 1) * 1000 * m));
+                const multiAllBase = totalAllBase * m;
+                const multiAllExcel = totalAllExcel * m;
+                const multiAllExcelDisc = Math.max(0, (totalAllExcel * m) - ((userAccounts.length - 1) * 1000 * m));
+                if (Math.abs(paidAmount - multiAllDisc) <= 2000 ||
+                    Math.abs(paidAmount - multiAllBase) <= 2000 ||
+                    (totalAllExcel > 0 && (Math.abs(paidAmount - multiAllExcel) <= 2000 || Math.abs(paidAmount - multiAllExcelDisc) <= 2000))) {
+                    console.log(`[Duration Adjuster] ✅ Monto pagado $${paidAmount} coincide con renovación de ${m} meses para TODAS las ${userAccounts.length} cuentas activas.`);
+                    stateData.durationMonths = m;
+                    stateData.total = paidAmount;
+                    stateData.items = userAccounts;
+                    stateData.isRenewal = true;
+                    stateData.leftoverAmount = 0;
+                    return;
+                }
+            }
+        }
+
         // 2. Probar si paidAmount coincide con la renovación de 1 sola cuenta por M meses (evaluar ANTES de combos mixtos para evitar falsos combos en pagos multimensuales)
-        // ¡REGLA DE SEGURIDAD ESTRICTA!: Si el cliente tiene múltiples cuentas activas (>= 2) que están venciendo en la misma fecha o ciclo,
-        // NUNCA debemos asignar arbitrariamente el pago completo a meses adelantados de 1 sola cuenta ignorando las demás!
+        // ¡REGLA DE SEGURIDAD ESTRICTA!: Si el cliente tiene múltiples cuentas activas (>= 2) y están venciendo en ciclo cercano,
+        // o si el monto pagado supera 1 mes de la cuenta individual más cara, o si mencionó múltiples plataformas / renovar todas,
+        // NUNCA debemos asignar arbitrariamente el pago completo a N meses adelantados de 1 sola cuenta ignorando las demás sin confirmación!
         const hasMultipleExpiring = userAccounts.filter(acc => {
             const d = acc.deben || acc.vencimiento;
             if (!d) return false;
@@ -1175,7 +1230,14 @@ async function adjustDurationToMatchAmount(stateData, paidAmount, userId) {
             return Math.round((jsD.getTime() - Date.now()) / (86400 * 1000)) <= 10;
         }).length >= 2;
 
-        if (!hasMultipleExpiring) {
+        const contextText = `${(stateData._lastOcrCheck && stateData._lastOcrCheck.inferredPlatform) || ''} ${stateData.inferredPlatform || ''} ${stateData.platform || ''} ${stateData.lastMessage || ''}`.toLowerCase();
+        const platMentionPatterns = ['netflix', 'disney', 'max', 'hbo', 'prime', 'amazon', 'spotify', 'youtube', 'apple', 'crunchyroll', 'vix', 'paramount', 'canva', 'chatgpt', 'gpt', 'claude', 'gemini', 'microsoft', 'platzi'];
+        const mentionedPlatsCount = platMentionPatterns.filter(kw => contextText.includes(kw)).length;
+        const mentionedMultiOrAll = mentionedPlatsCount >= 2 || /\b(todas|todos|ambas|ambos|todo|completa|completas|juntas|juntos|renovar\s+todo)\b/i.test(contextText);
+        const exceedsSingleAccountOneMonth = maxSingleUnitPrice > 0 && paidAmount > maxSingleUnitPrice + 500;
+        const blockSingleAccountMultiMonth = userAccounts.length >= 2 && (hasMultipleExpiring || exceedsSingleAccountOneMonth || mentionedMultiOrAll);
+
+        if (!blockSingleAccountMultiMonth) {
             for (const acc of userAccounts) {
                 const accStream = (acc.Streaming || "").toUpperCase();
                 const isPlatziPersonal = accStream.includes('PLATZI') && !accStream.includes('COMPARTIDA');
@@ -1197,7 +1259,8 @@ async function adjustDurationToMatchAmount(stateData, paidAmount, userId) {
                     (!isNaN(rawExcelPrice) && rawExcelPrice >= 4000) ? rawExcelPrice : 0
                 ].filter((p, idx, arr) => p > 0 && arr.indexOf(p) === idx);
 
-                for (let m = 1; m <= 12; m++) {
+                const maxMonthsToCheck = userAccounts.length >= 2 ? 1 : 12;
+                for (let m = 1; m <= maxMonthsToCheck; m++) {
                     for (const unitPrice of candidatePrices) {
                         const expectedTotal = unitPrice * m;
                         const tolerance = m === 1
@@ -1215,6 +1278,8 @@ async function adjustDurationToMatchAmount(stateData, paidAmount, userId) {
                     }
                 }
             }
+        } else {
+            console.log(`[Duration Adjuster] 🛡️ Bloqueada auto-asignación individual multimensual para @${userId} (${userAccounts.length} cuentas activas, pago $${paidAmount}, maxIndividual $${maxSingleUnitPrice}).`);
         }
 
         // 1.4 DETECCIÓN MIXTA: 1 Renovación + 1 Compra Nueva (ej. Caso Julian Rodríguez: Amazon + Netflix = $22.000)

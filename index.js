@@ -9399,6 +9399,12 @@ REGLAS:
                 const { adjustDurationToMatchAmount } = require('./billingService');
                 await adjustDurationToMatchAmount(stateData, check.amount, userId);
 
+                if (userAccounts && userAccounts.length >= 2 && stateData.isRenewal && stateData.items && stateData.items.length === 1 && Number(stateData.durationMonths) > 1) {
+                    stateData.forceMultiRenewalSelection = true;
+                    stateData.items = userAccounts.map(acc => ({ ...acc, isRenewal: true, type: 'renewal' }));
+                    stateData.durationMonths = 1;
+                }
+
                 let currentCheckAmount = check.amount || 0;
                 let previousCheckPaid = (stateData.checkAmount && stateData.checkAmount !== currentCheckAmount) ? stateData.checkAmount : 0;
                 let totalPaidSoFar = previousCheckPaid + currentCheckAmount;
@@ -9549,8 +9555,8 @@ REGLAS:
 
                                         const stateTotal = stateData.total || stateData.checkAmount || 0;
                                         // Si el monto pagado cubre exactamente el total de todas las cuentas o coincide con stateData.total:
-                                        if (check.amount === stateTotal || (totalExpectedAll > 0 && Math.abs(check.amount - totalExpectedAll) <= 1000) || (stateTotal > 0 && Math.abs(check.amount - stateTotal) <= 1000)) {
-                                            console.log(`[PAYMENT AUTO-RENEW ALL] ✅ El monto de $${check.amount} coincide con el total de todas las cuentas (${validItems.length} cuentas). Auto-renovando todas sin preguntar.`);
+                                        if (!stateData.forceMultiRenewalSelection && (check.amount === stateTotal || (totalExpectedAll > 0 && Math.abs(check.amount - totalExpectedAll) <= 1000) || (stateTotal > 0 && Math.abs(check.amount - stateTotal) <= 1000))) {
+                                            console.log(`[PAYMENT AUTO-RENEW ALL] ✅ El monto de ${check.amount} coincide con el total de todas las cuentas (${validItems.length} cuentas). Auto-renovando todas sin preguntar.`);
                                             stateData.items = validItems;
                                             // Continuar directamente a la validación y entrega automática de todas
                                         } else {
@@ -9561,7 +9567,7 @@ REGLAS:
                                                 return diffDays <= 7;
                                             });
 
-                                            const candidateList = urgentItems.length > 0 ? urgentItems : validItems;
+                                            const candidateList = (!stateData.forceMultiRenewalSelection && urgentItems.length > 0) ? urgentItems : validItems;
                                             const formatDateForDisplay = (rawVal) => {
                                                 if (!rawVal) return "N/A";
                                                 const d = getJsDateFromExcel(rawVal);
