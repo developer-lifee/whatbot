@@ -1156,7 +1156,9 @@ async function calculateDailyAccounting() {
   redFlags.sort((a, b) => a.net_balance - b.net_balance);
 
   // 3. Procesar egresos adicionales u otros registrados del día en cash_flow_entries (flujo de caja real)
-  const todayStr = now.toISOString().slice(0, 10);
+  // Nota: NOMINA y REEMBOLSO se contabilizan en sus propios módulos mensuales (Nómina Asesores / Reembolsos)
+  // y NO deben mezclarse dentro de Egreso Cuentas Matriz (Inventario).
+  const todayStr = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Bogota' }).format(new Date());
   const [entries] = await pool.query(
     'SELECT * FROM cash_flow_entries WHERE entry_date = ?',
     [todayStr]
@@ -1164,6 +1166,7 @@ async function calculateDailyAccounting() {
   
   entries.forEach(entry => {
     const plat = entry.platform ? entry.platform.toUpperCase().trim() : 'OTROS';
+    if (plat === 'NOMINA' || plat === 'REEMBOLSO') return;
     if (!dailyAccounting[plat]) {
       dailyAccounting[plat] = {
         platform: entry.platform || 'OTROS',
@@ -1241,7 +1244,7 @@ async function calculateDailyAccounting() {
   const globalPorcentajeUtilidad = globalIngresoTotal > 0 ? (globalUtilidadTotal / globalIngresoTotal) * 100 : 0;
   const globalMonthlyProfit = globalMonthlyIncome - globalMonthlyCost;
 
-  // Proyección de nómina y salarios de asesores
+  // Proyección de nómina y salarios de asesores (activos + liquidaciones/adelantos pagados este mes a inactivos)
   let salariesProjection = null;
   try {
     salariesProjection = await getEstimatedSalariesProjection();
@@ -1249,9 +1252,25 @@ async function calculateDailyAccounting() {
     console.error('[Accounting Service] Error al obtener proyección salarios:', errSal.message);
   }
 
+  // Reembolsos reales netos del mes en curso (refunds_log)
+  const currentMonthStr = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Bogota' }).format(new Date()).slice(0, 7);
+  let monthlyRefunds = 0;
+  let monthlyRefundsCount = 0;
+  try {
+    await ensureRefundsTable();
+    const [[refRow]] = await pool.query(
+      'SELECT COUNT(*) as cnt, COALESCE(SUM(net_refund_amount), 0) as total FROM refunds_log WHERE DATE_FORMAT(refund_date, "%Y-%m") = ?',
+      [currentMonthStr]
+    );
+    monthlyRefunds = Number(refRow?.total || 0);
+    monthlyRefundsCount = Number(refRow?.cnt || 0);
+  } catch (errRef) {
+    console.error('[Accounting Service] Error al consultar reembolsos del mes:', errRef.message);
+  }
+
   const projectedSalariesAmount = salariesProjection ? salariesProjection.projected_monthly : 2600000;
   const fixedInfraMonthly = 46000; // VPS Hostinger anual ($20.000/mes) + DeepSeek API (~$26.000/mes)
-  const monthlyProfitPostSalaries = globalMonthlyProfit - projectedSalariesAmount - fixedInfraMonthly;
+  const monthlyProfitPostSalaries = globalMonthlyProfit - projectedSalariesAmount - fixedInfraMonthly - monthlyRefunds;
   const dailyProfitPostSalaries = monthlyProfitPostSalaries / 30;
 
   const activeRows = rows.filter(r => r.ingreso_total > 0 || r.egreso_total > 0);
@@ -1334,6 +1353,8 @@ async function calculateDailyAccounting() {
       mensual_utilidad: globalMonthlyProfit,
       fixed_infra_monthly: fixedInfraMonthly,
       fixed_infra_breakdown: { vps: 20000, deepseek: 26000 },
+      monthly_refunds: monthlyRefunds,
+      monthly_refunds_count: monthlyRefundsCount,
       salaries_projection: salariesProjection,
       mensual_utilidad_post_salarios: monthlyProfitPostSalaries,
       diario_utilidad_post_salarios: dailyProfitPostSalaries
@@ -1398,6 +1419,69 @@ async function getEstimatedSalariesProjection() {
         monthly_total: monthlyTotal
       });
     });
+
+    // Incluir liquidaciones pagadas y adelantos del mes actual para asesores retirados/inactivos (no incluidos arriba)
+    const currentMonthStr = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Bogota' }).format(new Date()).slice(0, 7);
+    const activeAgentIds = new Set(agents.map(a => Number(a.id)));
+    try {
+      const [paidInactiveRows] = await pool.query(
+        `SELECT mp.agent_id, a.fullname, SUM(mp.total_payment) as paid_total, SUM(mp.total_hours) as paid_hours
+         FROM monthly_payroll mp
+         JOIN agents a ON mp.agent_id = a.id
+         WHERE mp.payroll_month = ? AND mp.status = 'paid'
+         GROUP BY mp.agent_id, a.fullname`,
+        [currentMonthStr]
+      );
+      const [advInactiveRows] = await pool.query(
+        `SELECT ab.agent_id, a.fullname, SUM(ABS(ab.amount)) as adv_total
+         FROM agent_bonuses ab
+         JOIN agents a ON ab.agent_id = a.id
+         WHERE ab.bonus_month = ? AND ab.amount < 0
+         GROUP BY ab.agent_id, a.fullname`,
+        [currentMonthStr]
+      );
+
+      const inactiveMap = {};
+      paidInactiveRows.forEach(r => {
+        if (activeAgentIds.has(Number(r.agent_id))) return;
+        inactiveMap[r.agent_id] = {
+          agent_id: r.agent_id,
+          fullname: r.fullname,
+          paid_total: Number(r.paid_total || 0),
+          paid_hours: Number(r.paid_hours || 0),
+          adv_total: 0
+        };
+      });
+      advInactiveRows.forEach(r => {
+        if (activeAgentIds.has(Number(r.agent_id))) return;
+        if (!inactiveMap[r.agent_id]) {
+          inactiveMap[r.agent_id] = {
+            agent_id: r.agent_id,
+            fullname: r.fullname,
+            paid_total: 0,
+            paid_hours: 0,
+            adv_total: 0
+          };
+        }
+        inactiveMap[r.agent_id].adv_total += Number(r.adv_total || 0);
+      });
+
+      Object.values(inactiveMap).forEach(inact => {
+        const totalSettled = Math.round(inact.paid_total + inact.adv_total);
+        if (totalSettled > 0) {
+          breakdown.push({
+            agent_id: inact.agent_id,
+            fullname: `${inact.fullname} (Liquidación + Adelantos)`,
+            weekly_hours: 0,
+            monthly_hours: Math.round(inact.paid_hours * 10) / 10,
+            monthly_total: totalSettled,
+            is_settled: true
+          });
+        }
+      });
+    } catch (inactErr) {
+      console.warn('[Accounting Service] Error al consultar liquidaciones/adelantos de inactivos:', inactErr.message);
+    }
 
     const projectedMonthlyHours = Math.round(totalAvgWeeklyHours * 4.33 * 10) / 10;
     const byHoursRules = breakdown.reduce((sum, b) => sum + b.monthly_total, 0) || 2450000;
