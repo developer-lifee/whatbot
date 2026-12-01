@@ -5180,7 +5180,7 @@ client.on('ready', () => {
     });
 
     // Iniciar Automatización Diaria (9am y 2pm)
-    initDailyAutomation(client, userStates, pendingConfirmations, GROUP_ID);
+    initDailyAutomation(client, userStates, pendingConfirmations, GROUP_ID, () => globalBotSleep);
 
     // Iniciar Motor de Recordatorios de WhatsApp
     try {

@@ -6,12 +6,13 @@ const { shortenUrl } = require('./urlShortenerService');
 let automationInitialized = false;
 let cobrosJob = null;
 let lastCobrosExecutionDate = null;
+let isBotSleepingFn = () => false;
 
 /**
  * Programa dinámicamente la tarea de cobros para el día actual:
  * siempre exactamente 30 minutos después de la hora de entrada del soporte.
  */
-async function scheduleDailyCobros(client, userStates, pendingConfirmations, groupId) {
+async function scheduleDailyCobros(client, userStates, pendingConfirmations, groupId, isBotSleeping = isBotSleepingFn) {
     try {
         const { getTodayAutoCobrosTime, getNowInBogota } = require('./supportScheduleService');
         const cobrosInfo = await getTodayAutoCobrosTime();
@@ -26,6 +27,20 @@ async function scheduleDailyCobros(client, userStates, pendingConfirmations, gro
         // Programar cron para el minuto y hora calculados
         cobrosJob = schedule.scheduleJob(`${cobrosInfo.minute} ${cobrosInfo.hour} * * *`, async () => {
             const todayStr = getNowInBogota().toISOString().split('T')[0];
+
+            if (typeof isBotSleeping === 'function' && isBotSleeping()) {
+                console.log(`⏸️ [AUTOMATION] Bot en modo dormido (en pausa). Se omiten los cobros automáticos de hoy (${todayStr}).`);
+                try {
+                    const chat = await client.getChatById(groupId);
+                    if (chat) {
+                        await chat.sendMessage('😴 *COBROS AUTOMÁTICOS OMITIDOS*\n\nEl bot se encuentra en estado *EN PAUSA (DORMIDO)*, por lo que no se enviaron los cobros automáticos programados para hoy.');
+                    }
+                } catch (e) {
+                    console.error('Error notificando omisión de cobros al grupo admin:', e.message);
+                }
+                return;
+            }
+
             if (lastCobrosExecutionDate === todayStr) {
                 console.log(`[AUTOMATION] Los cobros de hoy (${todayStr}) ya fueron ejecutados previamente.`);
                 return;
@@ -64,8 +79,13 @@ async function scheduleDailyCobros(client, userStates, pendingConfirmations, gro
  * @param {Map} userStates - Los estados actuales de los usuarios.
  * @param {Map} pendingConfirmations - Las confirmaciones de cobro pendientes.
  * @param {string} groupId - El ID del grupo de administración para reportes.
+ * @param {Function} [isBotSleeping] - Getter que indica si el bot está en modo dormido (pausado).
  */
-function initDailyAutomation(client, userStates, pendingConfirmations, groupId) {
+function initDailyAutomation(client, userStates, pendingConfirmations, groupId, isBotSleeping) {
+    if (typeof isBotSleeping === 'function') {
+        isBotSleepingFn = isBotSleeping;
+    }
+
     if (automationInitialized) {
         console.log('⏰ [AUTOMATION] Tareas ya inicializadas previamente. Ignorando reprogramación.');
         return;
@@ -83,12 +103,12 @@ function initDailyAutomation(client, userStates, pendingConfirmations, groupId) 
     }
 
     // 1. COBROS AUTOMÁTICOS DINÁMICOS (Siempre media hora después de la hora de entrada)
-    scheduleDailyCobros(client, userStates, pendingConfirmations, groupId);
+    scheduleDailyCobros(client, userStates, pendingConfirmations, groupId, isBotSleepingFn);
 
     // Recalcular y reprogramar los cobros cada día a las 00:05 AM (Bogotá) según la entrada de ese día
     schedule.scheduleJob('5 0 * * *', async () => {
         console.log('🔄 [AUTOMATION] Recalculando hora dinámica de cobros para el nuevo día...');
-        await scheduleDailyCobros(client, userStates, pendingConfirmations, groupId);
+        await scheduleDailyCobros(client, userStates, pendingConfirmations, groupId, isBotSleepingFn);
     });
 
     // 2. REPORTE DE VENCIMIENTOS (12:00 PM)
