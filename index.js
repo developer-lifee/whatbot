@@ -3461,38 +3461,10 @@ app.get('/api/admin/tickets/metrics', async (req, res) => {
 // Rutas de catálogo, disponibilidad, analítica, contabilidad y streaming desacopladas
 registerAdminCatalogAndAccountingRoutes(app, routeContext);
 
+const { downloadMediaWithRetry: sharedDownloadMediaWithRetry, bootstrapWWebJsClientReady, cleanSessionLocks } = require('./services/waTransportHelper');
+
 async function downloadMediaWithRetry(msg, retries = 3, delay = 1500) {
-    if (!msg || !msg.hasMedia) return null;
-
-    // 1. Intento prioritario: descifrado nativo directo desde CDN de WhatsApp (inmune a fallos de navegador)
-    try {
-        const { downloadMediaDirect } = require('./mediaDecryptService');
-        const directMedia = await downloadMediaDirect(msg);
-        if (directMedia && directMedia.data) {
-            return directMedia;
-        }
-    } catch (directErr) {
-        console.warn('[Media Download] Descifrado directo omitido/falló:', directErr.message);
-    }
-
-    // 2. Fallback estándar a través de whatsapp-web.js
-    for (let i = 0; i < retries; i++) {
-        try {
-            const media = await Promise.race([
-                msg.downloadMedia(),
-                new Promise((_, reject) => setTimeout(() => reject(new Error("Timeout (25s)")), 25000))
-            ]);
-            if (media && media.data) {
-                return media;
-            }
-        } catch (err) {
-            console.warn(`[Media Download] Intento ${i + 1}/${retries} fallido: ${err.message}`);
-        }
-        if (i < retries - 1) {
-            await new Promise(res => setTimeout(res, delay));
-        }
-    }
-    return null;
+    return sharedDownloadMediaWithRetry(msg, { retries, delayMs: delay, timeoutMs: 25000, requireHasMedia: true });
 }
 
 async function resolveJidForPhone(phone) {
@@ -4536,106 +4508,15 @@ registerSaasBotRoutes(app, routeContext);
 async function ensureClientReady() {
     if (!client || !client.pupPage) return false;
     try {
-        // Auto-cerrar modales ("Novedades en WhatsApp Web", etc.)
-        await client.pupPage.evaluate(() => {
-            const buttons = Array.from(document.querySelectorAll('button, div[role="button"]'));
-            const continueBtn = buttons.find(b => b.innerText && (
-                b.innerText.toLowerCase().includes('continuar') || 
-                b.innerText.toLowerCase().includes('aceptar') ||
-                b.innerText.toLowerCase().includes('entendido')
-            ));
-            if (continueBtn) continueBtn.click();
-        }).catch(() => {});
-
-        const hasStore = await client.pupPage.evaluate(() => typeof window.Store !== 'undefined');
-        if (!hasStore) return false;
-
-        const hasWWebJS = await client.pupPage.evaluate(() => typeof window.WWebJS !== 'undefined');
-        if (!hasWWebJS) {
-            console.log('🔧 [WhatsApp Fix] Inyectando LoadUtils en WhatsApp Web...');
-            const { LoadUtils } = require('whatsapp-web.js/src/util/Injected/Utils');
-            await client.pupPage.evaluate(LoadUtils);
-            console.log('🔧 [WhatsApp Fix] LoadUtils inyectado exitosamente.');
-        }
-
-        // Polyfill MsgKey._serialized para evitar que chat.fetchMessages pierda todos los mensajes
-        await client.pupPage.evaluate(() => {
-            try {
-                const WAWebMsgKey = window.require ? window.require('WAWebMsgKey') : null;
-                if (WAWebMsgKey && WAWebMsgKey.prototype && !WAWebMsgKey.prototype._serialized) {
-                    Object.defineProperty(WAWebMsgKey.prototype, '_serialized', {
-                        get() { return this.toString(); },
-                        configurable: true
-                    });
-                }
-            } catch (e) {}
-        }).catch(() => {});
-
-        if (!client.info || !client.info.wid) {
-            const ClientInfo = require('whatsapp-web.js/src/structures/ClientInfo');
-            const InterfaceController = require('whatsapp-web.js/src/util/InterfaceController');
-            const infoData = await client.pupPage.evaluate(() => {
-                const user = window.Store.User ? (
-                    (typeof window.Store.User.getMaybeMePnUser === 'function' && window.Store.User.getMaybeMePnUser()) ||
-                    (typeof window.Store.User.getMaybeMeLidUser === 'function' && window.Store.User.getMaybeMeLidUser()) ||
-                    null
-                ) : null;
-                const conn = window.Store.Conn ? window.Store.Conn.serialize() : {};
-                return { ...conn, wid: user };
-            });
-            if (infoData && infoData.wid) {
-                client.info = new ClientInfo(client, infoData);
-                client.interface = new InterfaceController(client);
-                console.log('🔧 [WhatsApp Fix] ClientInfo inicializado para:', client.info.wid._serialized);
+        return await bootstrapWWebJsClientReady(client, {
+            logPrefix: '[WhatsApp Fix]',
+            onReady: () => {
+                currentWhatsappStatus = 'CONNECTED';
+                console.log('🎉 [WhatsApp Fix] Conexión completada. Emitiendo ready...');
+                client.emit('ready');
+                broadcastSseEvent('status', { status: currentWhatsappStatus });
             }
-        }
-
-        const hasPageListeners = await client.pupPage.evaluate(() => Boolean(window.__whatbotListenersAttached)).catch(() => false);
-        if (!client._eventsAttached || !hasPageListeners) {
-            console.log(`🔧 [WhatsApp Fix] Adjuntando listeners de eventos... (${!hasPageListeners ? 'página recargada o sin listeners' : 'arranque inicial'})`);
-            let attachedInPage = false;
-            try {
-                await Promise.race([
-                    client.attachEventListeners(),
-                    new Promise((_, reject) => setTimeout(() => reject(new Error('attachEventListeners timeout (15s)')), 15000))
-                ]);
-                attachedInPage = true;
-                console.log('🔧 [WhatsApp Fix] Listeners de eventos adjuntados correctamente.');
-            } catch (attErr) {
-                console.warn('⚠️ [WhatsApp Fix] attachEventListeners falló o dio timeout:', attErr.message);
-                // Inyectar directamente el listener básico de mensajes en la página (útil tras recarga de WhatsApp Web)
-                attachedInPage = await client.pupPage.evaluate(() => {
-                    try {
-                        if (window.Store && window.Store.Msg && typeof window.onAddMessageEvent === 'function') {
-                            window.Store.Msg.off('add');
-                            window.Store.Msg.on('add', (msg) => {
-                                if (msg && msg.isNewMsg && window.WWebJS) {
-                                    window.onAddMessageEvent(window.WWebJS.getMessageModel(msg));
-                                }
-                            });
-                            return true;
-                        }
-                    } catch (_) {}
-                    return false;
-                }).catch(() => false);
-                if (attachedInPage) {
-                    console.log('🔧 [WhatsApp Fix] Listener directo Store.Msg.on("add") re-inyectado correctamente.');
-                }
-            }
-            if (attachedInPage) {
-                await client.pupPage.evaluate(() => { window.__whatbotListenersAttached = true; }).catch(() => {});
-                client._eventsAttached = true;
-            }
-        }
-
-        if (!client._readyEmitted) {
-            client._readyEmitted = true;
-            currentWhatsappStatus = 'CONNECTED';
-            console.log('🎉 [WhatsApp Fix] Conexión completada. Emitiendo ready...');
-            client.emit('ready');
-            broadcastSseEvent('status', { status: currentWhatsappStatus });
-        }
-        return true;
+        });
     } catch (err) {
         console.error('⚠️ [WhatsApp Fix] Error en ensureClientReady:', err.message);
         return false;
@@ -13715,26 +13596,10 @@ async function startClientWithRetries(maxRetries = 5) {
             if (killOrphanChromiumForProfile() > 0) {
                 await new Promise(r => setTimeout(r, 1500));
             }
-            const sessionDirs = [
+            [
                 path.join(__dirname, 'wwebjs_auth', 'session'),
-                path.join(__dirname, 'wwebjs_auth', 'session', 'Default'),
-                path.join(__dirname, '.wwebjs_auth', 'session'),
-                path.join(__dirname, '.wwebjs_auth', 'session', 'Default')
-            ];
-            sessionDirs.forEach(dir => {
-                if (fs.existsSync(dir)) {
-                    ['SingletonLock', 'SingletonSocket', 'SingletonCookie', 'parent_singleton_lock'].forEach(lockFile => {
-                        const lockPath = path.join(dir, lockFile);
-                        try {
-                            const stat = fs.lstatSync(lockPath);
-                            if (stat) {
-                                fs.unlinkSync(lockPath);
-                                console.log(`🧹 [Startup Clean] ${lockFile} obsoleto eliminado en ${dir}`);
-                            }
-                        } catch (e) { }
-                    });
-                }
-            });
+                path.join(__dirname, '.wwebjs_auth', 'session')
+            ].forEach(dir => cleanSessionLocks(dir, '[Startup Clean]'));
 
             await client.initialize();
             attachBrowserWatchdog();

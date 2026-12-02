@@ -5,6 +5,12 @@ const { Client, LocalAuth, MessageMedia } = require('whatsapp-web.js');
 const { pool } = require('../database');
 const elevenLabsService = require('./elevenLabsService');
 const { callAgyCli, extractJsonFromAgyOutput } = require('../cliAgentService');
+const {
+  withTimeout,
+  cleanSessionLocks,
+  downloadMediaWithRetry,
+  bootstrapWWebJsClientReady
+} = require('./waTransportHelper');
 
 const SESSIONS_ROOT = path.join(__dirname, '..', 'saas_wa_sessions');
 if (!fs.existsSync(SESSIONS_ROOT)) {
@@ -1232,27 +1238,14 @@ Reglas para decidir:
   };
 }
 
-function withTimeout(promise, ms, label = 'Operación excedió el tiempo límite') {
-  let timer;
-  return Promise.race([
-    promise,
-    new Promise((_, reject) => {
-      timer = setTimeout(() => reject(new Error(label)), ms);
-    })
-  ]).finally(() => clearTimeout(timer));
-}
-
 async function transcribeIncomingVoiceMessage(tenantId, msg) {
   try {
-    let media = null;
-    try {
-      const { downloadMediaDirect } = require('../mediaDecryptService');
-      media = await withTimeout(downloadMediaDirect(msg), 12000, 'Timeout descarga directa de audio');
-    } catch (_) {}
-
-    if ((!media || !media.data) && typeof msg?.downloadMedia === 'function') {
-      media = await withTimeout(msg.downloadMedia(), 15000, 'Timeout downloadMedia de audio').catch(() => null);
-    }
+    const media = await downloadMediaWithRetry(msg, {
+      retries: 2,
+      delayMs: 1200,
+      timeoutMs: 15000,
+      requireHasMedia: false
+    });
 
     if (!media || !media.data) {
       console.warn(`[SaaS Bot #${tenantId}] ⚠️ No se pudo descargar la nota de voz entrante.`);
@@ -1350,13 +1343,7 @@ function getTenantSessionDir(tenantId) {
 }
 
 function cleanChromiumLocks(dir) {
-  if (!fs.existsSync(dir)) return;
-  for (const file of ['SingletonLock', 'SingletonSocket', 'SingletonCookie']) {
-    const target = path.join(dir, file);
-    if (fs.existsSync(target)) {
-      try { fs.rmSync(target, { force: true }); } catch {}
-    }
-  }
+  return cleanSessionLocks(dir, '[SaaS WA]');
 }
 
 function getTenantSessionState(tenantId) {
@@ -1725,123 +1712,16 @@ async function handleIncomingTenantMessage(tenantId, msg) {
 async function ensureTenantClientReady(id, client, stateObj) {
   if (!client || !client.pupPage || stateObj?.manualStop) return false;
   try {
-    await client.pupPage.evaluate(() => {
-      const buttons = Array.from(document.querySelectorAll('button, div[role="button"]'));
-      const continueBtn = buttons.find(b => b.innerText && (
-        b.innerText.toLowerCase().includes('continuar') ||
-        b.innerText.toLowerCase().includes('aceptar') ||
-        b.innerText.toLowerCase().includes('entendido')
-      ));
-      if (continueBtn) continueBtn.click();
-    }).catch(() => {});
-
-    const hasStore = await client.pupPage.evaluate(() => typeof window.Store !== 'undefined').catch(() => false);
-    if (!hasStore) return false;
-
-    const hasWWebJS = await client.pupPage.evaluate(() => typeof window.WWebJS !== 'undefined').catch(() => false);
-    if (!hasWWebJS) {
-      const { LoadUtils } = require('whatsapp-web.js/src/util/Injected/Utils');
-      await client.pupPage.evaluate(LoadUtils);
-    }
-
-    await client.pupPage.evaluate(() => {
-      try {
-        const WAWebMsgKey = window.require ? window.require('WAWebMsgKey') : null;
-        if (WAWebMsgKey && WAWebMsgKey.prototype && !WAWebMsgKey.prototype._serialized) {
-          Object.defineProperty(WAWebMsgKey.prototype, '_serialized', {
-            get() { return this.toString(); },
-            configurable: true
-          });
-        }
-      } catch (_) {}
-    }).catch(() => {});
-
-    if (!client.info || !client.info.wid) {
-      const ClientInfo = require('whatsapp-web.js/src/structures/ClientInfo');
-      const InterfaceController = require('whatsapp-web.js/src/util/InterfaceController');
-      const infoData = await client.pupPage.evaluate(() => {
-        const user = window.Store.User ? (
-          (typeof window.Store.User.getMaybeMePnUser === 'function' && window.Store.User.getMaybeMePnUser()) ||
-          (typeof window.Store.User.getMaybeMeLidUser === 'function' && window.Store.User.getMaybeMeLidUser()) ||
-          null
-        ) : null;
-        const conn = window.Store.Conn ? window.Store.Conn.serialize() : {};
-        return { ...conn, wid: user };
-      }).catch(() => null);
-      if (infoData && infoData.wid) {
-        client.info = new ClientInfo(client, infoData);
-        client.interface = new InterfaceController(client);
+    const ok = await bootstrapWWebJsClientReady(client, {
+      logPrefix: `[SaaS Bot #${id}]`,
+      onReady: () => {
+        console.log(`[SaaS Bot #${id}] 🎉 Conexión completada tras autenticación. Emitiendo ready...`);
+        client.emit('ready');
       }
-    }
+    });
+    if (!ok) return false;
 
-    const listenerStatus = await client.pupPage.evaluate(() => ({
-      attachedFlag: Boolean(window.__whatbotListenersAttached),
-      hasBinding: typeof window.onAddMessageEvent === 'function'
-    })).catch(() => ({ attachedFlag: false, hasBinding: false }));
-
-    if (!client._eventsAttached || (!listenerStatus.attachedFlag && !listenerStatus.hasBinding)) {
-      let attachedInPage = false;
-      if (listenerStatus.hasBinding) {
-        attachedInPage = await client.pupPage.evaluate(() => {
-          try {
-            if (window.Store && window.Store.Msg && typeof window.onAddMessageEvent === 'function') {
-              if (!window.__whatbotMsgAddAttached) {
-                window.Store.Msg.on('add', (msg) => {
-                  if (msg && msg.isNewMsg && window.WWebJS) {
-                    window.onAddMessageEvent(window.WWebJS.getMessageModel(msg));
-                  }
-                });
-                window.__whatbotMsgAddAttached = true;
-              }
-              return true;
-            }
-          } catch (_) {}
-          return true;
-        }).catch(() => true);
-      } else {
-        try {
-          await Promise.race([
-            client.attachEventListeners(),
-            new Promise((_, reject) => setTimeout(() => reject(new Error('attachEventListeners timeout (15s)')), 15000))
-          ]);
-          attachedInPage = true;
-        } catch (attErr) {
-          const isAlreadyBound = /already exists/i.test(String(attErr?.message || ''));
-          if (!isAlreadyBound) {
-            console.warn(`[SaaS Bot #${id}] ⚠️ attachEventListeners falló o dio timeout:`, attErr.message);
-          }
-          attachedInPage = await client.pupPage.evaluate(() => {
-            try {
-              if (window.Store && window.Store.Msg && typeof window.onAddMessageEvent === 'function') {
-                if (!window.__whatbotMsgAddAttached) {
-                  window.Store.Msg.on('add', (msg) => {
-                    if (msg && msg.isNewMsg && window.WWebJS) {
-                      window.onAddMessageEvent(window.WWebJS.getMessageModel(msg));
-                    }
-                  });
-                  window.__whatbotMsgAddAttached = true;
-                }
-                return true;
-              }
-            } catch (_) {}
-            return false;
-          }).catch(() => false);
-        }
-      }
-      if (attachedInPage) {
-        await client.pupPage.evaluate(() => { window.__whatbotListenersAttached = true; }).catch(() => {});
-        client._eventsAttached = true;
-      }
-    } else if (listenerStatus.hasBinding && !client._eventsAttached) {
-      await client.pupPage.evaluate(() => { window.__whatbotListenersAttached = true; }).catch(() => {});
-      client._eventsAttached = true;
-    }
-
-    if (!client._readyEmitted) {
-      client._readyEmitted = true;
-      console.log(`[SaaS Bot #${id}] 🎉 Conexión completada tras autenticación. Emitiendo ready...`);
-      client.emit('ready');
-    } else if (stateObj && stateObj.status !== 'CONNECTED') {
+    if (client._readyEmitted && stateObj && stateObj.status !== 'CONNECTED') {
       const phone = client.info?.wid?.user ? String(client.info.wid.user).replace(/\D/g, '') : stateObj.phone;
       stateObj.status = 'CONNECTED';
       stateObj.isStarting = false;
