@@ -111,6 +111,7 @@ async function ensureHistoricalRescueTables() {
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
   `);
   await pool.query('ALTER TABLE excel_historical_records DROP INDEX unique_cut').catch(() => {});
+  await pool.query('ALTER TABLE excel_historical_records ADD COLUMN raw_row_json LONGTEXT NULL').catch(() => {});
   rescueTablesReady = true;
 }
 
@@ -158,6 +159,7 @@ function mapBlockColumns(hdr, startCol, endCol) {
     whatsapp: -1,
     numero: -1,
     correo: -1,
+    customer_mail: -1,
     contrasena: -1,
     vencimiento: -1,
     metodo_pago: -1,
@@ -181,6 +183,7 @@ function mapBlockColumns(hdr, startCol, endCol) {
     else if ((t === 'apellido' || t === 'apellidos') && cols.apellido === -1) cols.apellido = c;
     else if (t === 'whatsapp' && cols.whatsapp === -1) cols.whatsapp = c;
     else if ((t.includes('numero') || t.includes('número') || t === 'contacto' || t.includes('tel')) && cols.numero === -1) cols.numero = c;
+    else if (t.includes('customer') && (t.includes('mail') || t.includes('correo')) && cols.customer_mail === -1) cols.customer_mail = c;
     else if (t.includes('correo') && !t.includes('customer') && cols.correo === -1) cols.correo = c;
     else if ((t.includes('contraseña') || t.includes('contrasena') || t === 'clave') && cols.contrasena === -1) cols.contrasena = c;
     else if (t.includes('vencimiento') && cols.vencimiento === -1) cols.vencimiento = c;
@@ -286,6 +289,17 @@ function extractBlockFooterSummary(matrix, block) {
   };
 }
 
+function isValidCustomerEmail(val) {
+  const str = String(val || '').trim();
+  return Boolean(str && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(str));
+}
+
+function shouldPreferCustomerMail(streaming) {
+  const plat = String(streaming || '').toUpperCase();
+  return ['NETFLIX EXTRA', 'EXTRA', 'PERSONAL', 'PROPIA', 'SPOTIFY', 'YOUTUBE', 'MICROSOFT', 'CANVA', 'APPLE', 'DUOLINGO']
+    .some(keyword => plat.includes(keyword));
+}
+
 function parseBlockRows(matrix, block) {
   const hdr = matrix[0] || [];
   const cols = mapBlockColumns(hdr, block.startCol, block.endCol);
@@ -317,12 +331,33 @@ function parseBlockRows(matrix, block) {
     const whatsapp = cols.whatsapp !== -1 ? String(row[cols.whatsapp] || '').trim() : '';
     const rawNumero = cols.numero !== -1 ? row[cols.numero] : '';
     const phone = normalizePhone(rawNumero) || normalizePhone(whatsapp) || normalizePhone(nombre);
-    const correo = cols.correo !== -1 ? String(row[cols.correo] || '').trim() : '';
+    const masterCorreo = cols.correo !== -1 ? String(row[cols.correo] || '').trim() : '';
+    const customerMail = cols.customer_mail !== -1 ? String(row[cols.customer_mail] || '').trim() : '';
+    const validCustomerMail = isValidCustomerEmail(customerMail) ? customerMail : '';
+    const correo = (shouldPreferCustomerMail(streaming) && validCustomerMail)
+      ? validCustomerMail
+      : (masterCorreo || validCustomerMail || '');
     const vencimiento = cols.vencimiento !== -1 ? parseExcelDateValue(row[cols.vencimiento]) : null;
     const deben = cols.deben !== -1 ? parseExcelDateValue(row[cols.deben]) : null;
     const fecha = cols.fecha !== -1 ? parseExcelDateValue(row[cols.fecha]) : null;
     const metodoPago = cols.metodo_pago !== -1 ? String(row[cols.metodo_pago] || '').trim() : '';
     const pinPerfil = cols.pin_perfil !== -1 ? String(row[cols.pin_perfil] || '').trim() : '';
+    const contrasena = cols.contrasena !== -1 ? String(row[cols.contrasena] || '').trim() : '';
+
+    const rawRow = {};
+    for (let c = block.startCol; c <= block.endCol; c++) {
+      const cellVal = row[c];
+      if (cellVal === '' || cellVal === null || cellVal === undefined) continue;
+      const headerKey = String(hdr[c] || '').trim() || colIndexToLetter(c);
+      const parsedDate = typeof cellVal === 'number' ? parseExcelDateValue(cellVal) : null;
+      const cleanVal = parsedDate || String(cellVal).trim();
+      if (cleanVal !== '') rawRow[headerKey] = cleanVal;
+    }
+    if (masterCorreo) rawRow.correo_matriz = masterCorreo;
+    if (customerMail) rawRow.customer_mail = customerMail;
+    if (contrasena) rawRow.contrasena = contrasena;
+    if (pinPerfil) rawRow.pin_perfil = pinPerfil;
+    rawRow.excel_row = r + 1;
 
     const rawIng = cols.ingreso_mensual !== -1 ? Number(row[cols.ingreso_mensual]) : NaN;
     const rawEgr = cols.egresos_mensual !== -1 ? Number(row[cols.egresos_mensual]) : NaN;
@@ -345,12 +380,14 @@ function parseBlockRows(matrix, block) {
       phone,
       rawPhone: String(rawNumero || '').trim(),
       correo,
+      customerMail,
       vencimiento: vencimiento || deben || '',
       deben: deben || '',
       metodoPago,
       pinPerfil,
       sheetIncome,
-      sheetExpense
+      sheetExpense,
+      rawRow
     });
   }
 
@@ -611,7 +648,8 @@ async function commitHistoricoBlock({
       cleanMonth,
       vencVal,
       r.metodoPago || null,
-      Math.round(unitPrice)
+      Math.round(unitPrice),
+      r.rawRow ? JSON.stringify(r.rawRow) : null
     ]);
   }
 
@@ -631,7 +669,7 @@ async function commitHistoricoBlock({
     const chunk = historyRowsToInsert.slice(i, i + chunkSize);
     await pool.query(
       `INSERT IGNORE INTO excel_historical_records
-       (customer_phone, streaming_platform, account_email, profile_name, profile_pin, fecha_corte, vencimiento, payment_method, amount_paid)
+       (customer_phone, streaming_platform, account_email, profile_name, profile_pin, fecha_corte, vencimiento, payment_method, amount_paid, raw_row_json)
        VALUES ?`,
       [chunk]
     );

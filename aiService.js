@@ -146,20 +146,33 @@ function isFamilyPlan(streamingName) {
   return isMatched;
 }
 
+function extractIptvAccessUrl(acc, streamingName = '') {
+  const plat = String(streamingName || acc?.Streaming || acc?.streaming || acc?.name || '').toUpperCase();
+  if (!plat.includes('IPTV')) return '';
+  const rawCustomerMail = String(acc?.["customer mail"] || acc?.["Customer Mail"] || acc?.customerMail || acc?.customer_mail || '').trim();
+  if (!rawCustomerMail) return '';
+  if (/^https?:\/\//i.test(rawCustomerMail) || (rawCustomerMail.includes('.') && !rawCustomerMail.includes('@'))) {
+    return rawCustomerMail;
+  }
+  return '';
+}
+
 /**
  * Obtiene los datos de acceso formateados para una cuenta, aplicando reglas de privacidad.
  * @param {object} acc - El objeto de la cuenta del Excel.
- * @returns {object} { streamingName, isFamily, correo, clave, customerMail }
+ * @returns {object} { streamingName, isFamily, isIptv, correo, clave, customerMail, accessUrl }
  */
 function getMaskedAccessData(acc) {
   const streamingName = (acc.Streaming || acc.streaming || acc.name || "Servicio").toUpperCase();
   const isFamily = isFamilyPlan(streamingName);
+  const isIptv = streamingName.includes('IPTV');
 
   const correoOriginal = acc.correo || acc.Correo || acc["E-mail"] || "N/A";
   let clave = acc["contraseña"] || acc["Clave"] || acc["clave"] || acc["password"] || acc["Password"] || "N/A";
-  const rawCustomerMail = (acc["customer mail"] || acc["Customer Mail"] || acc.customerMail || "").trim();
+  const rawCustomerMail = (acc["customer mail"] || acc["Customer Mail"] || acc.customerMail || acc.customer_mail || "").trim();
   const isValidCustomer = rawCustomerMail.includes('@') && rawCustomerMail.includes('.') && !rawCustomerMail.toLowerCase().includes('sheerit') && !rawCustomerMail.toLowerCase().includes('dediagama') && !/^[.\-_/\\*]+$/.test(rawCustomerMail);
   const customerMail = isValidCustomer ? rawCustomerMail : "";
+  const accessUrl = extractIptvAccessUrl(acc, streamingName);
 
   let displayCorreo = correoOriginal;
   let displayClave = clave;
@@ -177,9 +190,11 @@ function getMaskedAccessData(acc) {
   return {
     streamingName,
     isFamily,
+    isIptv,
     correo: displayCorreo,
     clave: displayClave,
-    customerMail: customerMail
+    customerMail: customerMail,
+    accessUrl
   };
 }
 
@@ -938,9 +953,10 @@ function summarizeAccounts(userAccounts) {
   if (!userAccounts || userAccounts.length === 0) return "El usuario NO tiene servicios activos registrados.";
 
   return userAccounts.map(acc => {
-    const { streamingName, correo, clave } = getMaskedAccessData(acc);
+    const { streamingName, correo, clave, accessUrl } = getMaskedAccessData(acc);
     const vence = formatVencimientoDate(acc.deben || acc.vencimiento);
-    return `- ${streamingName} (Usuario/Correo de acceso: ${correo}) - Vence: ${vence} - Contraseña/Método: ${clave}`;
+    const urlPart = accessUrl ? ` - Link/Servidor: ${accessUrl}` : '';
+    return `- ${streamingName} (Usuario/Correo de acceso: ${correo}) - Vence: ${vence} - Contraseña/Método: ${clave}${urlPart}`;
   }).join("\n");
 }
 
@@ -950,7 +966,7 @@ async function generateCredentialsResponse(userAccounts, userMessage = "", chatH
     cuentasTexto = "El usuario no tiene cuentas activas en este momento o no encontramos registros asociados a su número.";
   } else {
     userAccounts.forEach(acc => {
-      const { streamingName, correo, clave } = getMaskedAccessData(acc);
+      const { streamingName, correo, clave, accessUrl } = getMaskedAccessData(acc);
 
       const pin = acc["pin perfil"] || acc["pin"] || acc["PIN"] || acc["Pin"] || "";
       const perfil = acc.Nombre || acc.nombre || acc.Perfil || acc.perfil || "";
@@ -982,7 +998,8 @@ async function generateCredentialsResponse(userAccounts, userMessage = "", chatH
         displayClave = "(OCULTA PORQUE LA CUENTA ESTÁ VENCIDA)";
       }
 
-      cuentasTexto += `- Plataforma: ${streamingName}\n  Correo: ${correo}\n  Clave: ${displayClave}\n  Perfil/PIN: ${perfilCompleto}\n  Vencimiento: ${fechaVencimiento}\n\n`;
+      const urlTextLine = accessUrl ? `  Link/Servidor IPTV: ${accessUrl}\n` : '';
+      cuentasTexto += `- Plataforma: ${streamingName}\n  Correo/Usuario: ${correo}\n  Clave: ${displayClave}\n${urlTextLine}  Perfil/PIN: ${perfilCompleto}\n  Vencimiento: ${fechaVencimiento}\n\n`;
     });
 
     if (cuentasTexto === "") {
@@ -2520,6 +2537,7 @@ module.exports = {
   analyzeAdvisorReason,
   clearCachedSystemPrompt,
   parseScribePdfToRecipe,
+  extractIptvAccessUrl,
   getMaskedAccessData,
   callGemini,
   describeImageWithGemini,
