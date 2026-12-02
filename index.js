@@ -379,13 +379,51 @@ async function consolidateCanonicalUserStates() {
         if (isLidKey && realPhone && realPhone !== cleanKey) {
             const canonicalKey = realPhone + '@c.us';
             const existingCanonical = userStates.get(canonicalKey) || {};
+            const canonObj = typeof existingCanonical === 'object' ? existingCanonical : { state: existingCanonical };
+            const lidObj = typeof state === 'object' ? state : { state };
 
-            userStates.set(canonicalKey, {
-                ...existingCanonical,
-                ...state,
-                realPhone,
-                chatJid: key.includes('@lid') ? key : (state.chatJid || `${cleanKey}@lid`)
-            });
+            const canonResolved = canonObj.state === 'resolved';
+            const lidResolved = lidObj.state === 'resolved';
+            const canonResolvedAt = Number(canonObj.resolvedAt || 0);
+            const lidMsgTs = Number(lidObj.lastMessageTime || lidObj.lastHumanInteraction || lidObj.waitingTimestamp || lidObj.timestamp || 0);
+            const canonTs = Math.max(canonResolvedAt, Number(canonObj.lastMessageTime || 0), Number(canonObj.waitingTimestamp || 0), Number(canonObj.timestamp || 0));
+
+            let mergedState;
+            if (canonResolved && (!lidMsgTs || lidMsgTs <= canonResolvedAt)) {
+                // Preservar el estado resolved canónico si el LID no trae un mensaje entrante más reciente
+                mergedState = {
+                    ...lidObj,
+                    ...canonObj,
+                    state: 'resolved',
+                    resolvedAt: canonResolvedAt || Date.now(),
+                    realPhone,
+                    chatJid: key.includes('@lid') ? key : (canonObj.chatJid || lidObj.chatJid || `${cleanKey}@lid`)
+                };
+            } else if (lidResolved && !canonResolved && Number(lidObj.resolvedAt || 0) >= canonTs) {
+                mergedState = {
+                    ...canonObj,
+                    ...lidObj,
+                    state: 'resolved',
+                    realPhone,
+                    chatJid: key.includes('@lid') ? key : (lidObj.chatJid || canonObj.chatJid || `${cleanKey}@lid`)
+                };
+            } else if (canonTs > lidMsgTs && canonObj.state) {
+                mergedState = {
+                    ...lidObj,
+                    ...canonObj,
+                    realPhone,
+                    chatJid: key.includes('@lid') ? key : (canonObj.chatJid || lidObj.chatJid || `${cleanKey}@lid`)
+                };
+            } else {
+                mergedState = {
+                    ...canonObj,
+                    ...lidObj,
+                    realPhone,
+                    chatJid: key.includes('@lid') ? key : (lidObj.chatJid || canonObj.chatJid || `${cleanKey}@lid`)
+                };
+            }
+
+            userStates.set(canonicalKey, mergedState);
             userStates.delete(key);
             mergedCount++;
         }
@@ -2215,14 +2253,12 @@ app.get('/api/admin/tickets', async (req, res) => {
                         const last10 = cleanP.slice(-10);
                         const destId = `${cleanP}@c.us`;
 
-                        const curState = userStates.get(destId) || userStates.get(last10 + '@c.us') || {};
+                        const curState = userStates.get(destId) || userStates.get(last10 + '@c.us') || userStates.get(cleanP) || {};
                         const curStateStr = curState ? (typeof curState === 'object' ? curState.state : curState) : null;
 
-                        // Si ya está resuelto y el cliente NO ha enviado mensajes entrantes posteriores, NO reabrir
-                        const resolvedAt = (curState && typeof curState === 'object') ? curState.resolvedAt : null;
-                        const lastMsgTime = (curState && (curState.lastMessageTime || curState.lastHumanInteraction)) || 0;
-                        const hasNewCustomerMsg = lastMsgTime && resolvedAt && (lastMsgTime > resolvedAt);
-                        const isResolved = curStateStr === 'resolved' && !hasNewCustomerMsg;
+                        // Si ya está en 'resolved' o marcado como resuelto permanentemente, NUNCA reabrirlo durante un poll de GET /api/admin/tickets
+                        // (solo un mensaje entrante real del cliente en el handler 'message' puede reabrir un ticket cerrado).
+                        const isResolved = curStateStr === 'resolved' || isTicketPermanentlyResolved(curState);
 
                         if (!isResolved) {
                             const serviceName = row.Streaming || row.streaming || 'Servicio';
@@ -2980,15 +3016,33 @@ app.post('/api/admin/tickets/resolve', async (req, res) => {
         const userId = cleanPhone + '@c.us';
 
         // 1. Obtener estado previo del ticket que se está resolviendo
-        const targetState = userStates.get(userId) || userStates.get(cleanPhone + '@lid') || userStates.get(cleanPhone + '@c.us') || userStates.get(normalized57 + '@c.us') || userStates.get(last10 + '@c.us') || {};
+        const targetState = userStates.get(userId) || userStates.get(cleanPhone + '@lid') || userStates.get(cleanPhone) || userStates.get(normalized57 + '@c.us') || userStates.get(last10 + '@c.us') || {};
         const targetRealPhone = targetState.realPhone ? String(targetState.realPhone).replace(/\D/g, '') : '';
         const targetNombre = (targetState.nombre || '').toLowerCase().trim();
+        const targetChatJid = targetState.chatJid ? String(targetState.chatJid).trim() : '';
 
         // Obtener todos los posibles JIDs asociados a este teléfono (LID y teléfono real con o sin prefijo 57)
-        const possibleJids = [cleanPhone + '@c.us', cleanPhone + '@lid', normalized57 + '@c.us', normalized57 + '@lid', last10 + '@c.us'];
+        const keysToClean = new Set([
+            cleanPhone,
+            cleanPhone + '@c.us',
+            cleanPhone + '@lid',
+            normalized57,
+            normalized57 + '@c.us',
+            normalized57 + '@lid',
+            last10,
+            last10 + '@c.us',
+            last10 + '@lid'
+        ]);
+        if (targetChatJid) keysToClean.add(targetChatJid);
+
+        const possibleJids = Array.from(keysToClean).filter(Boolean);
         if (targetRealPhone) {
             const realLast10 = targetRealPhone.slice(-10);
-            possibleJids.push(targetRealPhone + '@c.us', targetRealPhone + '@lid', `57${realLast10}@c.us`, `${realLast10}@c.us`);
+            const realVars = [targetRealPhone, targetRealPhone + '@c.us', targetRealPhone + '@lid', `57${realLast10}`, `57${realLast10}@c.us`, `${realLast10}`, `${realLast10}@c.us`];
+            realVars.forEach(v => {
+                keysToClean.add(v);
+                possibleJids.push(v);
+            });
         }
 
         let resolvedDbPhone = '';
@@ -3001,6 +3055,8 @@ app.post('/api/admin/tickets/resolve', async (req, res) => {
                 );
                 if (chatRows.length > 0 && chatRows[0].customer_phone) {
                     resolvedDbPhone = chatRows[0].customer_phone.replace(/\D/g, '');
+                    keysToClean.add(resolvedDbPhone + '@c.us');
+                    keysToClean.add(resolvedDbPhone + '@lid');
                     possibleJids.push(resolvedDbPhone + '@c.us', resolvedDbPhone + '@lid');
                 }
             } catch (e) { }
@@ -3011,38 +3067,45 @@ app.post('/api/admin/tickets/resolve', async (req, res) => {
                     [cleanPhone, `%${cleanPhone.slice(-10)}%`]
                 );
                 chatRows.forEach(row => {
-                    if (row.chat_id) possibleJids.push(row.chat_id);
+                    if (row.chat_id) {
+                        keysToClean.add(row.chat_id);
+                        possibleJids.push(row.chat_id);
+                    }
                 });
             } catch (e) { }
         }
 
-        const canonicalPhone = resolvedDbPhone || (targetRealPhone.length >= 10 && targetRealPhone.length <= 12 ? targetRealPhone : '') || (cleanPhone.length >= 10 && cleanPhone.length <= 12 ? cleanPhone : '');
+        const canonicalPhone = resolvedDbPhone || (targetRealPhone.length >= 10 && targetRealPhone.length <= 12 ? targetRealPhone : '') || (cleanPhone.length >= 10 && cleanPhone.length <= 12 ? cleanPhone : '') || normalized57;
 
-        const phoneVariants = new Set([cleanPhone, targetRealPhone, resolvedDbPhone, canonicalPhone].filter(Boolean));
+        const phoneVariants = new Set([cleanPhone, targetRealPhone, resolvedDbPhone, canonicalPhone, normalized57].filter(Boolean));
         phoneVariants.forEach(p => {
             if (p.length >= 10) phoneVariants.add(p.slice(-10));
         });
 
-        // Emparejar todos los JIDs y LIDs en userStates que correspondan a este teléfono O nombre
+        const matchedStates = [];
+        // Emparejar todos los JIDs, LIDs y claves huérfanas en userStates que correspondan a este cliente
         for (const [sKey, sVal] of Array.from(userStates.entries())) {
             if (!sVal) continue;
             const sClean = sKey.replace(/\D/g, '');
             const sReal = sVal.realPhone ? String(sVal.realPhone).replace(/\D/g, '') : '';
             const sPhone = sVal.phone ? String(sVal.phone).replace(/\D/g, '') : '';
-            const sChatJid = sVal.chatJid ? String(sVal.chatJid).replace(/\D/g, '') : '';
+            const sChatJid = sVal.chatJid ? String(sVal.chatJid).trim() : '';
+            const sChatJidDigits = sChatJid.replace(/\D/g, '');
             const sNombre = (sVal.nombre || '').toLowerCase().trim();
 
-            let matched = false;
-            for (const pVar of phoneVariants) {
-                if (
-                    sClean === pVar || 
-                    sReal === pVar || 
-                    sPhone === pVar || 
-                    sChatJid === pVar ||
-                    (pVar.length >= 7 && (sClean.includes(pVar) || sReal.includes(pVar) || sPhone.includes(pVar) || sChatJid.includes(pVar)))
-                ) {
-                    matched = true;
-                    break;
+            let matched = Boolean(targetChatJid && (sKey === targetChatJid || sChatJid === targetChatJid));
+            if (!matched) {
+                for (const pVar of phoneVariants) {
+                    if (
+                        sClean === pVar ||
+                        sReal === pVar ||
+                        sPhone === pVar ||
+                        sChatJidDigits === pVar ||
+                        (pVar.length >= 7 && (sClean.includes(pVar) || sReal.includes(pVar) || sPhone.includes(pVar) || sChatJidDigits.includes(pVar)))
+                    ) {
+                        matched = true;
+                        break;
+                    }
                 }
             }
 
@@ -3055,9 +3118,13 @@ app.post('/api/admin/tickets/resolve', async (req, res) => {
 
             if (matched) {
                 possibleJids.push(sKey);
-                // Si es una clave LID o duplicada huérfana, eliminarla de inmediato
-                if (sKey.includes('@lid') || sClean.length > 12) {
-                    userStates.delete(sKey);
+                keysToClean.add(sKey);
+                if (sChatJid) {
+                    possibleJids.push(sChatJid);
+                    keysToClean.add(sChatJid);
+                }
+                if (typeof sVal === 'object') {
+                    matchedStates.push(sVal);
                 }
             }
         }
@@ -3146,36 +3213,33 @@ app.post('/api/admin/tickets/resolve', async (req, res) => {
             console.error('[Tickets DB Resolve] Error actualizando tabla tickets en MariaDB:', dbErr.message);
         }
 
-        for (const targetJid of uniqueJids) {
-            const curState = userStates.get(targetJid) || {};
-            userStates.set(targetJid, {
-                ...(typeof curState === 'object' ? curState : { state: curState }),
-                state: 'resolved',
-                agent: agentName,
-                resolvedAt: Date.now(),
-                botMuted: false
-            });
-            const cleanTarget = targetJid.replace('@c.us', '').replace('@lid', '');
-            probablyFinishedTickets.delete(cleanTarget);
-            probablyFinishedTickets.delete(cleanPhone);
-            if (last10) probablyFinishedTickets.delete(last10);
-            if (normalized57) probablyFinishedTickets.delete(normalized57);
+        // Guardar UNA sola entrada canónica en resolved y eliminar todas las claves duplicadas/huérfanas (@lid, 10 dígitos, sin @c.us)
+        const canonicalKey = (canonicalPhone || normalized57 || cleanPhone) + '@c.us';
+        const mergedMeta = Object.assign({}, ...matchedStates, (typeof targetState === 'object' ? targetState : {}), userStates.get(canonicalKey) || {});
+        const preservedChatJid = targetChatJid || (matchedStates.find(s => s.chatJid && String(s.chatJid).includes('@lid'))?.chatJid) || mergedMeta.chatJid || null;
+
+        for (const k of keysToClean) {
+            if (!k || k === canonicalKey) continue;
+            originalDelete(k);
         }
 
-        // Asegurar que tanto la versión con 57 como la de 10 dígitos queden explícitamente en resolved
-        if (last10 && last10.length === 10) {
-            const keysToSync = [`57${last10}@c.us`, `${last10}@c.us`];
-            for (const k of keysToSync) {
-                const s = userStates.get(k) || {};
-                userStates.set(k, {
-                    ...(typeof s === 'object' ? s : { state: s }),
-                    state: 'resolved',
-                    agent: agentName,
-                    resolvedAt: Date.now(),
-                    botMuted: false
-                });
-            }
+        originalSet(canonicalKey, {
+            ...mergedMeta,
+            state: 'resolved',
+            agent: agentName,
+            resolvedAt: Date.now(),
+            botMuted: false,
+            realPhone: canonicalPhone || normalized57 || cleanPhone,
+            ...(preservedChatJid ? { chatJid: preservedChatJid } : {})
+        });
+
+        for (const targetJid of uniqueJids) {
+            const cleanTarget = targetJid.replace('@c.us', '').replace('@lid', '');
+            probablyFinishedTickets.delete(cleanTarget);
         }
+        probablyFinishedTickets.delete(cleanPhone);
+        if (last10) probablyFinishedTickets.delete(last10);
+        if (normalized57) probablyFinishedTickets.delete(normalized57);
 
         // Si el ticket resuelto corresponde a un corte o el cliente tiene filas con 'cortar' en Excel,
         // actualizar la observación a 'cortado (agente fecha)' para evitar re-aperturas automáticas futuras
