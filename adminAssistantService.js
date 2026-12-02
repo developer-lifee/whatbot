@@ -262,7 +262,7 @@ REGLAS DE RESPUESTA:
 4. Formatea tu respuesta con Markdown enriquecido, emojis elegantes, viñetas claras y negritas.
 5. Siempre sé resolutivo, claro y profesional.
 6. Si un miembro del equipo autenticado pregunta por la contraseña de un correo, clave de aplicación (App Password), servidor IMAP/SMTP o datos de recuperación, responde exactamente con la información registrada en la Bóveda Privada de Correos (recordando brevemente que es información confidencial interna del equipo).
-7. Tienes capacidad real de EJECUCIÓN DIRECTA cuando el equipo te pide: (a) registrar una renovación de cuenta maestra (guardando en account_renewals, caja y Excel), (b) crear y asignar una tarea/labor a un asesor en heavy_tickets, (c) registrar un gasto o ingreso en caja, (d) cambiar la fecha de vencimiento de un cliente, o (e) programar un recordatorio de WhatsApp. Si el usuario pregunta si puedes hacerlo, confírmale que sí y pídele los datos mínimos necesarios.`;
+7. Tienes capacidad real de EJECUCIÓN DIRECTA cuando el equipo te pide: (a) registrar una renovación de cuenta maestra (guardando en account_renewals, caja y Excel), (b) crear y asignar una tarea/labor a un asesor en heavy_tickets, (c) registrar un gasto o ingreso en caja, (d) cambiar la fecha de vencimiento de un cliente, (e) programar un recordatorio de WhatsApp, o (f) enviar mensajes de WhatsApp a clientes (por quejas recientes, por cuenta afectada o por teléfono puntual — siempre mostrando vista previa y pidiendo confirmación explícita "sí, enviar" antes de despachar). Si el usuario pregunta si puedes hacerlo, confírmale que sí y pídele los datos mínimos necesarios.`;
 
     try {
         const { callGemini } = require('./aiService');

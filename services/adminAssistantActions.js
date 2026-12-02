@@ -1,7 +1,26 @@
 const { pool } = require('../database');
 const { logAdminAction } = require('../auditService');
 
-const ACTION_INTENT_REGEX = /\b(renov[eéaoó]|pagu[eé]|compr[eé]|registr[aeo]|anot[aeo]|guard[aeo]|agreg[aeo]|asigna|asígn|asignar|tarea|labor|pendiente|gasto|egreso|ingreso|salida|caja|cambi[aeo]|actualiz[aeo]|modific[aeo]|vencimiento|recordatorio|alarma|avisa|avisar|programa|programar|pon\s+un|crea\s+un)\b/i;
+const ACTION_INTENT_REGEX = /\b(renov[eéaoó]|pagu[eé]|compr[eé]|registr[aeo]|anot[aeo]|guard[aeo]|agreg[aeo]|asigna|asígn|asignar|tarea|labor|pendiente|gasto|egreso|ingreso|salida|caja|cambi[aeo]|actualiz[aeo]|modific[aeo]|vencimiento|recordatorio|alarma|avisa|avisar|programa|programar|pon\s+un|crea\s+un|env[ií]a|env[ií]ales|enviar|manda|m[aá]ndale|escrib[ae]|escr[ií]beles|whatsapp|mensaje\s+a|quejaron|queja|reportaron|afectados)\b/i;
+
+const PENDING_DISPATCH_TTL_MS = 10 * 60 * 1000; // 10 minutos
+const MAX_WHATSAPP_BATCH = 25;
+const pendingWhatsappDispatches = new Map();
+
+function getDispatchKey(agentEmail, agentName) {
+  return String(agentEmail || agentName || 'default').trim().toLowerCase();
+}
+
+function sleepMs(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+function normalizeWaPhone(raw) {
+  const digits = String(raw || '').replace(/\D/g, '');
+  if (digits.length === 10 && digits.startsWith('3')) return `57${digits}`;
+  if (digits.length >= 10 && digits.length <= 15) return digits;
+  return '';
+}
 
 function getBogotaDateIso(addDays = 0) {
   const bogotaNow = new Date(Date.now() - 5 * 3600 * 1000);
@@ -115,6 +134,16 @@ Solo devuelve una acción si el usuario está dando una ORDEN DE EJECUCIÓN o re
      "datetime": "opcional ISO YYYY-MM-DDTHH:MM:00 si type es once",
      "days": [1,2,3,4,5,6,0],
      "target_group": "general | errors | cobros"
+   }
+
+6. "prepare_whatsapp_dispatch": Preparar un envío de mensaje de WhatsApp a clientes (SIEMPRE muestra vista previa y pide confirmación antes de enviar). Úsalo cuando pidan escribir a clientes que se quejaron/reportaron fallas, a todos los clientes de una cuenta/correo específico, o a uno o varios teléfonos puntuales.
+   params: {
+     "target_mode": "complaints | account_email | phones",
+     "platform": "opcional (NETFLIX, SPOTIFY, DISNEY, CLAUDE, GPT, etc.)",
+     "account_email": "opcional si target_mode es account_email (ej. alzap1479@gmail.com)",
+     "phones": ["opcional array de teléfonos si target_mode es phones"],
+     "hours_back": número opcional de horas hacia atrás para buscar quejas (default 24, máx 168),
+     "message_text": "texto amable y claro del mensaje a enviar al cliente (puede usar {nombre} para personalizar)"
    }`;
 
   const prompt = `${recentHistory ? `Historial reciente:\n${recentHistory}\n\n` : ''}Mensaje actual de ${agentName}: "${query}"\n\nDevuelve únicamente el JSON:`;
@@ -477,7 +506,247 @@ async function executeCreateReminder(params, { agentName, agentEmail, waClient }
   };
 }
 
+async function executePrepareWhatsappDispatch(params, { agentName, agentEmail }) {
+  const mode = ['complaints', 'account_email', 'phones'].includes(String(params.target_mode || '').toLowerCase())
+    ? String(params.target_mode).toLowerCase()
+    : 'complaints';
+  const platformFilter = String(params.platform || '').trim().toUpperCase();
+  const hoursBack = Math.min(168, Math.max(1, Number(params.hours_back) || 24));
+  const rawMessage = String(params.message_text || '').trim();
+
+  if (!rawMessage) {
+    return {
+      executed: false,
+      answer: '⚠️ Dime qué **mensaje** quieres enviarles (ej: *"envíales a los que se quejaron hoy de Netflix que ya quedó solucionado el acceso"*) y te muestro la lista previa para que confirmes.',
+      buttons: [{ label: '🎫 Ir a Tickets', tab: 'tickets' }]
+    };
+  }
+
+  const recipientsMap = new Map(); // tail10 -> { name, phone, jid, reason }
+
+  if (mode === 'phones' && Array.isArray(params.phones) && params.phones.length > 0) {
+    for (const p of params.phones) {
+      const normalized = normalizeWaPhone(p);
+      if (!normalized) continue;
+      const tail = normalized.slice(-10);
+      if (!recipientsMap.has(tail)) {
+        recipientsMap.set(tail, {
+          name: 'Cliente',
+          phone: normalized,
+          jid: `${normalized}@c.us`,
+          reason: 'Número indicado directamente'
+        });
+      }
+    }
+  } else if (mode === 'account_email' && params.account_email) {
+    const emailLike = `%${String(params.account_email).trim()}%`;
+    const [rows] = await pool.query(
+      `SELECT streaming, nombre, apellido, numero, whatsapp, correo
+       FROM inventory_slots
+       WHERE LOWER(correo) LIKE LOWER(?)
+         AND numero IS NOT NULL AND TRIM(numero) != ''
+       LIMIT 30`,
+      [emailLike]
+    );
+    for (const r of rows) {
+      if (platformFilter && !String(r.streaming || '').toUpperCase().includes(platformFilter)) continue;
+      const normalized = normalizeWaPhone(r.numero || r.whatsapp);
+      if (!normalized) continue;
+      const tail = normalized.slice(-10);
+      if (!recipientsMap.has(tail)) {
+        recipientsMap.set(tail, {
+          name: `${r.nombre || ''} ${r.apellido || ''}`.trim() || 'Cliente',
+          phone: normalized,
+          jid: `${normalized}@c.us`,
+          reason: `${r.streaming} (${r.correo})`
+        });
+      }
+    }
+  } else {
+    // mode === 'complaints': buscar mensajes entrantes recientes con palabras de queja/falla
+    const complaintRegex = '(falla|no sirve|no funciona|error|caid|caíd|queja|problema|sac[oó]|clave|contraseñ|bloque|hogar|cort[eao]|reclamo|ayuda|soporte|no deja|no puedo|no entra|no abre|incorrecta|invalida|inválida)';
+    const [msgRows] = await pool.query(
+      `SELECT chat_id, sender_id, sender_name, body, created_at
+       FROM messages
+       WHERE is_from_me = 0
+         AND chat_id NOT LIKE '%@g.us'
+         AND body IS NOT NULL
+         AND created_at >= DATE_SUB(NOW(), INTERVAL ? HOUR)
+         AND LOWER(body) REGEXP ?
+       ORDER BY created_at DESC
+       LIMIT 120`,
+      [hoursBack, complaintRegex]
+    );
+
+    // Si hay filtro de plataforma, cruzar con inventory_slots para identificar clientes de esa plataforma aunque no la hayan escrito en el mensaje
+    let platformPhoneTails = null;
+    if (platformFilter) {
+      const [slotRows] = await pool.query(
+        `SELECT numero, whatsapp FROM inventory_slots WHERE UPPER(streaming) LIKE ? AND numero IS NOT NULL AND TRIM(numero) != ''`,
+        [`%${platformFilter}%`]
+      );
+      platformPhoneTails = new Set();
+      for (const s of slotRows) {
+        const n = normalizeWaPhone(s.numero || s.whatsapp);
+        if (n.length >= 10) platformPhoneTails.add(n.slice(-10));
+      }
+    }
+
+    for (const m of msgRows) {
+      const jidCandidate = String(m.chat_id || '').trim();
+      const normalized = normalizeWaPhone(jidCandidate.split('@')[0] || m.sender_id);
+      if (!normalized) continue;
+      const tail = normalized.slice(-10);
+      if (recipientsMap.has(tail)) continue;
+
+      if (platformFilter) {
+        const bodyUpper = String(m.body || '').toUpperCase();
+        const matchesPlatformText = bodyUpper.includes(platformFilter);
+        const matchesPlatformSlot = platformPhoneTails && platformPhoneTails.has(tail);
+        if (!matchesPlatformText && !matchesPlatformSlot) continue;
+      }
+
+      recipientsMap.set(tail, {
+        name: String(m.sender_name || '').trim() || 'Cliente',
+        phone: normalized,
+        jid: jidCandidate.includes('@') ? jidCandidate : `${normalized}@c.us`,
+        reason: `"${String(m.body || '').replace(/\s+/g, ' ').trim().slice(0, 70)}"`
+      });
+
+      if (recipientsMap.size >= MAX_WHATSAPP_BATCH) break;
+    }
+  }
+
+  const recipients = Array.from(recipientsMap.values()).slice(0, MAX_WHATSAPP_BATCH);
+  if (recipients.length === 0) {
+    return {
+      executed: false,
+      answer: `🔍 No encontré destinatarios que coincidan (${mode === 'complaints' ? `quejas en las últimas ${hoursBack}h` : mode}${platformFilter ? ` para **${platformFilter}**` : ''}).\n\nPuedes ampliar el rango (ej. *"últimas 48 horas"*) o darme el correo de la cuenta afectada / los teléfonos exactos.`,
+      buttons: [{ label: '🎫 Ver Tickets de Soporte', tab: 'tickets' }]
+    };
+  }
+
+  const key = getDispatchKey(agentEmail, agentName);
+  pendingWhatsappDispatches.set(key, {
+    recipients,
+    messageText: rawMessage,
+    mode,
+    platformFilter,
+    createdAt: Date.now()
+  });
+
+  const previewList = recipients
+    .map((r, idx) => `${idx + 1}. **${r.name}** (\`${r.phone}\`) — ${r.reason}`)
+    .join('\n');
+
+  return {
+    executed: false,
+    action: 'prepare_whatsapp_dispatch',
+    answer: `📨 **Vista previa de envío de WhatsApp (${recipients.length} destinatario${recipients.length === 1 ? '' : 's'})**\n\n` +
+      `**Destinatarios detectados:**\n${previewList}\n\n` +
+      `**Mensaje a enviar:**\n> ${rawMessage.replace(/\n/g, '\n> ')}\n\n` +
+      `⚠️ **No se ha enviado nada todavía.** Responde **\`sí, enviar\`** para despacharlo (con pausa anti-ban de 3–5s entre mensajes) o **\`cancelar\`** para descartarlo.`,
+    buttons: [{ label: '🎫 Ver Tickets', tab: 'tickets' }]
+  };
+}
+
+async function handlePendingWhatsappConfirmation(query, { agentName, agentEmail, waClient }) {
+  const key = getDispatchKey(agentEmail, agentName);
+  const pending = pendingWhatsappDispatches.get(key);
+  if (!pending) return null;
+
+  if (Date.now() - pending.createdAt > PENDING_DISPATCH_TTL_MS) {
+    pendingWhatsappDispatches.delete(key);
+    return null;
+  }
+
+  const norm = String(query || '').trim().toLowerCase();
+  const isCancel = /^(cancelar|cancela|no enviar|no|descartar|detener)$/i.test(norm);
+  const isConfirm = /^(s[ií],?\s*enviar|s[ií]|confirmar|confirmo|dale(\s+enviar)?|env[ií]alo|env[ií]alos|hazlo|proceder?)$/i.test(norm);
+
+  if (isCancel) {
+    pendingWhatsappDispatches.delete(key);
+    return {
+      executed: false,
+      action: 'cancel_whatsapp_dispatch',
+      answer: '🛑 **Envío de WhatsApp cancelado.** No se envió ningún mensaje.',
+      buttons: []
+    };
+  }
+
+  if (!isConfirm) return null;
+
+  pendingWhatsappDispatches.delete(key);
+
+  if (!waClient) {
+    return {
+      executed: false,
+      action: 'send_whatsapp_dispatch',
+      answer: '❌ No se pudo enviar porque el cliente de WhatsApp no está conectado en este momento.',
+      buttons: [{ label: '📱 Ver Conexión WhatsApp', tab: 'whatsapp' }]
+    };
+  }
+
+  let sent = 0;
+  const failed = [];
+  for (let i = 0; i < pending.recipients.length; i++) {
+    const rec = pending.recipients[i];
+    const firstName = (rec.name || 'Cliente').split(/\s+/)[0] || 'Cliente';
+    const personalized = pending.messageText.replace(/\{nombre\}/gi, firstName);
+    try {
+      let targetJid = rec.jid;
+      if (typeof waClient.getNumberId === 'function' && !targetJid.endsWith('@lid')) {
+        const numberId = await waClient.getNumberId(rec.phone).catch(() => null);
+        if (numberId && numberId._serialized) {
+          targetJid = numberId._serialized;
+        }
+      }
+      await waClient.sendMessage(targetJid, personalized);
+      sent++;
+    } catch (sendErr) {
+      failed.push(`${rec.name} (${rec.phone}): ${sendErr.message}`);
+    }
+    if (i < pending.recipients.length - 1) {
+      const jitterMs = 3000 + Math.floor(Math.random() * 2500);
+      await sleepMs(jitterMs);
+    }
+  }
+
+  logAdminAction({
+    agentEmail,
+    agentName,
+    action: 'AI_ASSISTANT_SEND_WHATSAPP_BATCH',
+    target: `${sent}/${pending.recipients.length} clientes`,
+    details: {
+      mode: pending.mode,
+      platform: pending.platformFilter || null,
+      sent,
+      failedCount: failed.length,
+      phones: pending.recipients.map(r => r.phone)
+    }
+  });
+
+  const failedBlock = failed.length > 0
+    ? `\n\n⚠️ **Fallidos (${failed.length}):**\n${failed.map(f => `• ${f}`).join('\n')}`
+    : '';
+
+  return {
+    executed: true,
+    action: 'send_whatsapp_dispatch',
+    answer: `✅ **Envío de WhatsApp completado**\n\n` +
+      `• **Enviados con éxito:** **${sent} / ${pending.recipients.length}**\n` +
+      `• **Autorizado por:** ${agentName}${failedBlock}`,
+    buttons: [{ label: '🎫 Ir a Tickets', tab: 'tickets' }]
+  };
+}
+
 async function tryExecuteAdminAction({ query, history = [], agentName = 'Asesor', agentEmail = '', agentRole = '', waClient = null }) {
+  const ctx = { agentName, agentEmail, agentRole, waClient };
+
+  // 1. Revisar primero si el usuario está confirmando o cancelando un envío de WhatsApp pendiente
+  const pendingResult = await handlePendingWhatsappConfirmation(query, ctx);
+  if (pendingResult) return pendingResult;
+
   if (!looksLikeActionIntent(query, history)) return null;
 
   try {
@@ -486,7 +755,6 @@ async function tryExecuteAdminAction({ query, history = [], agentName = 'Asesor'
       return null;
     }
 
-    const ctx = { agentName, agentEmail, agentRole, waClient };
     const params = classified.params || {};
 
     switch (classified.action) {
@@ -500,6 +768,8 @@ async function tryExecuteAdminAction({ query, history = [], agentName = 'Asesor'
         return await executeUpdateClientExpiration(params, ctx);
       case 'create_reminder':
         return await executeCreateReminder(params, ctx);
+      case 'prepare_whatsapp_dispatch':
+        return await executePrepareWhatsappDispatch(params, ctx);
       default:
         return null;
     }
