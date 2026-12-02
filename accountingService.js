@@ -1484,29 +1484,54 @@ async function getEstimatedSalariesProjection() {
     }
 
     const projectedMonthlyHours = Math.round(totalAvgWeeklyHours * 4.33 * 10) / 10;
-    const byHoursRules = breakdown.reduce((sum, b) => sum + b.monthly_total, 0) || 2450000;
-    const lastMonthActual = 2600000; // Referencia histórica con adelantos reportada por administración
+    // Regla Horas: exclusivamente proyección del mes en curso con asesores activos actuales
+    const byHoursRules = breakdown
+      .filter(b => !b.is_settled)
+      .reduce((sum, b) => sum + b.monthly_total, 0);
+
+    // Mes Anterior: cálculo dinámico real desde monthly_payroll + agent_bonuses (adelantos) del mes calendario anterior
+    const nowBogotaStr = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Bogota' }).format(new Date());
+    const [bY, bM] = nowBogotaStr.slice(0, 7).split('-').map(Number);
+    const prevDate = new Date(Date.UTC(bY, bM - 2, 1));
+    const prevMonthStr = prevDate.toISOString().slice(0, 7);
+
+    let lastMonthActual = 0;
+    try {
+      const [[mpPrev]] = await pool.query(
+        `SELECT COALESCE(SUM(total_payment), 0) AS net_paid FROM monthly_payroll WHERE payroll_month = ?`,
+        [prevMonthStr]
+      );
+      const [[abPrev]] = await pool.query(
+        `SELECT COALESCE(SUM(ABS(amount)), 0) AS advances_paid FROM agent_bonuses WHERE bonus_month = ? AND amount < 0`,
+        [prevMonthStr]
+      );
+      lastMonthActual = Math.round(Number(mpPrev?.net_paid || 0) + Number(abPrev?.advances_paid || 0));
+    } catch (prevErr) {
+      console.warn('[Accounting Service] Error consultando nómina real del mes anterior:', prevErr.message);
+    }
 
     return {
-      projected_monthly: lastMonthActual,
+      projected_monthly: byHoursRules,
       by_hours_rules: byHoursRules,
       last_month_actual: lastMonthActual,
+      last_month_label: prevMonthStr,
       hourly_rate: hourlyRate,
       avg_weekly_hours: Math.round(totalAvgWeeklyHours * 10) / 10,
       projected_monthly_hours: projectedMonthlyHours,
       active_agents: agents.length,
-      breakdown
+      breakdown: breakdown.filter(b => !b.is_settled)
     };
   } catch (err) {
     console.error('[Accounting Service] Error al proyectar salarios:', err.message);
     return {
-      projected_monthly: 2600000,
-      by_hours_rules: 2450000,
-      last_month_actual: 2600000,
+      projected_monthly: 0,
+      by_hours_rules: 0,
+      last_month_actual: 0,
+      last_month_label: '',
       hourly_rate: 8333,
-      avg_weekly_hours: 62,
-      projected_monthly_hours: 268,
-      active_agents: 2,
+      avg_weekly_hours: 0,
+      projected_monthly_hours: 0,
+      active_agents: 0,
       breakdown: []
     };
   }
