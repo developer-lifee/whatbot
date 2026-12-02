@@ -44,6 +44,21 @@ function getDaysRemainingForAccount(acc) {
     return (d.getTime() - Date.now()) / (1000 * 60 * 60 * 24);
 }
 
+function buildAccountSubsets(accounts = [], maxPool = 8) {
+    const pool = Array.isArray(accounts) ? accounts.slice(0, maxPool) : [];
+    const subsets = [];
+    const backtrack = (startIdx, current) => {
+        if (current.length > 0) subsets.push([...current]);
+        for (let i = startIdx; i < pool.length; i++) {
+            current.push(pool[i]);
+            backtrack(i + 1, current);
+            current.pop();
+        }
+    };
+    backtrack(0, []);
+    return subsets;
+}
+
 function extractMentionedPlatforms(text, platforms = []) {
     if (!text || !Array.isArray(platforms) || platforms.length === 0) return [];
     const rawLower = String(text).toLowerCase();
@@ -153,11 +168,29 @@ async function resolvePaymentCartAndIntent({
                 contextMentionedPlatforms.some(p => isSamePlatformFamily(acc.Streaming || acc.Plataforma || '', p.name) ||
                     String(acc.Streaming || '').toLowerCase().includes(p.name.toLowerCase()))
             );
+            const dueAccounts = accountsWithPrices.filter(acc => {
+                const daysRem = getDaysRemainingForAccount(acc);
+                return daysRem === null || daysRem <= 15;
+            });
 
             const activeSubsets = [];
-            if (mentionedActive.length > 0) activeSubsets.push(mentionedActive);
-            if (accountsWithPrices.length > 1) activeSubsets.push(accountsWithPrices);
-            accountsWithPrices.forEach(a => activeSubsets.push([a]));
+            const seenSubsetKeys = new Set();
+            const addSubset = (sub) => {
+                if (!Array.isArray(sub) || sub.length === 0) return;
+                const key = sub.map(a => a.rowNumber || a._rowNumber || `${a.Streaming || ''}:${a.correo || ''}`).sort().join('|');
+                if (!seenSubsetKeys.has(key)) {
+                    seenSubsetKeys.add(key);
+                    activeSubsets.push(sub);
+                }
+            };
+
+            if (mentionedActive.length > 0) addSubset(mentionedActive);
+            if (dueAccounts.length > 0) addSubset(dueAccounts);
+            if (accountsWithPrices.length > 1) addSubset(accountsWithPrices);
+            const comboSubsets = buildAccountSubsets(dueAccounts.length > 0 ? dueAccounts : accountsWithPrices, 8)
+                .sort((a, b) => b.length - a.length);
+            comboSubsets.forEach(addSubset);
+            accountsWithPrices.forEach(a => addSubset([a]));
 
             for (const subset of activeSubsets) {
                 const activeSum = subset.reduce((s, a) => s + (a.calculatedPrice || 0), 0);
@@ -281,7 +314,6 @@ async function resolvePaymentCartAndIntent({
             let matchingAllAccountsCombo = null;
             if (!matchingSameDateCombo && accountsWithPrices.length > 1 && amount > 0) {
                 const totalAll = accountsWithPrices.reduce((sum, a) => sum + (a.calculatedPrice || 0), 0);
-                const totalAllDisc = Math.max(0, totalAll - 1000 * (accountsWithPrices.length - 1));
 
                 for (let m = 1; m <= 12; m++) {
                     const expectedAll = totalAll * m;
@@ -432,6 +464,50 @@ async function resolvePaymentCartAndIntent({
                         isRenewal: false,
                         type: 'new_sale'
                     });
+                }
+
+                // Si el monto pagado supera ampliamente el valor de la(s) plataforma(s) nueva(s) y el cliente tiene cuentas activas/por vencer,
+                // armar carrito mixto combinando las cuentas a renovar + la nueva compra.
+                if (!explicitlyWantsNew && userAccounts.length > 0 && amount > 0 && catalogPrice > 0 && amount >= catalogPrice * 1.5 && (amount - catalogPrice) >= 5000) {
+                    const dueAccounts = accountsWithPrices.filter(acc => {
+                        const daysRem = getDaysRemainingForAccount(acc);
+                        return daysRem === null || daysRem <= 15;
+                    });
+                    const renewalPool = dueAccounts.length > 0 ? dueAccounts : accountsWithPrices;
+                    const candidateSubsets = buildAccountSubsets(renewalPool, 8).sort((a, b) => b.length - a.length);
+
+                    let matchedRenewalSubset = null;
+                    for (const subset of candidateSubsets) {
+                        const subSum = subset.reduce((s, a) => s + (a.calculatedPrice || 0), 0);
+                        const rawMixedTotal = catalogPrice + subSum;
+                        const discMixedTotal = Math.max(0, rawMixedTotal - 1000 * (subset.length + matchedItems.length - 1));
+                        if (Math.abs(amount - rawMixedTotal) <= 1000 || Math.abs(amount - discMixedTotal) <= 1000) {
+                            matchedRenewalSubset = subset;
+                            break;
+                        }
+                    }
+
+                    if (!matchedRenewalSubset && dueAccounts.length > 0) {
+                        const dueSum = dueAccounts.reduce((s, a) => s + (a.calculatedPrice || 0), 0);
+                        if (dueSum > 0 && amount >= catalogPrice + dueSum * 0.6) {
+                            matchedRenewalSubset = dueAccounts;
+                        }
+                    }
+
+                    if (matchedRenewalSubset && matchedRenewalSubset.length > 0) {
+                        const existingKeys = new Set(matchedItems.map(i => i.rowNumber || i._rowNumber || i.correo).filter(Boolean));
+                        const renewalItems = matchedRenewalSubset
+                            .filter(acc => {
+                                const k = acc.rowNumber || acc._rowNumber || acc.correo;
+                                return !k || !existingKeys.has(k);
+                            })
+                            .map(acc => ({ ...acc, isRenewal: true, type: 'renewal' }));
+
+                        if (renewalItems.length > 0) {
+                            console.log(`[PaymentResolver] 🎯 Carrito mixto por excedente de monto ($${amount} vs catálogo $${catalogPrice}) para @${userId}: ${renewalItems.length} renovación(es) + ${matchedItems.length} nueva(s)`);
+                            matchedItems.unshift(...renewalItems);
+                        }
+                    }
                 }
 
                 if (matchedItems.length > 1) catalogPrice = Math.max(0, catalogPrice - 1000 * (matchedItems.length - 1));

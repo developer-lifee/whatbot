@@ -9042,16 +9042,31 @@ REGLAS:
             'youtube', 'spotify', 'paramount', 'apple', 'canva',
             'crunchyroll', 'vix', 'gamma', 'iptv', 'magis', 'microsoft'
         ];
-        const isRecentPaymentState = currentStateData && (currentStateData.state === 'awaiting_payment_confirmation' || currentStateData.state === 'waiting_admin_confirmation') && (Date.now() - (currentStateData.timestamp || 0) < 4 * 3600 * 1000);
+        const paymentConfirmationStatesList = [
+            'awaiting_payment_confirmation',
+            'waiting_admin_confirmation',
+            'awaiting_payment_autofill_confirmation',
+            'awaiting_payment_renewal_confirmation',
+            'awaiting_payment_multi_renewal_selection',
+            'awaiting_netflix_operator_post_payment'
+        ];
+        const isRecentPaymentState = currentStateData && paymentConfirmationStatesList.includes(currentStateData.state) && (!currentStateData.timestamp || (Date.now() - currentStateData.timestamp < 4 * 3600 * 1000));
         const hasPaymentWord = lowerBody.includes('qr') || lowerBody.includes('barras') || lowerBody.includes('pago') || lowerBody.includes('comprobante') || lowerBody.includes('recibo') || lowerBody.includes('abono') || lowerBody.includes('transferencia');
-        const isPaymentOrReceipt = (isRecentPaymentState && hasPaymentWord) || (hasVisualMedia && hasPaymentWord);
         const hasExplicitCodeKeyword = wantsCodeKeywords.some(kw => lowerBody.includes(kw)) || /\b(c[oó]dig[oó]+|code)\b/i.test(lowerBody) || /clau(de)?\s*code/i.test(lowerBody);
+        const isPaymentOrReceipt = (isRecentPaymentState && (hasPaymentWord || !hasExplicitCodeKeyword)) || (hasVisualMedia && hasPaymentWord);
         let hasCodeKeyword = hasExplicitCodeKeyword && !isPaymentOrReceipt;
         const { isCodeFailureReport } = require('./totpService');
+        const isGenericAckOnly = /^(ya|listo)[\s?!.]*$/i.test(lowerBody.trim());
         const isCodeFollowUpMsg = isCodeFailureReport(lowerBody) || /^(ya\s*(lo\s*)?(envi[eé]|ped[ií]|solicit[eé]|mand[eé])|ya|listo|no\s*(me\s*)?llega|no\s+lo\s+tengo|a[uú]n\s+no|todav[ií]a\s+no)[\s?!.]*$/i.test(lowerBody.trim()) || (lowerBody.split(/\s+/).length <= 6 && (lowerBody.includes('ya lo envie') || lowerBody.includes('ya lo envié') || lowerBody.includes('ya lo pedi') || lowerBody.includes('ya lo pedí') || lowerBody.includes('no lo tengo') || lowerBody.includes('no me llega')));
-        if (!hasCodeKeyword && !isPaymentOrReceipt && isCodeFollowUpMsg) {
+        if (!hasCodeKeyword && !isPaymentOrReceipt && !isRecentPaymentState && isCodeFollowUpMsg) {
             const recentHist = (await getChatHistoryText(message).catch(() => '')).toLowerCase();
-            if (['código', 'codigo', 'continuar con correo', 'claucode', 'claude.ai', 'enviar código', 'enviar codigo', '2fa'].some(kw => recentHist.includes(kw))) {
+            const histLines = recentHist.split('\n').map(l => l.trim()).filter(Boolean);
+            const lastBotLine = [...histLines].reverse().find(l => l.startsWith('bot:') || l.startsWith('🤖') || l.includes('🤖')) || '';
+            const codePromptKeywords = ['código', 'codigo', 'continuar con correo', 'claucode', 'claude.ai', 'enviar código', 'enviar codigo', '2fa'];
+            const paymentPromptKeywords = ['comprobante', 'activar tu servicio', 'renovar tu servicio', 'operador de internet', 'localidad o municipio'];
+            const isLastBotPayment = paymentPromptKeywords.some(kw => lastBotLine.includes(kw));
+            const isLastBotCode = codePromptKeywords.some(kw => lastBotLine.includes(kw));
+            if (!isLastBotPayment && (isGenericAckOnly ? isLastBotCode : codePromptKeywords.some(kw => recentHist.includes(kw)))) {
                 hasCodeKeyword = true;
             }
         }
@@ -9184,7 +9199,16 @@ REGLAS:
         return false;
     }
 
-    if (!isMedia && await tryHandleVerificationCodeRequest(cleanBody, Boolean(message.hasMedia))) {
+    const activePaymentStates = [
+        'awaiting_payment_autofill_confirmation',
+        'awaiting_payment_renewal_confirmation',
+        'awaiting_payment_multi_renewal_selection',
+        'awaiting_netflix_operator_post_payment',
+        'awaiting_payment_confirmation',
+        'waiting_admin_confirmation'
+    ];
+    const inActivePaymentState = currentStateData && activePaymentStates.includes(currentStateData.state) && (!currentStateData.timestamp || (Date.now() - currentStateData.timestamp < 4 * 3600 * 1000));
+    if (!isMedia && !inActivePaymentState && await tryHandleVerificationCodeRequest(cleanBody, Boolean(message.hasMedia))) {
         return;
     }
 
