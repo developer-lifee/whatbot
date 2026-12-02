@@ -47,6 +47,32 @@ async function processAdminQuery(message, query, userStates, client, adminState 
 
         // --- SHORTCUTS DIRECTOS ---
         const cleanQuery = query.toLowerCase().replace('@bot', '').trim();
+
+        // --- AUDITORÍA: "¿QUIÉN HIZO / CAMBIÓ / EDITÓ / CORTÓ...?" ---
+        if (/(qui[eé]n\s+(hizo|edit[oó]|cambi[oó]|cort[oó]|modific[oó]|toc[oó]|borr[oó]|movi[oó]|renov[oó]|actualiz[oó])|historial\s+de\s+cambios|auditor[ií]a\s+de\s+cambios|[uú]ltimos\s+cambios|registro\s+de\s+cambios)/i.test(cleanQuery)) {
+            const { queryActivityLogs, formatActivityLogsForWhatsApp } = require('./services/auditLogService');
+            let searchTerm = '';
+            const emailMatch = cleanQuery.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/);
+            const phoneMatch = cleanQuery.match(/\b(\d{7,12})\b/);
+            const rowMatch = cleanQuery.match(/fila\s*#?(\d+)/i);
+
+            if (emailMatch) {
+                searchTerm = emailMatch[0];
+            } else if (phoneMatch) {
+                searchTerm = phoneMatch[1].slice(-10);
+            } else if (rowMatch) {
+                searchTerm = `#${rowMatch[1]}`;
+            } else {
+                const stopWords = new Set(['quien', 'quién', 'hizo', 'cambio', 'cambios', 'cambió', 'edito', 'editó', 'corto', 'cortó', 'modifico', 'modificó', 'toco', 'tocó', 'borro', 'borró', 'movio', 'movió', 'renovo', 'renovó', 'actualizo', 'actualizó', 'ese', 'esa', 'eso', 'ultimo', 'último', 'ultimos', 'últimos', 'historial', 'auditoria', 'auditoría', 'registro', 'de', 'la', 'el', 'los', 'las', 'a', 'en', 'del', 'por', 'con', 'para', 'al', 'un', 'una', 'fila', 'base', 'datos', 'este', 'esta', 'hoy', 'ayer']);
+                const tokens = cleanQuery.replace(/[¿?¡!,."']/g, ' ').split(/\s+/).filter(w => w.length >= 3 && !stopWords.has(w));
+                if (tokens.length > 0) searchTerm = tokens[0];
+            }
+
+            const logs = await queryActivityLogs({ search: searchTerm, limit: 10 });
+            const replyMsg = formatActivityLogsForWhatsApp(logs, searchTerm);
+            await message.reply(replyMsg);
+            return;
+        }
         
         // --- COMANDOS DE DISPONIBILIDAD ---
         if (cleanQuery.startsWith('disponibilidad') || cleanQuery.startsWith('pausar ') || cleanQuery.startsWith('activar ') || cleanQuery.startsWith('desactivar ')) {

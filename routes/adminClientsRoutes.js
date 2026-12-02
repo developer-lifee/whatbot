@@ -706,6 +706,17 @@ app.post('/api/admin/client-history/save-notes', express.json(), async (req, res
 });
 
 // Endpoint para editar la fecha de vencimiento (deben) de un cliente a gusto del administrador
+const { recordActivityLog, queryActivityLogs } = require('../services/auditLogService');
+
+function extractActor(req) {
+    const email = req.body?.agentEmail || req.headers['x-agent-email'] || 'admin@sheerit.co';
+    const name = req.body?.agentName || req.headers['x-agent-name'] || email || 'Admin';
+    return {
+        agentEmail: String(email).trim(),
+        agentName: String(name).trim()
+    };
+}
+
 app.post('/api/admin/client/update-expiration', express.json(), async (req, res) => {
     try {
         const { rowNumber, phone, streaming, newDate, password } = req.body;
@@ -717,10 +728,11 @@ app.post('/api/admin/client/update-expiration', express.json(), async (req, res)
         }
 
         const { updateExcelData, fetchRawData } = require('../apiService');
+        const allRows = await fetchRawData();
         let targetRow = parseInt(rowNumber);
+        let matchedRow = targetRow && !isNaN(targetRow) ? allRows.find(r => (r._rowNumber || r.rowNumber) === targetRow) : null;
 
         if (!targetRow || isNaN(targetRow)) {
-            const allRows = await fetchRawData();
             const cleanPhone = (phone || '').toString().replace(/\D/g, '');
             const target = allRows.find(r => {
                 const rPhone = (r.numero || r.Numero || r.whatsapp || '').toString().replace(/\D/g, '');
@@ -731,6 +743,7 @@ app.post('/api/admin/client/update-expiration', express.json(), async (req, res)
             });
             if (target) {
                 targetRow = target._rowNumber || (allRows.indexOf(target) + 2);
+                matchedRow = target;
             }
         }
 
@@ -739,10 +752,22 @@ app.post('/api/admin/client/update-expiration', express.json(), async (req, res)
         }
 
         const formattedDate = newDate.toString().trim();
+        const prevDate = matchedRow ? (matchedRow.deben || matchedRow.Columna4 || matchedRow.vencimiento || '') : '';
         const updates = { "deben": formattedDate, "observaciones": `Vencimiento editado manualmente (${formattedDate})` };
 
         console.log(`[Admin API] Editando vencimiento en fila ${targetRow} -> ${formattedDate}`);
         const result = await updateExcelData(targetRow, updates);
+
+        const actor = extractActor(req);
+        const clientLabel = matchedRow ? `${matchedRow.Nombre || ''} ${matchedRow.apellido || ''}`.trim() : '';
+        const effPhone = phone || matchedRow?.numero || '';
+        const effStreaming = streaming || matchedRow?.Streaming || '';
+        await recordActivityLog({
+            ...actor,
+            actionType: 'CLIENT_UPDATE_EXPIRATION',
+            description: `Cambió vencimiento en fila #${targetRow} (${effStreaming}${clientLabel ? ` - ${clientLabel}` : ''}${effPhone ? ` / ${effPhone}` : ''}): "${prevDate || 'vacío'}" -> "${formattedDate}"`,
+            metadata: { rowNumber: targetRow, phone: effPhone, streaming: effStreaming, correo: matchedRow?.correo || '', prevDate, newDate: formattedDate }
+        });
 
         res.json({
             success: true,
@@ -910,6 +935,14 @@ app.post('/api/admin/client/unify-expiration', express.json(), async (req, res) 
 
         console.log(`[Admin API] 📅 Unificación completada para ${phoneTail}: ${updatedCount}/${breakdown.length} filas -> ${cleanTargetDate} | Ajuste neto: ${totalNetAdjustment} COP`);
 
+        const actor = extractActor(req);
+        await recordActivityLog({
+            ...actor,
+            actionType: 'CLIENT_UNIFY_EXPIRATION',
+            description: `Unificó vencimiento de ${clientName || phoneTail} (${updatedCount}/${breakdown.length} cupos) -> ${cleanTargetDate}`,
+            metadata: { phone: phoneTail, targetDate: cleanTargetDate, updatedCount, rowsCount: breakdown.length, netAdjustment: totalNetAdjustment }
+        });
+
         res.json({
             success: true,
             preview: false,
@@ -1021,6 +1054,25 @@ app.post('/api/admin/client/update-fields', express.json(), async (req, res) => 
                 }
             }
         }
+
+        const actor = extractActor(req);
+        const diffs = {};
+        for (const [k, newVal] of Object.entries(updates)) {
+            const oldVal = matchedRowObj && matchedRowObj[k] !== undefined ? String(matchedRowObj[k]) : '';
+            if (oldVal !== String(newVal)) {
+                diffs[k] = `${oldVal || 'vacío'} -> ${newVal || 'vacío'}`;
+            }
+        }
+        const diffSummary = Object.entries(diffs).map(([k, v]) => `${k}: ${v}`).join(' | ') || Object.keys(updates).join(', ');
+        const effStreaming = updates.Streaming || matchedRowObj?.Streaming || '';
+        const effCorreo = updates.correo || matchedRowObj?.correo || '';
+        const effPhone = updates.numero || phone || matchedRowObj?.numero || '';
+        await recordActivityLog({
+            ...actor,
+            actionType: 'CLIENT_UPDATE_FIELDS',
+            description: `Editó fila #${targetRow} (${effStreaming}${effCorreo ? ` / ${effCorreo}` : ''}${effPhone ? ` / ${effPhone}` : ''}): ${diffSummary}${extraUpdatedRows > 0 ? ` (+${extraUpdatedRows} cupos de contraseña)` : ''}`,
+            metadata: { rowNumber: targetRow, phone: effPhone, streaming: effStreaming, correo: effCorreo, diffs, extraUpdatedRows }
+        });
 
         res.json({
             success: true,
@@ -1170,6 +1222,18 @@ app.post('/api/admin/client/cut-service', express.json(), async (req, res) => {
         }
 
         const result = await updateExcelData(targetRow, updatePayload);
+
+        const actor = extractActor(req);
+        const prevClientName = targetData ? `${targetData.Nombre || ''} ${targetData.apellido || targetData.Apellido || ''}`.trim() : '';
+        const effPhone = phone || targetData?.numero || '';
+        const effStreaming = streaming || targetData?.Streaming || '';
+        const effCorreo = email || targetData?.correo || '';
+        await recordActivityLog({
+            ...actor,
+            actionType: 'CLIENT_CUT_SERVICE',
+            description: `Cortó servicio en fila #${targetRow} (${effStreaming}${prevClientName ? ` - ${prevClientName}` : ''}${effPhone ? ` / ${effPhone}` : ''}) | Razón: ${cleanReason} | ${leaveSlotVirgin ? 'Casilla liberada' : 'Marcado para corte'}`,
+            metadata: { rowNumber: targetRow, phone: effPhone, streaming: effStreaming, correo: effCorreo, reason: cleanReason, leaveSlotVirgin: !!leaveSlotVirgin, resetDevices: !!resetDevices }
+        });
 
         let devicesReset = false;
         if (resetDevices) {
@@ -1346,6 +1410,15 @@ app.post('/api/admin/sales/create', async (req, res) => {
         const phoneId = phone.includes('@') ? phone : `${phone}@c.us`;
         const results = await recordNewSale(phoneId, userState, paymentMethod || "Web Admin", parseInt(duration) || null);
 
+        const actor = extractActor(req);
+        const platList = (items || []).map(it => it.platformName).filter(Boolean).join(', ');
+        await recordActivityLog({
+            ...actor,
+            actionType: 'CLIENT_CREATE_SALE',
+            description: `Registró ${isRenewal ? 'renovación' : 'venta'} desde panel para ${name || phone} (${phone}): ${platList} ($${Number(total || 0).toLocaleString('es-CO')})`,
+            metadata: { phone, name, items: platList, duration, total, isRenewal: !!isRenewal, paymentMethod: paymentMethod || 'Web Admin' }
+        });
+
         res.json({ success: true, results });
     } catch (e) {
         res.status(500).json({ error: e.message });
@@ -1472,6 +1545,17 @@ app.delete('/api/admin/client/guest-phone', express.json(), async (req, res) => 
         return res.json({ success: true, removed, message: removed ? 'Número invitado eliminado.' : 'No había número invitado registrado.' });
     } catch (e) {
         return res.status(500).json({ success: false, message: e.message || 'Error al eliminar número invitado.' });
+    }
+});
+
+// GET consultar bitácora de cambios en Base de Datos (quién cambió qué y a qué hora)
+app.get('/api/admin/audit-logs', async (req, res) => {
+    try {
+        const { search = '', action = '', agent = '', limit = 80 } = req.query;
+        const logs = await queryActivityLogs({ search, actionType: action, agent, limit });
+        return res.json({ success: true, logs });
+    } catch (e) {
+        return res.status(500).json({ success: false, error: e.message });
     }
 });
 }
