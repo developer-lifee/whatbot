@@ -26,8 +26,8 @@ const { pool } = require('./database');
 const ROOT_DIR = __dirname;
 const BACKUPS_DIR = path.join(ROOT_DIR, 'backups');
 const DRIVE_FOLDER_NAME = 'Whatbot_Backups';
-const MAX_LOCAL_BACKUPS = 7;
-const MAX_DRIVE_BACKUPS = 14;
+const MAX_LOCAL_BACKUPS = 24;
+const MAX_DRIVE_BACKUPS = 36;
 
 const CRITICAL_FILES = [
     '.env',
@@ -449,7 +449,7 @@ async function runBackup() {
         if (cloudInfo) {
             try {
                 await pool.query(
-                    `INSERT INTO drive_backups (file_name, original_path, drive_file_id, drive_url, file_size)
+                    `INSERT INTO drive_backups (file_name, file_path, drive_file_id, drive_url, file_size)
                      VALUES (?, ?, ?, ?, ?)`,
                     [finalName, finalPath, cloudInfo.id, cloudInfo.url, finalSizeBytes]
                 );
