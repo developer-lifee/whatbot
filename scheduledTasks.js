@@ -10,14 +10,14 @@ let isBotSleepingFn = () => false;
 
 /**
  * Programa dinámicamente la tarea de cobros para el día actual:
- * siempre exactamente 30 minutos después de la hora de entrada del soporte.
+ * siempre exactamente 45 minutos después de la hora de entrada del soporte.
  */
 async function scheduleDailyCobros(client, userStates, pendingConfirmations, groupId, isBotSleeping = isBotSleepingFn) {
     try {
         const { getTodayAutoCobrosTime, getNowInBogota } = require('./supportScheduleService');
         const cobrosInfo = await getTodayAutoCobrosTime();
         
-        console.log(`⏰ [AUTOMATION] Cobros automáticos para hoy calculados: ${cobrosInfo.timeStr} (Hora de entrada soporte: ${cobrosInfo.openingTimeStr} + 30 min)`);
+        console.log(`⏰ [AUTOMATION] Cobros automáticos para hoy calculados: ${cobrosInfo.timeStr} (Hora de entrada soporte: ${cobrosInfo.openingTimeStr} + 45 min)`);
 
         if (cobrosJob) {
             cobrosJob.cancel();
@@ -47,7 +47,7 @@ async function scheduleDailyCobros(client, userStates, pendingConfirmations, gro
             }
             lastCobrosExecutionDate = todayStr;
 
-            console.log(`🚀 [${cobrosInfo.timeStr}] Iniciando proceso automático de cobros (30 min después de entrada ${cobrosInfo.openingTimeStr})...`);
+            console.log(`🚀 [${cobrosInfo.timeStr}] Iniciando proceso automático de cobros (45 min después de entrada ${cobrosInfo.openingTimeStr})...`);
             try {
                 const fakeMessage = {
                     from: groupId,

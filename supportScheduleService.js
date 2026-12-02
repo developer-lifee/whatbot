@@ -565,7 +565,7 @@ async function getDynamicSupportSchedule() {
 
 /**
  * Obtiene la hora exacta a la que deben dispararse los cobros hoy:
- * exactamente 30 minutos después de la hora de entrada del primer turno o apertura de soporte.
+ * exactamente 45 minutos después de la hora de entrada del primer turno o apertura de soporte.
  * Retorna { hour: number, minute: number, timeStr: string, openingTimeStr: string }
  */
 async function getTodayAutoCobrosTime() {
@@ -614,7 +614,7 @@ async function getTodayAutoCobrosTime() {
 
   const [h, m] = openingStr.split(':').map(Number);
   const totalOpeningMinutes = h * 60 + m;
-  const targetCobrosMinutes = totalOpeningMinutes + 30; // Exactamente 30 minutos después
+  const targetCobrosMinutes = totalOpeningMinutes + 45; // Exactamente 45 minutos después
 
   const cobroH = Math.floor(targetCobrosMinutes / 60) % 24;
   const cobroM = targetCobrosMinutes % 60;
