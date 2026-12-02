@@ -3011,6 +3011,57 @@ app.post('/api/admin/policies/save', (req, res) => {
         res.status(500).json({ success: false, message: e.message });
     }
 });
+
+// ============================================================================
+// RESCATE HISTÓRICO INTERACTIVO (Excel 'historico' -> MariaDB + Snapshots)
+// ============================================================================
+
+app.get('/api/admin/historical-rescue/blocks', async (req, res) => {
+    try {
+        const rescueService = require('../services/historicalRescueService');
+        const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+        const data = await rescueService.scanHistoricoBlocks(forceRefresh);
+        res.json({ success: true, ...data });
+    } catch (e) {
+        console.error('[Historical Rescue GET /blocks error]:', e);
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.get('/api/admin/historical-rescue/snapshots', async (req, res) => {
+    try {
+        const rescueService = require('../services/historicalRescueService');
+        await rescueService.ensureHistoricalRescueTables();
+        const { pool } = require('../database');
+        const [rows] = await pool.query('SELECT * FROM monthly_accounting_snapshots ORDER BY period_month DESC');
+        res.json({ success: true, snapshots: rows });
+    } catch (e) {
+        console.error('[Historical Rescue GET /snapshots error]:', e);
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.post('/api/admin/historical-rescue/commit', express.json(), async (req, res) => {
+    try {
+        const rescueService = require('../services/historicalRescueService');
+        const result = await rescueService.commitHistoricoBlock(req.body || {});
+        res.json(result);
+    } catch (e) {
+        console.error('[Historical Rescue POST /commit error]:', e);
+        res.status(400).json({ success: false, error: e.message });
+    }
+});
+
+app.post('/api/admin/historical-rescue/rescue-customers', express.json(), async (req, res) => {
+    try {
+        const rescueService = require('../services/historicalRescueService');
+        const result = await rescueService.rescueAllHistoricalCustomers();
+        res.json(result);
+    } catch (e) {
+        console.error('[Historical Rescue POST /rescue-customers error]:', e);
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
 }
 
 module.exports = {

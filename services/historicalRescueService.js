@@ -1,0 +1,620 @@
+const fs = require('fs');
+const path = require('path');
+const { pool } = require('../database');
+const { fetchHistoricoFromGraph } = require('../apiService');
+
+let rescueTablesReady = false;
+
+function colIndexToLetter(n) {
+  let s = '';
+  let num = n + 1;
+  while (num > 0) {
+    const m = (num - 1) % 26;
+    s = String.fromCharCode(65 + m) + s;
+    num = Math.floor((num - m) / 26);
+  }
+  return s;
+}
+
+function normalizePhone(raw) {
+  if (raw === undefined || raw === null) return '';
+  const digits = String(raw).replace(/\D/g, '');
+  if (digits.length === 10 && digits.startsWith('3')) return `57${digits}`;
+  if (digits.length >= 10 && digits.length <= 13 && (digits.startsWith('57') || digits.startsWith('1') || digits.startsWith('34') || digits.startsWith('52') || digits.startsWith('58'))) {
+    return digits;
+  }
+  return '';
+}
+
+function parseExcelDateValue(val) {
+  if (val === undefined || val === null || val === '') return null;
+  if (typeof val === 'number' && !isNaN(val) && val >= 44000 && val <= 48000) {
+    const d = new Date((val - 25569) * 86400 * 1000);
+    return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`;
+  }
+  const str = String(val).trim();
+  if (/^\d{5}(\.\d+)?$/.test(str)) {
+    const num = parseFloat(str);
+    if (num >= 44000 && num <= 48000) {
+      const d = new Date((num - 25569) * 86400 * 1000);
+      return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`;
+    }
+  }
+  if (/^\d{4}-\d{2}-\d{2}$/.test(str)) return str;
+  const slashMatch = str.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2,4})$/);
+  if (slashMatch) {
+    let a = parseInt(slashMatch[1], 10);
+    let b = parseInt(slashMatch[2], 10);
+    let y = parseInt(slashMatch[3], 10);
+    if (y < 100) y += 2000;
+    if (b > 12) {
+      const tmp = a;
+      a = b;
+      b = tmp;
+    }
+    if (b >= 1 && b <= 12 && a >= 1 && a <= 31) {
+      return `${y}-${String(b).padStart(2, '0')}-${String(a).padStart(2, '0')}`;
+    }
+  }
+  return null;
+}
+
+function normalizePlatformDisplay(raw) {
+  const clean = String(raw || '').trim().toUpperCase().replace(/\s+/g, ' ');
+  if (!clean) return '';
+  if (clean.includes('CLAUDE')) {
+    if (clean.includes('ULTRA') || clean.includes('X5') || clean.includes('5X') || clean.includes('SCALE')) return 'CLAUDE ULTRA';
+    if (/PRO\s*MAX|PROMAX/i.test(clean) || clean.includes('X2') || clean.includes('2X') || clean.includes('4X') || clean.includes('6X')) return 'CLAUDE PRO X2';
+    if (clean.includes('MAX') || clean.includes('20X') || clean.includes('25X')) return 'CLAUDE MAX';
+    return 'CLAUDE PRO';
+  }
+  if (clean.includes('STAR')) return 'STAR+';
+  if (clean.includes('HBO') || (clean.includes('MAX') && !clean.includes('CLAUDE'))) {
+    return clean.includes('PLATINO') ? 'HBO PLATINO' : 'HBO';
+  }
+  if (clean.includes('PRIME') || clean.includes('AMAZON')) return 'AMAZON';
+  if (clean.includes('DISNEY')) return 'DISNEY';
+  if (clean.includes('NETFLIX')) return clean.includes('EXTRA') ? 'NETFLIX EXTRA' : 'NETFLIX';
+  if (clean.includes('SPOTIFY')) return clean.includes('OWNER') ? 'SPOTIFY OWNER' : 'SPOTIFY';
+  if (clean.includes('YOUTUBE')) return clean.includes('OWNER') ? 'YOUTUBE OWNER' : 'YOUTUBE';
+  if (clean.includes('PARAMOUNT')) return 'PARAMOUNT';
+  if (clean.includes('CRUNCHY')) return 'CRUNCHY ROLL';
+  if (clean.includes('MICROSOFT') || clean.includes('365') || clean.includes('OFFICE')) return clean.includes('COMPARTIDA') ? 'MICROSOFT COMPARTIDA' : 'MICROSOFT';
+  if (clean.includes('APPLE')) return clean.includes('ONE') ? 'APPLE ONE' : 'APPLE TV';
+  if (clean.includes('GPT') || clean.includes('CHATGPT')) return 'GPT';
+  if (clean.includes('GEMINI')) return 'GEMINI';
+  if (clean.includes('PLATZI')) return clean.includes('COMPARTIDA') ? 'PLATZI COMPARTIDA' : 'PLATZI';
+  if (clean.includes('VIX')) return 'VIX';
+  if (clean.includes('CANVA')) return 'CANVA';
+  if (clean.includes('IPTV')) return 'IPTV';
+  return clean;
+}
+
+async function ensureHistoricalRescueTables() {
+  if (rescueTablesReady) return;
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS monthly_accounting_snapshots (
+      period_month VARCHAR(7) PRIMARY KEY,
+      block_index INT NULL,
+      column_range VARCHAR(32) NULL,
+      total_rows INT DEFAULT 0,
+      unique_phones INT DEFAULT 0,
+      rows_without_phone INT DEFAULT 0,
+      estimated_income DECIMAL(14,2) DEFAULT 0,
+      estimated_expense DECIMAL(14,2) DEFAULT 0,
+      estimated_profit DECIMAL(14,2) DEFAULT 0,
+      platform_counts_json JSON NULL,
+      platform_prices_json JSON NULL,
+      notes TEXT NULL,
+      committed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+  `);
+  rescueTablesReady = true;
+}
+
+async function loadHistoricoMatrix(forceRefresh = false) {
+  const cachePath = path.join(__dirname, '..', 'historico_cache.json');
+  if (!forceRefresh && fs.existsSync(cachePath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
+      if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+    } catch (_) {}
+  }
+  const fresh = await fetchHistoricoFromGraph();
+  if (Array.isArray(fresh) && fresh.length > 0) {
+    try {
+      fs.writeFileSync(cachePath, JSON.stringify(fresh), 'utf8');
+    } catch (_) {}
+    return fresh;
+  }
+  return [];
+}
+
+function splitMatrixIntoBlocks(matrix) {
+  if (!Array.isArray(matrix) || matrix.length === 0) return [];
+  const hdr = matrix[0] || [];
+  const starts = [];
+  for (let c = 0; c < hdr.length; c++) {
+    const h = String(hdr[c] || '').trim().toLowerCase();
+    const prev = c > 0 ? String(hdr[c - 1] || '').trim().toLowerCase() : '';
+    if (h === 'streaming' || c === 0 || (h !== '' && prev === '' && c > 2 && (c - (starts[starts.length - 1] || 0)) >= 4)) {
+      if (starts.length === 0 || starts[starts.length - 1] !== c) starts.push(c);
+    }
+  }
+
+  return starts.map((s, idx) => {
+    const e = idx + 1 < starts.length ? starts[idx + 1] - 1 : hdr.length - 1;
+    return { blockIndex: idx + 1, startCol: s, endCol: e };
+  });
+}
+
+function mapBlockColumns(hdr, startCol, endCol) {
+  const cols = {
+    streaming: -1,
+    nombre: -1,
+    apellido: -1,
+    whatsapp: -1,
+    numero: -1,
+    correo: -1,
+    contrasena: -1,
+    vencimiento: -1,
+    metodo_pago: -1,
+    deben: -1,
+    pin_perfil: -1,
+    ingreso_mensual: -1,
+    egresos_mensual: -1,
+    fecha: -1,
+    headerDates: []
+  };
+
+  for (let c = startCol; c <= endCol; c++) {
+    const raw = hdr[c] !== undefined && hdr[c] !== null ? String(hdr[c]).trim() : '';
+    const t = raw.toLowerCase();
+
+    const maybeHdrDate = parseExcelDateValue(hdr[c]);
+    if (maybeHdrDate) cols.headerDates.push(maybeHdrDate);
+
+    if (t === 'streaming' && cols.streaming === -1) cols.streaming = c;
+    else if ((t === 'nombre' || t === 'nombres' || t === 'nombbre') && cols.nombre === -1) cols.nombre = c;
+    else if ((t === 'apellido' || t === 'apellidos') && cols.apellido === -1) cols.apellido = c;
+    else if (t === 'whatsapp' && cols.whatsapp === -1) cols.whatsapp = c;
+    else if ((t.includes('numero') || t.includes('número') || t === 'contacto' || t.includes('tel')) && cols.numero === -1) cols.numero = c;
+    else if (t.includes('correo') && !t.includes('customer') && cols.correo === -1) cols.correo = c;
+    else if ((t.includes('contraseña') || t.includes('contrasena') || t === 'clave') && cols.contrasena === -1) cols.contrasena = c;
+    else if (t.includes('vencimiento') && cols.vencimiento === -1) cols.vencimiento = c;
+    else if ((t.includes('metodo') || t.includes('método') || t.includes('medio') || t.includes('pago')) && cols.metodo_pago === -1) cols.metodo_pago = c;
+    else if (t.includes('deben') && cols.deben === -1) cols.deben = c;
+    else if ((t.includes('pin') || t === 'perfil') && cols.pin_perfil === -1) cols.pin_perfil = c;
+    else if (t.includes('ingreso mensual') && cols.ingreso_mensual === -1) cols.ingreso_mensual = c;
+    else if (t.includes('egresos mensual') && cols.egresos_mensual === -1) cols.egresos_mensual = c;
+    else if ((t.startsWith('fecha') || t === 'hoy') && cols.fecha === -1) cols.fecha = c;
+  }
+  return cols;
+}
+
+function parseBlockRows(matrix, block) {
+  const hdr = matrix[0] || [];
+  const cols = mapBlockColumns(hdr, block.startCol, block.endCol);
+  const parsedRows = [];
+  const monthVotes = {};
+
+  const voteDate = (dStr, weight = 1) => {
+    if (!dStr) return;
+    const ym = dStr.slice(0, 7);
+    monthVotes[ym] = (monthVotes[ym] || 0) + weight;
+  };
+
+  cols.headerDates.forEach(d => voteDate(d, 5));
+
+  for (let r = 1; r < matrix.length; r++) {
+    const row = matrix[r];
+    if (!row) continue;
+
+    const slice = row.slice(block.startCol, block.endCol + 1);
+    const nonEmptyCount = slice.filter(v => v !== '' && v !== null && v !== undefined).length;
+    if (nonEmptyCount < 2) continue;
+
+    const rawStreaming = cols.streaming !== -1 ? row[cols.streaming] : slice[0];
+    const streaming = normalizePlatformDisplay(rawStreaming);
+    if (!streaming || streaming === 'STREAMING') continue;
+
+    const nombre = cols.nombre !== -1 ? String(row[cols.nombre] || '').trim() : '';
+    const apellido = cols.apellido !== -1 ? String(row[cols.apellido] || '').trim() : '';
+    const whatsapp = cols.whatsapp !== -1 ? String(row[cols.whatsapp] || '').trim() : '';
+    const rawNumero = cols.numero !== -1 ? row[cols.numero] : '';
+    const phone = normalizePhone(rawNumero) || normalizePhone(whatsapp) || normalizePhone(nombre);
+    const correo = cols.correo !== -1 ? String(row[cols.correo] || '').trim() : '';
+    const vencimiento = cols.vencimiento !== -1 ? parseExcelDateValue(row[cols.vencimiento]) : null;
+    const deben = cols.deben !== -1 ? parseExcelDateValue(row[cols.deben]) : null;
+    const fecha = cols.fecha !== -1 ? parseExcelDateValue(row[cols.fecha]) : null;
+    const metodoPago = cols.metodo_pago !== -1 ? String(row[cols.metodo_pago] || '').trim() : '';
+    const pinPerfil = cols.pin_perfil !== -1 ? String(row[cols.pin_perfil] || '').trim() : '';
+
+    const rawIng = cols.ingreso_mensual !== -1 ? Number(row[cols.ingreso_mensual]) : NaN;
+    const rawEgr = cols.egresos_mensual !== -1 ? Number(row[cols.egresos_mensual]) : NaN;
+    const sheetIncome = Number.isFinite(rawIng) && rawIng > 0 && rawIng < 5000000 ? rawIng : null;
+    const sheetExpense = Number.isFinite(rawEgr) && rawEgr > 0 && rawEgr < 5000000 ? rawEgr : null;
+
+    if (r <= 80) {
+      if (fecha) voteDate(fecha, 3);
+      if (deben) voteDate(deben, 2);
+      if (vencimiento) voteDate(vencimiento, 1);
+    }
+
+    const fullname = [nombre, apellido].filter(Boolean).join(' ').trim() || whatsapp || '';
+
+    parsedRows.push({
+      excelRow: r + 1,
+      streaming,
+      rawStreaming: String(rawStreaming || '').trim(),
+      fullname,
+      phone,
+      rawPhone: String(rawNumero || '').trim(),
+      correo,
+      vencimiento: vencimiento || deben || '',
+      deben: deben || '',
+      metodoPago,
+      pinPerfil,
+      sheetIncome,
+      sheetExpense
+    });
+  }
+
+  let detectedMonth = '';
+  let maxVotes = 0;
+  for (const [ym, votes] of Object.entries(monthVotes)) {
+    if (votes > maxVotes) {
+      maxVotes = votes;
+      detectedMonth = ym;
+    }
+  }
+
+  return { cols, parsedRows, detectedMonth };
+}
+
+async function getBaselinePriceMap() {
+  const priceMap = {
+    'NETFLIX': 14000,
+    'NETFLIX EXTRA': 18000,
+    'DISNEY': 14000,
+    'STAR+': 10000,
+    'HBO': 8000,
+    'HBO PLATINO': 11000,
+    'AMAZON': 10000,
+    'SPOTIFY': 10000,
+    'SPOTIFY OWNER': 8000,
+    'YOUTUBE': 15000,
+    'YOUTUBE OWNER': 12000,
+    'PARAMOUNT': 8000,
+    'CRUNCHY ROLL': 7000,
+    'APPLE ONE': 22000,
+    'APPLE TV': 8000,
+    'CANVA': 7000,
+    'VIX': 7000,
+    'IPTV': 10000,
+    'GPT': 20000,
+    'CLAUDE PRO': 20000,
+    'CLAUDE PRO X2': 35000,
+    'CLAUDE MAX': 130000,
+    'CLAUDE ULTRA': 200000,
+    'GEMINI': 22000,
+    'MICROSOFT': 13000,
+    'PLATZI': 50000
+  };
+  try {
+    const [rows] = await pool.query('SELECT platform, normal_price FROM streaming_prices');
+    rows.forEach(r => {
+      const k = normalizePlatformDisplay(r.platform);
+      const p = Number(r.normal_price || 0);
+      if (k && p > 0) priceMap[k] = p;
+    });
+  } catch (_) {}
+  return priceMap;
+}
+
+async function scanHistoricoBlocks(forceRefresh = false) {
+  await ensureHistoricalRescueTables();
+  const matrix = await loadHistoricoMatrix(forceRefresh);
+  const rawBlocks = splitMatrixIntoBlocks(matrix);
+  const basePrices = await getBaselinePriceMap();
+
+  const [custRows] = await pool.query('SELECT phone FROM customers');
+  const existingPhones = new Set(custRows.map(r => normalizePhone(r.phone)).filter(Boolean));
+
+  const [snapshotRows] = await pool.query('SELECT * FROM monthly_accounting_snapshots ORDER BY period_month DESC');
+  const snapshotsByBlock = new Map();
+  const snapshotsByMonth = new Map();
+  snapshotRows.forEach(s => {
+    if (s.block_index) snapshotsByBlock.set(Number(s.block_index), s);
+    snapshotsByMonth.set(s.period_month, s);
+  });
+
+  const blocks = [];
+  const globalUniquePhones = new Set();
+  const globalNewPhones = new Set();
+  let totalHistoricalRows = 0;
+
+  for (const b of rawBlocks) {
+    const { cols, parsedRows, detectedMonth } = parseBlockRows(matrix, b);
+    if (parsedRows.length === 0) continue;
+
+    const platformCounts = {};
+    const sheetIncSums = {};
+    const sheetIncCounts = {};
+    let sumSheetIncome = 0;
+    let sumSheetExpense = 0;
+    let rowsWithoutPhone = 0;
+    const blockPhones = new Set();
+    let newPhonesCount = 0;
+
+    for (const r of parsedRows) {
+      platformCounts[r.streaming] = (platformCounts[r.streaming] || 0) + 1;
+      if (r.phone) {
+        blockPhones.add(r.phone);
+        globalUniquePhones.add(r.phone);
+        if (!existingPhones.has(r.phone)) {
+          if (!globalNewPhones.has(r.phone)) newPhonesCount++;
+          globalNewPhones.add(r.phone);
+        }
+      } else {
+        rowsWithoutPhone++;
+      }
+      if (r.sheetIncome) {
+        sumSheetIncome += r.sheetIncome;
+        sheetIncSums[r.streaming] = (sheetIncSums[r.streaming] || 0) + r.sheetIncome;
+        sheetIncCounts[r.streaming] = (sheetIncCounts[r.streaming] || 0) + 1;
+      }
+      if (r.sheetExpense) {
+        sumSheetExpense += r.sheetExpense;
+      }
+    }
+
+    const suggestedPrices = {};
+    let estimatedIncome = 0;
+    for (const [plat, count] of Object.entries(platformCounts)) {
+      const avgSheet = sheetIncCounts[plat] > 0 ? Math.round(sheetIncSums[plat] / sheetIncCounts[plat]) : 0;
+      const unitPrice = avgSheet > 0 ? avgSheet : (basePrices[plat] || 10000);
+      suggestedPrices[plat] = unitPrice;
+      estimatedIncome += unitPrice * count;
+    }
+
+    const snap = snapshotsByBlock.get(b.blockIndex) || (detectedMonth ? snapshotsByMonth.get(detectedMonth) : null);
+    let parsedSnapPrices = null;
+    if (snap && snap.platform_prices_json) {
+      try {
+        parsedSnapPrices = typeof snap.platform_prices_json === 'string'
+          ? JSON.parse(snap.platform_prices_json)
+          : snap.platform_prices_json;
+      } catch (_) {}
+    }
+
+    let status = 'ready';
+    if (snap) status = 'committed';
+    else if (!detectedMonth || blockPhones.size === 0) status = 'needs_review';
+
+    totalHistoricalRows += parsedRows.length;
+    blocks.push({
+      blockIndex: b.blockIndex,
+      columnRange: `${colIndexToLetter(b.startCol)}..${colIndexToLetter(b.endCol)}`,
+      detectedMonth: snap?.period_month || detectedMonth || '',
+      totalRows: parsedRows.length,
+      uniquePhones: blockPhones.size,
+      newPhonesCount,
+      rowsWithoutPhone,
+      hasSheetIncomeCol: cols.ingreso_mensual !== -1,
+      hasSheetExpenseCol: cols.egresos_mensual !== -1,
+      sumSheetIncome: Math.round(sumSheetIncome),
+      sumSheetExpense: Math.round(sumSheetExpense),
+      estimatedIncome: snap ? Number(snap.estimated_income) : Math.round(estimatedIncome),
+      estimatedExpense: snap ? Number(snap.estimated_expense) : Math.round(sumSheetExpense),
+      platformCounts,
+      suggestedPrices: parsedSnapPrices || suggestedPrices,
+      notes: snap?.notes || '',
+      committedAt: snap?.committed_at || null,
+      status,
+      sampleRows: parsedRows.slice(0, 8)
+    });
+  }
+
+  return {
+    summary: {
+      totalBlocks: blocks.length,
+      totalHistoricalRows,
+      totalUniquePhones: globalUniquePhones.size,
+      newPhonesToRescue: globalNewPhones.size,
+      committedCount: blocks.filter(b => b.status === 'committed').length
+    },
+    blocks,
+    snapshots: snapshotRows
+  };
+}
+
+async function commitHistoricoBlock({
+  blockIndex,
+  periodMonth,
+  platformPrices = {},
+  estimatedExpense = null,
+  notes = '',
+  includeRowsWithoutPhone = true
+}) {
+  await ensureHistoricalRescueTables();
+  const cleanMonth = String(periodMonth || '').trim();
+  if (!/^\d{4}-\d{2}$/.test(cleanMonth)) {
+    throw new Error('Debes indicar el mes del bloque en formato YYYY-MM (ej. 2023-08).');
+  }
+
+  const matrix = await loadHistoricoMatrix(false);
+  const rawBlocks = splitMatrixIntoBlocks(matrix);
+  const block = rawBlocks.find(b => b.blockIndex === Number(blockIndex));
+  if (!block) {
+    throw new Error(`Bloque #${blockIndex} no encontrado en historico.`);
+  }
+
+  const { parsedRows } = parseBlockRows(matrix, block);
+  const basePrices = await getBaselinePriceMap();
+
+  const platformCounts = {};
+  const customerBatch = new Map();
+  const historyRowsToInsert = [];
+  let rowsWithoutPhone = 0;
+  let sumSheetExpense = 0;
+
+  for (const r of parsedRows) {
+    platformCounts[r.streaming] = (platformCounts[r.streaming] || 0) + 1;
+    if (r.sheetExpense) sumSheetExpense += r.sheetExpense;
+
+    if (r.phone) {
+      if (!customerBatch.has(r.phone)) {
+        customerBatch.set(r.phone, {
+          phone: r.phone,
+          fullname: r.fullname || `Cliente ${r.phone}`,
+          email: r.correo || null,
+          notes: `Rescatado de histórico ${cleanMonth} (${r.streaming})`
+        });
+      }
+    } else {
+      rowsWithoutPhone++;
+      if (!includeRowsWithoutPhone) continue;
+    }
+
+    const customPrice = Number(platformPrices[r.streaming]);
+    const unitPrice = Number.isFinite(customPrice) && customPrice >= 0
+      ? customPrice
+      : (r.sheetIncome || basePrices[r.streaming] || 10000);
+
+    const vencVal = r.vencimiento && /^\d{4}-\d{2}-\d{2}$/.test(r.vencimiento) ? r.vencimiento : null;
+    historyRowsToInsert.push([
+      r.phone || '',
+      r.streaming,
+      r.correo || null,
+      r.fullname || null,
+      r.pinPerfil || null,
+      cleanMonth,
+      vencVal,
+      r.metodoPago || null,
+      Math.round(unitPrice)
+    ]);
+  }
+
+  let rescuedCustomers = 0;
+  for (const c of customerBatch.values()) {
+    const [res] = await pool.query(
+      'INSERT IGNORE INTO customers (phone, fullname, email, notes) VALUES (?, ?, ?, ?)',
+      [c.phone, c.fullname, c.email, c.notes]
+    );
+    rescuedCustomers += Number(res.affectedRows || 0);
+  }
+
+  await pool.query('DELETE FROM excel_historical_records WHERE fecha_corte = ?', [cleanMonth]);
+
+  const chunkSize = 300;
+  for (let i = 0; i < historyRowsToInsert.length; i += chunkSize) {
+    const chunk = historyRowsToInsert.slice(i, i + chunkSize);
+    await pool.query(
+      `INSERT INTO excel_historical_records
+       (customer_phone, streaming_platform, account_email, profile_name, profile_pin, fecha_corte, vencimiento, payment_method, amount_paid)
+       VALUES ?`,
+      [chunk]
+    );
+  }
+
+  let totalEstimatedIncome = 0;
+  const resolvedPrices = {};
+  for (const [plat, count] of Object.entries(platformCounts)) {
+    const customPrice = Number(platformPrices[plat]);
+    const p = Number.isFinite(customPrice) && customPrice >= 0 ? customPrice : (basePrices[plat] || 10000);
+    resolvedPrices[plat] = p;
+    totalEstimatedIncome += p * count;
+  }
+
+  const finalExpense = estimatedExpense !== null && estimatedExpense !== '' && Number.isFinite(Number(estimatedExpense))
+    ? Number(estimatedExpense)
+    : Math.round(sumSheetExpense);
+  const finalProfit = Math.round(totalEstimatedIncome - finalExpense);
+
+  await pool.query(
+    `INSERT INTO monthly_accounting_snapshots
+     (period_month, block_index, column_range, total_rows, unique_phones, rows_without_phone, estimated_income, estimated_expense, estimated_profit, platform_counts_json, platform_prices_json, notes)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON DUPLICATE KEY UPDATE
+       block_index = VALUES(block_index),
+       column_range = VALUES(column_range),
+       total_rows = VALUES(total_rows),
+       unique_phones = VALUES(unique_phones),
+       rows_without_phone = VALUES(rows_without_phone),
+       estimated_income = VALUES(estimated_income),
+       estimated_expense = VALUES(estimated_expense),
+       estimated_profit = VALUES(estimated_profit),
+       platform_counts_json = VALUES(platform_counts_json),
+       platform_prices_json = VALUES(platform_prices_json),
+       notes = VALUES(notes)`,
+    [
+      cleanMonth,
+      Number(blockIndex),
+      `${colIndexToLetter(block.startCol)}..${colIndexToLetter(block.endCol)}`,
+      parsedRows.length,
+      customerBatch.size,
+      rowsWithoutPhone,
+      Math.round(totalEstimatedIncome),
+      finalExpense,
+      finalProfit,
+      JSON.stringify(platformCounts),
+      JSON.stringify(resolvedPrices),
+      String(notes || '').trim() || null
+    ]
+  );
+
+  return {
+    success: true,
+    periodMonth: cleanMonth,
+    insertedHistoryRows: historyRowsToInsert.length,
+    rescuedCustomers,
+    estimatedIncome: Math.round(totalEstimatedIncome),
+    estimatedExpense: finalExpense,
+    estimatedProfit: finalProfit
+  };
+}
+
+async function rescueAllHistoricalCustomers() {
+  await ensureHistoricalRescueTables();
+  const matrix = await loadHistoricoMatrix(false);
+  const rawBlocks = splitMatrixIntoBlocks(matrix);
+  const customerBatch = new Map();
+
+  for (const b of rawBlocks) {
+    const { parsedRows } = parseBlockRows(matrix, b);
+    for (const r of parsedRows) {
+      if (r.phone && !customerBatch.has(r.phone)) {
+        customerBatch.set(r.phone, {
+          phone: r.phone,
+          fullname: r.fullname || `Cliente ${r.phone}`,
+          email: r.correo || null,
+          notes: `Rescatado de histórico (${r.streaming})`
+        });
+      }
+    }
+  }
+
+  let newlyInsertedCustomers = 0;
+  for (const c of customerBatch.values()) {
+    const [res] = await pool.query(
+      'INSERT IGNORE INTO customers (phone, fullname, email, notes) VALUES (?, ?, ?, ?)',
+      [c.phone, c.fullname, c.email, c.notes]
+    );
+    newlyInsertedCustomers += Number(res.affectedRows || 0);
+  }
+
+  return {
+    success: true,
+    totalUniquePhonesFound: customerBatch.size,
+    newlyInsertedCustomers
+  };
+}
+
+module.exports = {
+  ensureHistoricalRescueTables,
+  scanHistoricoBlocks,
+  commitHistoricoBlock,
+  rescueAllHistoricalCustomers
+};
