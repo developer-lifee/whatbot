@@ -1327,17 +1327,22 @@ async function getSupportKnowledge() {
 async function getPlatformKnowledge() {
     const localPath = path.join(__dirname, 'platforms.json');
     try {
+        if (fs.existsSync(localPath)) {
+            const data = fs.readFileSync(localPath, 'utf8');
+            const parsed = JSON.parse(data);
+            if (Array.isArray(parsed) && parsed.length > 0) {
+                return parsed;
+            }
+        }
+    } catch (e) {
+        console.warn("[API Service] Error leyendo platforms.json local, intentando remoto...", e.message);
+    }
+    try {
         const response = await fetch(PLATFORMS_URL);
         if (!response.ok) throw new Error(`HTTP Error! Status: ${response.status}`);
         return await response.json();
     } catch (error) {
-        console.warn("[API Service] No se pudo obtener plataformas remotas para conocimiento, intentando local...");
-        try {
-            if (fs.existsSync(localPath)) {
-                const data = fs.readFileSync(localPath, 'utf8');
-                return JSON.parse(data);
-            }
-        } catch (e) {}
+        console.warn("[API Service] No se pudo obtener plataformas remotas para conocimiento:", error.message);
         return [];
     }
 }

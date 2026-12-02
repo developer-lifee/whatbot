@@ -354,7 +354,7 @@
     "name": "YouTube Premium",
     "discountTier": "C",
     "image": "https://cdn.pixabay.com/photo/2021/09/11/18/21/youtube-6616310_1280.png",
-    "price": 12000,
+    "price": 15000,
     "characteristics": [
       "Usa tu cuenta personal",
       "Reproducción segundo plano",
@@ -364,7 +364,7 @@
       {
         "id": 801,
         "name": "Premium",
-        "price": 12000,
+        "price": 15000,
         "isPersonalEmail": true,
         "characteristics": [
           "Usa tu cuenta personal",
@@ -561,21 +561,6 @@
           "Gemini en Workspace (Gmail, Docs, etc.)"
         ],
         "detalles": "Se activa en tu propio correo personal. 1TB de espacio, 200 créditos de IA propios al mes y privacidad total."
-      },
-      {
-        "id": 1903,
-        "name": "Ultra (Correo Propio)",
-        "price": 88000,
-        "isPersonalEmail": true,
-        "characteristics": [
-          "Activado en tu correo personal (Cupo Plan Familiar)",
-          "YouTube Premium incluido (Sin anuncios + YT Music)",
-          "Google Home Premium incluido",
-          "Flow, Veo 3.1 y Whisk (Video cinematográfico con IA)",
-          "Todos los créditos de IA del plan Ultra (25,000/mes)",
-          "Gemini Ultra / Deep Think + Workspace y almacenamiento Google One"
-        ],
-        "detalles": "Cupo familiar de Google AI Ultra activado directamente en tu correo personal. Incluye YouTube Premium, Google Home Premium, Flow, generación de video con Veo 3.1, todos los créditos de IA y privacidad total."
       }
     ]
   },
