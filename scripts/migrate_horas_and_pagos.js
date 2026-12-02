@@ -218,17 +218,27 @@ function titleCase(name) {
   return s.charAt(0).toUpperCase() + s.slice(1).toLowerCase();
 }
 
-function detectMonthHeader(row) {
-  const nonEmpty = (row || []).filter(v => v !== '' && v !== null && v !== undefined);
-  if (nonEmpty.length === 0 || nonEmpty.length > 4) return null;
-  for (const v of nonEmpty) {
-    const raw = String(v).trim();
+function detectMonthHeader(row, rowIdx) {
+  const nonEmpty = (row || []).map((v, idx) => [idx, v]).filter(([, v]) => v !== '' && v !== null && v !== undefined);
+  if (nonEmpty.length === 0) return null;
+  for (const [idx, v] of nonEmpty) {
+    if (typeof v !== 'string') continue;
+    const raw = v.trim();
     const low = raw.toLowerCase();
+    if (low.includes('correccion') || low.includes('cambio') || low.includes('entre temprano')) continue;
+    if (nonEmpty.length > 4 && idx !== 23) continue;
     for (const [mName, mNum] of Object.entries(MONTH_NAMES)) {
       if (low.startsWith(mName)) {
         return { label: raw, monthNum: mNum };
       }
     }
+  }
+  // Sub-headers without text label in Q4 2025 (R98 starts day 31..30 = Nov, R105 starts day 1..31 = Dec)
+  if (rowIdx === 97 && String(row[0] || '').trim().toLowerCase() === 'dias' && Number(row[1]) === 31) {
+    return { label: 'NOVIEMBRE', monthNum: 11, isSubHeader: true };
+  }
+  if (rowIdx === 104 && String(row[0] || '').trim().toLowerCase() === 'dias' && Number(row[1]) === 1 && Number(row[61]) === 31) {
+    return { label: 'DICIEMBRE', monthNum: 12, isSubHeader: true };
   }
   return null;
 }
@@ -255,17 +265,29 @@ function parseHorasBlocks(rows) {
 
   const isFreeTextBlock = (rowIdx) => rowIdx < 16;
 
+  let seenSept = false;
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i] || [];
-    const hdr = detectMonthHeader(row);
+    const hdr = detectMonthHeader(row, i);
     if (hdr) {
-      if (lastMonthNum !== null && hdr.monthNum < lastMonthNum) {
+      let resolvedMonthNum = hdr.monthNum;
+      let resolvedLabel = hdr.label;
+      if (resolvedMonthNum === 9) {
+        if (!seenSept) {
+          seenSept = true;
+        } else {
+          // Segundo bloque etiquetado "SEPTIEMBRE" (R83, días 30, 1..30) corresponde a Octubre 2025
+          resolvedMonthNum = 10;
+          resolvedLabel = 'OCTUBRE';
+        }
+      }
+      if (lastMonthNum !== null && resolvedMonthNum < lastMonthNum) {
         currentYear += 1;
       }
-      lastMonthNum = hdr.monthNum;
-      currentMonthNum = hdr.monthNum;
-      currentLabel = hdr.label;
-      continue;
+      lastMonthNum = resolvedMonthNum;
+      currentMonthNum = resolvedMonthNum;
+      currentLabel = resolvedLabel;
+      if (!hdr.isSubHeader) continue;
     }
 
     const c0 = String(row[0] || '').trim();
