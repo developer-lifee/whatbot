@@ -576,38 +576,61 @@ async function commitHistoricoBlock({
   };
 }
 
-async function rescueAllHistoricalCustomers() {
-  await ensureHistoricalRescueTables();
+async function extractAllHistoricalPhoneProfiles() {
   const matrix = await loadHistoricoMatrix(false);
   const rawBlocks = splitMatrixIntoBlocks(matrix);
-  const customerBatch = new Map();
+  const profileMap = new Map();
 
   for (const b of rawBlocks) {
-    const { parsedRows } = parseBlockRows(matrix, b);
+    const { parsedRows, detectedMonth } = parseBlockRows(matrix, b);
     for (const r of parsedRows) {
-      if (r.phone && !customerBatch.has(r.phone)) {
-        customerBatch.set(r.phone, {
+      if (!r.phone) continue;
+      const candidateMonth = detectedMonth || (r.vencimiento ? r.vencimiento.slice(0, 7) : '') || '';
+      const existing = profileMap.get(r.phone);
+      if (!existing) {
+        profileMap.set(r.phone, {
           phone: r.phone,
           fullname: r.fullname || `Cliente ${r.phone}`,
+          lastPlatform: r.streaming || '',
+          lastSeenMonth: candidateMonth,
           email: r.correo || null,
-          notes: `Rescatado de histórico (${r.streaming})`
+          blockIndex: b.blockIndex
+        });
+      } else {
+        const shouldReplacePlatform =
+          (candidateMonth && (!existing.lastSeenMonth || candidateMonth >= existing.lastSeenMonth)) ||
+          (!candidateMonth && !existing.lastSeenMonth && b.blockIndex >= existing.blockIndex);
+        profileMap.set(r.phone, {
+          phone: r.phone,
+          fullname: (r.fullname && (!existing.fullname || existing.fullname.startsWith('Cliente '))) ? r.fullname : existing.fullname,
+          lastPlatform: shouldReplacePlatform && r.streaming ? r.streaming : existing.lastPlatform,
+          lastSeenMonth: candidateMonth && (!existing.lastSeenMonth || candidateMonth > existing.lastSeenMonth) ? candidateMonth : existing.lastSeenMonth,
+          email: existing.email || r.correo || null,
+          blockIndex: Math.max(existing.blockIndex, b.blockIndex)
         });
       }
     }
   }
 
+  return Array.from(profileMap.values());
+}
+
+async function rescueAllHistoricalCustomers() {
+  await ensureHistoricalRescueTables();
+  const profiles = await extractAllHistoricalPhoneProfiles();
+
   let newlyInsertedCustomers = 0;
-  for (const c of customerBatch.values()) {
+  for (const c of profiles) {
     const [res] = await pool.query(
       'INSERT IGNORE INTO customers (phone, fullname, email, notes) VALUES (?, ?, ?, ?)',
-      [c.phone, c.fullname, c.email, c.notes]
+      [c.phone, c.fullname, c.email, `Rescatado de histórico (${c.lastPlatform || 'Historial'})`]
     );
     newlyInsertedCustomers += Number(res.affectedRows || 0);
   }
 
   return {
     success: true,
-    totalUniquePhonesFound: customerBatch.size,
+    totalUniquePhonesFound: profiles.length,
     newlyInsertedCustomers
   };
 }
@@ -616,5 +639,6 @@ module.exports = {
   ensureHistoricalRescueTables,
   scanHistoricoBlocks,
   commitHistoricoBlock,
-  rescueAllHistoricalCustomers
+  rescueAllHistoricalCustomers,
+  extractAllHistoricalPhoneProfiles
 };

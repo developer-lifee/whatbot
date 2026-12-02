@@ -5071,6 +5071,14 @@ client.on('ready', () => {
         console.error('❌ Error inicializando motor de recordatorios:', remErr.message);
     }
 
+    // Iniciar Motor de Reactivación Paulatina (Win-Back ex-clientes)
+    try {
+        const { initWinbackScheduler } = require('./services/winbackCampaignService');
+        initWinbackScheduler(() => client, () => currentWhatsappStatus, () => globalBotSleep);
+    } catch (wbErr) {
+        console.error('❌ Error inicializando scheduler winback:', wbErr.message);
+    }
+
     // Respaldo rodante de sesión saludable (90s después de conectar y luego cada 6 horas)
     setTimeout(() => backupHealthyWhatsappSession(), 90000);
     if (!sessionBackupIntervalStarted) {

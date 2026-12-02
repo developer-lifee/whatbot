@@ -67,7 +67,7 @@ async function checkAccountAutomationStatus(accountEmail, platform) {
 }
 
 function registerAdminCatalogAndAccountingRoutes(app, ctx) {
-    const { upload, userStates, pendingConfirmations } = ctx;
+    const { upload, userStates, pendingConfirmations, getClient, getCurrentWhatsappStatus } = ctx;
 
 // Endpoint to read manual stock/platform availability configuration
 app.get('/api/admin/availability', (req, res) => {
@@ -3060,6 +3060,60 @@ app.post('/api/admin/historical-rescue/rescue-customers', express.json(), async 
     } catch (e) {
         console.error('[Historical Rescue POST /rescue-customers error]:', e);
         res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+// ============================================================================
+// CAMPAÑA PAULATINA DE REACTIVACIÓN (WIN-BACK EX-CLIENTES)
+// ============================================================================
+
+app.get('/api/admin/winback/status', async (req, res) => {
+    try {
+        const winback = require('../services/winbackCampaignService');
+        const data = await winback.getWinbackStatus();
+        res.json(data);
+    } catch (e) {
+        console.error('[Winback GET /status error]:', e);
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.post('/api/admin/winback/populate', express.json(), async (req, res) => {
+    try {
+        const winback = require('../services/winbackCampaignService');
+        const result = await winback.populateWinbackQueue();
+        res.json(result);
+    } catch (e) {
+        console.error('[Winback POST /populate error]:', e);
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.post('/api/admin/winback/config', express.json(), async (req, res) => {
+    try {
+        const winback = require('../services/winbackCampaignService');
+        const result = await winback.updateWinbackConfig(req.body || {});
+        res.json(result);
+    } catch (e) {
+        console.error('[Winback POST /config error]:', e);
+        res.status(400).json({ success: false, error: e.message });
+    }
+});
+
+app.post('/api/admin/winback/test', express.json(), async (req, res) => {
+    try {
+        const winback = require('../services/winbackCampaignService');
+        const client = typeof getClient === 'function' ? getClient() : null;
+        const waStatus = typeof getCurrentWhatsappStatus === 'function' ? getCurrentWhatsappStatus() : '';
+        if (!client || waStatus !== 'CONNECTED') {
+            return res.status(400).json({ success: false, error: `WhatsApp no está conectado (estado actual: ${waStatus || 'desconocido'}).` });
+        }
+        const { phone, message_template } = req.body || {};
+        const result = await winback.sendWinbackTest(client, phone, message_template);
+        res.json(result);
+    } catch (e) {
+        console.error('[Winback POST /test error]:', e);
+        res.status(400).json({ success: false, error: e.message });
     }
 });
 }
