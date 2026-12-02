@@ -463,9 +463,52 @@ app.get('/api/public/platforms', async (req, res) => {
 
 // --- TRACKING & HEATMAP ENDPOINTS ---
 
+const ALLOWED_DEVICES = new Set(['mobile', 'tablet', 'desktop']);
+const isScannerPayload = (val) => {
+    if (val == null) return false;
+    const s = String(val);
+    if (!s) return false;
+    const lower = s.toLowerCase();
+    return (
+        lower.includes('response.write') ||
+        lower.includes('<script') ||
+        lower.includes('xsl:') ||
+        lower.includes('../') ||
+        lower.includes('..\\') ||
+        lower.includes('javascript:') ||
+        s.includes("'") ||
+        s.includes('"') ||
+        s.includes('<') ||
+        s.includes('>') ||
+        s.includes('{') ||
+        s.includes('}') ||
+        s.includes(';') ||
+        s.includes('()') ||
+        s.includes('\x00') ||
+        s.trim().toUpperCase() === 'ZAP'
+    );
+};
+
 app.post('/api/public/track-visit', async (req, res) => {
     try {
         const { pagePath, referrer, userAgent, deviceType } = req.body;
+        const cleanDevice = String(deviceType || '').trim().toLowerCase();
+        if (!ALLOWED_DEVICES.has(cleanDevice)) {
+            return res.status(400).json({ success: false, error: 'Invalid deviceType' });
+        }
+
+        const cleanPath = String(pagePath || '/').trim().slice(0, 150);
+        if (!cleanPath.startsWith('/') || isScannerPayload(cleanPath)) {
+            return res.status(400).json({ success: false, error: 'Invalid pagePath' });
+        }
+
+        const cleanReferrer = referrer ? String(referrer).trim().slice(0, 300) : null;
+        if (cleanReferrer && isScannerPayload(cleanReferrer)) {
+            return res.status(400).json({ success: false, error: 'Invalid referrer' });
+        }
+
+        const cleanUA = userAgent ? String(userAgent).trim().slice(0, 300) : null;
+
         let clientIp = req.headers['x-forwarded-for'] || req.socket.remoteAddress || '';
         if (clientIp.includes('::ffff:')) {
             clientIp = clientIp.replace('::ffff:', '');
@@ -473,7 +516,7 @@ app.post('/api/public/track-visit', async (req, res) => {
 
         await pool.query(
             'INSERT INTO page_visits (page_path, referrer, user_agent, device_type, ip_address) VALUES (?, ?, ?, ?, ?)',
-            [pagePath || '/', referrer || null, userAgent || null, deviceType || 'unknown', clientIp]
+            [cleanPath, cleanReferrer, cleanUA, cleanDevice, clientIp]
         );
         res.json({ success: true });
     } catch (e) {
@@ -485,9 +528,41 @@ app.post('/api/public/track-visit', async (req, res) => {
 app.post('/api/public/track-click', async (req, res) => {
     try {
         const { pagePath, xPct, yPct, elementSelector, screenWidth, screenHeight } = req.body;
+        const cleanPath = String(pagePath || '/').trim().slice(0, 150);
+        if (!cleanPath.startsWith('/') || isScannerPayload(cleanPath)) {
+            return res.status(400).json({ success: false, error: 'Invalid pagePath' });
+        }
+
+        const x = Number(xPct);
+        const y = Number(yPct);
+        if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || x > 100 || y < 0 || y > 100) {
+            return res.status(400).json({ success: false, error: 'Invalid coordinates' });
+        }
+
+        let sw = null;
+        if (screenWidth != null && screenWidth !== '') {
+            sw = parseInt(screenWidth, 10);
+            if (!Number.isFinite(sw) || sw <= 0 || sw > 10000) {
+                return res.status(400).json({ success: false, error: 'Invalid screenWidth' });
+            }
+        }
+
+        let sh = null;
+        if (screenHeight != null && screenHeight !== '') {
+            sh = parseInt(screenHeight, 10);
+            if (!Number.isFinite(sh) || sh <= 0 || sh > 10000) {
+                return res.status(400).json({ success: false, error: 'Invalid screenHeight' });
+            }
+        }
+
+        const cleanSelector = elementSelector ? String(elementSelector).trim().slice(0, 150) : null;
+        if (cleanSelector && isScannerPayload(cleanSelector)) {
+            return res.status(400).json({ success: false, error: 'Invalid elementSelector' });
+        }
+
         await pool.query(
             'INSERT INTO page_clicks (page_path, x_pct, y_pct, element_selector, screen_width, screen_height) VALUES (?, ?, ?, ?, ?, ?)',
-            [pagePath || '/', xPct, yPct, elementSelector || null, screenWidth || null, screenHeight || null]
+            [cleanPath, x, y, cleanSelector, sw, sh]
         );
         res.json({ success: true });
     } catch (e) {
@@ -721,15 +796,16 @@ app.get('/api/admin/visit-stats', async (req, res) => {
         const { timeframe } = req.query;
         const timeFilterVisits = getTimeframeFilter(timeframe, 'visited_at');
         const timeFilterClicks = getTimeframeFilter(timeframe, 'clicked_at');
+        const validVisitFilter = `device_type IN ('mobile', 'tablet', 'desktop') AND page_path LIKE '/%' AND page_path NOT LIKE '%<%' AND page_path NOT LIKE '%''%' AND page_path NOT LIKE '%"%'`;
 
-        const [totalVisitsRows] = await pool.query(`SELECT COUNT(*) as count FROM page_visits WHERE ${timeFilterVisits}`);
-        const [uniqueVisitsRows] = await pool.query(`SELECT COUNT(DISTINCT ip_address) as count FROM page_visits WHERE ${timeFilterVisits}`);
+        const [totalVisitsRows] = await pool.query(`SELECT COUNT(*) as count FROM page_visits WHERE ${validVisitFilter} AND ${timeFilterVisits}`);
+        const [uniqueVisitsRows] = await pool.query(`SELECT COUNT(DISTINCT ip_address) as count FROM page_visits WHERE ${validVisitFilter} AND ${timeFilterVisits}`);
         const [totalClicksRows] = await pool.query(`SELECT COUNT(*) as count FROM page_clicks WHERE ${timeFilterClicks}`);
 
-        const [deviceBreakdown] = await pool.query(`SELECT device_type as name, COUNT(*) as value FROM page_visits WHERE ${timeFilterVisits} GROUP BY device_type`);
-        const [topPages] = await pool.query(`SELECT page_path as page, COUNT(*) as visits FROM page_visits WHERE ${timeFilterVisits} GROUP BY page_path ORDER BY visits DESC LIMIT 10`);
+        const [deviceBreakdown] = await pool.query(`SELECT device_type as name, COUNT(*) as value FROM page_visits WHERE ${validVisitFilter} AND ${timeFilterVisits} GROUP BY device_type`);
+        const [topPages] = await pool.query(`SELECT page_path as page, COUNT(*) as visits FROM page_visits WHERE ${validVisitFilter} AND ${timeFilterVisits} GROUP BY page_path ORDER BY visits DESC LIMIT 10`);
         const [clicksByPage] = await pool.query(`SELECT page_path as page, COUNT(*) as clicks FROM page_clicks WHERE ${timeFilterClicks} GROUP BY page_path`);
-        const [visitsHistory] = await pool.query(`SELECT DATE_FORMAT(visited_at, "%Y-%m-%d") as date, COUNT(*) as count FROM page_visits WHERE ${timeFilterVisits} GROUP BY DATE(visited_at) ORDER BY date DESC LIMIT 15`);
+        const [visitsHistory] = await pool.query(`SELECT DATE_FORMAT(visited_at, "%Y-%m-%d") as date, COUNT(*) as count FROM page_visits WHERE ${validVisitFilter} AND ${timeFilterVisits} GROUP BY DATE(visited_at) ORDER BY date DESC LIMIT 15`);
         
         // Excluir dominios propios del referrer para evitar falsos orígenes
         const [rawReferrers] = await pool.query(`
@@ -740,17 +816,25 @@ app.get('/api/admin/visit-stats', async (req, res) => {
               AND referrer NOT LIKE '%sheerit.co%' 
               AND referrer NOT LIKE '%localhost%' 
               AND referrer NOT LIKE '%127.0.0.1%'
+              AND referrer NOT LIKE '%response.write%'
+              AND referrer NOT LIKE '%<%'
+              AND referrer NOT LIKE '%''%'
+              AND referrer NOT LIKE '%"%'
+              AND referrer != 'about'
+              AND ${validVisitFilter}
               AND ${timeFilterVisits}
             GROUP BY referrer 
             ORDER BY count DESC 
-            LIMIT 15
+            LIMIT 100
         `);
 
-        const topReferrers = rawReferrers.map(r => {
-            let clean = r.referrer;
+        const referrerMap = new Map();
+        for (const r of rawReferrers) {
+            let clean = String(r.referrer || '').trim();
+            if (!clean || isScannerPayload(clean)) continue;
             try {
-                const url = new URL(r.referrer.startsWith('http') ? r.referrer : `https://${r.referrer}`);
-                clean = url.hostname.replace(/^www\./, '');
+                const url = new URL(clean.startsWith('http') ? clean : `https://${clean}`);
+                clean = url.hostname.replace(/^www\./, '').toLowerCase();
                 if (clean.includes('google')) clean = 'Google Search';
                 else if (clean.includes('bold.co')) clean = 'Pasarela Bold';
                 else if (clean.includes('bing')) clean = 'Bing Search';
@@ -758,9 +842,17 @@ app.get('/api/admin/visit-stats', async (req, res) => {
                 else if (clean.includes('whatsapp') || clean.includes('wa.me')) clean = 'WhatsApp';
                 else if (clean.includes('facebook') || clean.includes('fb.com')) clean = 'Facebook';
                 else if (clean.includes('tiktok')) clean = 'TikTok';
+                else if (clean.includes('perplexity.ai')) clean = 'Perplexity AI';
+                else if (clean.includes('chatgpt.com') || clean.includes('openai.com')) clean = 'ChatGPT';
             } catch (e) { }
-            return { name: clean, value: r.count };
-        });
+            if (!clean || clean.length < 3 || isScannerPayload(clean)) continue;
+            referrerMap.set(clean, (referrerMap.get(clean) || 0) + Number(r.count || 0));
+        }
+
+        const topReferrers = Array.from(referrerMap.entries())
+            .map(([name, value]) => ({ name, value }))
+            .sort((a, b) => b.value - a.value)
+            .slice(0, 12);
 
         res.json({
             summary: {
