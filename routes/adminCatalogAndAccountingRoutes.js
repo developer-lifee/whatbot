@@ -3116,6 +3116,35 @@ app.post('/api/admin/winback/test', express.json(), async (req, res) => {
         res.status(400).json({ success: false, error: e.message });
     }
 });
+
+app.get('/api/admin/winback/results', async (req, res) => {
+    try {
+        const winback = require('../services/winbackCampaignService');
+        const data = await winback.getWinbackResults({
+            outcome: req.query.outcome || 'all',
+            status: req.query.status || 'sent_or_opted',
+            search: req.query.search || '',
+            limit: req.query.limit || 200
+        });
+        res.json(data);
+    } catch (e) {
+        console.error('[Winback GET /results error]:', e);
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.post('/api/admin/winback/outcome', express.json(), async (req, res) => {
+    try {
+        const winback = require('../services/winbackCampaignService');
+        const { id, outcome, outcome_notes, agentName } = req.body || {};
+        const actor = agentName || req.headers['x-agent-name'] || 'Admin';
+        const result = await winback.updateWinbackOutcome(id, { outcome, outcome_notes, agentName: actor });
+        res.json(result);
+    } catch (e) {
+        console.error('[Winback POST /outcome error]:', e);
+        res.status(400).json({ success: false, error: e.message });
+    }
+});
 }
 
 module.exports = {

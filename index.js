@@ -5259,6 +5259,16 @@ client.on('incoming_call', async (call) => {
     }
 });
 
+client.on('message_ack', (msg, ack) => {
+    try {
+        const waId = msg && msg.id && msg.id._serialized ? msg.id._serialized : null;
+        if (waId && Number(ack) >= 3) {
+            const { recordWinbackMessageAck } = require('./services/winbackCampaignService');
+            recordWinbackMessageAck(waId, ack).catch(() => {});
+        }
+    } catch (_) {}
+});
+
 client.on('change_state', (state) => {
     console.log('🔄 Cambio de estado detectado:', state);
 });
@@ -12232,6 +12242,14 @@ client.on('message', async (message) => {
         if (!b.startsWith('@bot') && !b.startsWith('!bot') && !b.includes('@bot')) {
             return;
         }
+    }
+
+    // Registrar respuestas entrantes a campaña paulatina de reactivación (Win-Back)
+    if (!message.fromMe && message.from && !message.from.includes('@g.us') && message.body) {
+        try {
+            const { recordWinbackIncomingReply } = require('./services/winbackCampaignService');
+            recordWinbackIncomingReply(message.from, message.body).catch(() => {});
+        } catch (_) {}
     }
 
     // Guardar último mensaje en el estado del usuario para evitar llamadas lentas a Puppeteer en el dashboard

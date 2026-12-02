@@ -87,13 +87,37 @@ async function ensureWinbackTables() {
       last_platform VARCHAR(120) NULL,
       last_seen_month VARCHAR(20) NULL,
       status ENUM('pending','sent','skipped_active','skipped_invalid_wa','failed','opted_out') NOT NULL DEFAULT 'pending',
+      wa_message_id VARCHAR(180) NULL,
+      outcome ENUM('sin_respuesta','visto','interesado','compro','no_interesado','trato_mal','bloqueado') NOT NULL DEFAULT 'sin_respuesta',
+      reply_text TEXT NULL,
+      replied_at DATETIME NULL,
+      read_at DATETIME NULL,
+      outcome_notes VARCHAR(255) NULL,
+      outcome_updated_by VARCHAR(120) NULL,
       sent_message TEXT NULL,
       error_message TEXT NULL,
       processed_at DATETIME NULL,
       created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-      INDEX idx_wb_status (status, id)
+      INDEX idx_wb_status (status, id),
+      INDEX idx_wb_msg_id (wa_message_id),
+      INDEX idx_wb_outcome (outcome)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
   `);
+
+  const alterColumns = [
+    'ALTER TABLE winback_queue ADD COLUMN wa_message_id VARCHAR(180) NULL AFTER status',
+    "ALTER TABLE winback_queue ADD COLUMN outcome ENUM('sin_respuesta','visto','interesado','compro','no_interesado','trato_mal','bloqueado') NOT NULL DEFAULT 'sin_respuesta' AFTER wa_message_id",
+    'ALTER TABLE winback_queue ADD COLUMN reply_text TEXT NULL AFTER outcome',
+    'ALTER TABLE winback_queue ADD COLUMN replied_at DATETIME NULL AFTER reply_text',
+    'ALTER TABLE winback_queue ADD COLUMN read_at DATETIME NULL AFTER replied_at',
+    'ALTER TABLE winback_queue ADD COLUMN outcome_notes VARCHAR(255) NULL AFTER read_at',
+    'ALTER TABLE winback_queue ADD COLUMN outcome_updated_by VARCHAR(120) NULL AFTER outcome_notes',
+    'ALTER TABLE winback_queue ADD INDEX idx_wb_msg_id (wa_message_id)',
+    'ALTER TABLE winback_queue ADD INDEX idx_wb_outcome (outcome)'
+  ];
+  for (const ddl of alterColumns) {
+    await pool.query(ddl).catch(() => {});
+  }
 
   tablesReady = true;
 }
@@ -192,10 +216,33 @@ async function getWinbackStatus() {
   const effectiveDailyRate = Math.max(1, Math.min(Number(config.daily_cap) || 35, theoreticalPerDay));
   const estimatedDaysRemaining = counts.pending > 0 ? Math.ceil(counts.pending / effectiveDailyRate) : 0;
 
-  const [recent] = await pool.query(`
-    SELECT id, phone, fullname, last_platform, last_seen_month, status, sent_message, error_message, processed_at, created_at
+  const [outcomeRows] = await pool.query(`
+    SELECT outcome, COUNT(*) AS cnt
     FROM winback_queue
-    ORDER BY COALESCE(processed_at, created_at) DESC, id DESC
+    WHERE status IN ('sent', 'opted_out')
+    GROUP BY outcome
+  `);
+  const outcomeCounts = {
+    sin_respuesta: 0,
+    visto: 0,
+    interesado: 0,
+    compro: 0,
+    no_interesado: 0,
+    trato_mal: 0,
+    bloqueado: 0
+  };
+  for (const r of outcomeRows) {
+    if (r.outcome && outcomeCounts[r.outcome] !== undefined) {
+      outcomeCounts[r.outcome] = Number(r.cnt || 0);
+    }
+  }
+
+  const [recent] = await pool.query(`
+    SELECT id, phone, fullname, last_platform, last_seen_month, status, wa_message_id,
+           outcome, reply_text, replied_at, read_at, outcome_notes, outcome_updated_by,
+           sent_message, error_message, processed_at, created_at
+    FROM winback_queue
+    ORDER BY COALESCE(replied_at, read_at, processed_at, created_at) DESC, id DESC
     LIMIT 30
   `);
 
@@ -213,6 +260,7 @@ async function getWinbackStatus() {
       last_sent_at: config.last_sent_at
     },
     counts,
+    outcomeCounts,
     sentToday,
     effectiveDailyRate,
     estimatedDaysRemaining,
@@ -339,7 +387,8 @@ async function processNextWinbackItem(client) {
 
   const msg = formatWinbackMessage(config.message_template, item);
   try {
-    await client.sendMessage(numberId._serialized, msg);
+    const sentMsg = await client.sendMessage(numberId._serialized, msg);
+    const waMessageId = sentMsg?.id?._serialized || null;
     const baseMin = Math.max(5, Number(config.interval_minutes) || 20);
     const jitter = Math.max(0, Number(config.jitter_minutes) || 0);
     const offset = jitter > 0 ? Math.floor((Math.random() * 2 - 1) * jitter) : 0;
@@ -347,8 +396,8 @@ async function processNextWinbackItem(client) {
     const nextRun = new Date(Date.now() + waitMinutes * 60 * 1000);
 
     await pool.query(
-      `UPDATE winback_queue SET status = 'sent', sent_message = ?, error_message = NULL, processed_at = NOW() WHERE id = ?`,
-      [msg, item.id]
+      `UPDATE winback_queue SET status = 'sent', wa_message_id = ?, outcome = 'sin_respuesta', sent_message = ?, error_message = NULL, processed_at = NOW() WHERE id = ?`,
+      [waMessageId, msg, item.id]
     );
     await pool.query(
       'UPDATE winback_campaign_config SET next_run_at = ?, last_sent_at = NOW() WHERE id = 1',
@@ -393,6 +442,161 @@ function initWinbackScheduler(getClient, getStatus, getGlobalBotSleep) {
   console.log('🌱 [WINBACK] Scheduler de reactivación paulatina inicializado (ciclo 60s).');
 }
 
+const ALLOWED_OUTCOMES = new Set([
+  'sin_respuesta',
+  'visto',
+  'interesado',
+  'compro',
+  'no_interesado',
+  'trato_mal',
+  'bloqueado'
+]);
+
+function classifyWinbackReply(text) {
+  const s = String(text || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .trim();
+  if (!s) return 'interesado';
+
+  const hostileRegex = /(estafa|spam|\bhp\b|\bhpta\b|gonorrea|malparid|fastidi|acoso|mierda|no joda|dejen de joder|denunciar|bloquear|reportar|pesad|molesten|ladron)/i;
+  if (hostileRegex.test(s)) return 'trato_mal';
+
+  const optOutRegex = /(no gracias|no, gracias|no me interesa|retiren|eliminar|eliminen|dar de baja|\bbaja\b|no quiero|por ahora no|no necesito|\bstop\b|cancelar|no escribir|no me escriban|dejen de escribir)/i;
+  if (optOutRegex.test(s)) return 'no_interesado';
+
+  return 'interesado';
+}
+
+async function recordWinbackMessageAck(waMessageId, ack) {
+  if (!waMessageId || Number(ack) < 3) return;
+  await ensureWinbackTables();
+  await pool.query(
+    `UPDATE winback_queue
+     SET read_at = COALESCE(read_at, NOW()),
+         outcome = CASE WHEN outcome = 'sin_respuesta' THEN 'visto' ELSE outcome END
+     WHERE wa_message_id = ?`,
+    [String(waMessageId)]
+  );
+}
+
+async function recordWinbackIncomingReply(fromJid, body) {
+  if (!fromJid || String(fromJid).includes('@g.us') || !String(body || '').trim()) return;
+  await ensureWinbackTables();
+
+  let cleanDigits = String(fromJid).replace('@c.us', '').replace('@lid', '').replace(/\D/g, '');
+  if (String(fromJid).includes('@lid') || cleanDigits.length > 12) {
+    try {
+      const [rows] = await pool.query(
+        'SELECT customer_phone FROM chats WHERE chat_id = ? AND customer_phone IS NOT NULL LIMIT 1',
+        [String(fromJid)]
+      );
+      if (rows.length > 0 && rows[0].customer_phone) {
+        cleanDigits = String(rows[0].customer_phone).replace(/\D/g, '');
+      }
+    } catch (_) {}
+  }
+
+  const tail = normalizeTail10(cleanDigits);
+  if (tail.length < 10) return;
+
+  const [candidates] = await pool.query(
+    `SELECT id, outcome, outcome_updated_by
+     FROM winback_queue
+     WHERE status IN ('sent', 'opted_out')
+       AND phone LIKE ?
+       AND processed_at >= NOW() - INTERVAL 30 DAY
+     ORDER BY processed_at DESC
+     LIMIT 1`,
+    [`%${tail}`]
+  );
+  if (!candidates || candidates.length === 0) return;
+
+  const row = candidates[0];
+  const classified = classifyWinbackReply(body);
+  const canAutoOverwriteOutcome = !row.outcome_updated_by || row.outcome_updated_by === 'auto';
+  const nextOutcome = canAutoOverwriteOutcome ? classified : row.outcome;
+  const nextUpdatedBy = canAutoOverwriteOutcome ? 'auto' : row.outcome_updated_by;
+  const shouldOptOut = classified === 'no_interesado' && /(no gracias|retiren|eliminar|baja|no escribir|no me escriban|stop)/i.test(String(body || '').normalize('NFD').replace(/[\u0300-\u036f]/g, ''));
+
+  await pool.query(
+    `UPDATE winback_queue
+     SET reply_text = ?,
+         replied_at = NOW(),
+         outcome = ?,
+         outcome_updated_by = ?,
+         status = CASE WHEN ? THEN 'opted_out' ELSE status END
+     WHERE id = ?`,
+    [String(body).slice(0, 1500), nextOutcome, nextUpdatedBy, shouldOptOut ? 1 : 0, row.id]
+  );
+}
+
+async function updateWinbackOutcome(id, { outcome, outcome_notes, agentName } = {}) {
+  await ensureWinbackTables();
+  const cleanId = Number(id);
+  if (!cleanId) throw new Error('ID de registro inválido.');
+  const cleanOutcome = String(outcome || '').trim();
+  if (!ALLOWED_OUTCOMES.has(cleanOutcome)) {
+    throw new Error(`Resultado inválido: ${cleanOutcome}`);
+  }
+
+  const nextStatus = cleanOutcome === 'bloqueado' || cleanOutcome === 'no_interesado' ? 'opted_out' : undefined;
+  if (nextStatus) {
+    await pool.query(
+      `UPDATE winback_queue SET outcome = ?, outcome_notes = ?, outcome_updated_by = ?, status = CASE WHEN status = 'sent' THEN ? ELSE status END WHERE id = ?`,
+      [cleanOutcome, outcome_notes !== undefined ? String(outcome_notes || '').slice(0, 255) : null, String(agentName || 'Admin').slice(0, 120), nextStatus, cleanId]
+    );
+  } else {
+    await pool.query(
+      `UPDATE winback_queue SET outcome = ?, outcome_notes = ?, outcome_updated_by = ? WHERE id = ?`,
+      [cleanOutcome, outcome_notes !== undefined ? String(outcome_notes || '').slice(0, 255) : null, String(agentName || 'Admin').slice(0, 120), cleanId]
+    );
+  }
+
+  return { success: true };
+}
+
+async function getWinbackResults({ outcome = 'all', status = 'sent_or_opted', search = '', limit = 200 } = {}) {
+  await ensureWinbackTables();
+  const where = [];
+  const params = [];
+
+  if (status === 'sent_or_opted') {
+    where.push(`status IN ('sent', 'opted_out')`);
+  } else if (status && status !== 'all') {
+    where.push('status = ?');
+    params.push(status);
+  }
+
+  if (outcome && outcome !== 'all' && ALLOWED_OUTCOMES.has(outcome)) {
+    where.push('outcome = ?');
+    params.push(outcome);
+  }
+
+  if (search && String(search).trim()) {
+    const q = `%${String(search).trim()}%`;
+    where.push('(phone LIKE ? OR fullname LIKE ? OR last_platform LIKE ? OR reply_text LIKE ? OR outcome_notes LIKE ?)');
+    params.push(q, q, q, q, q);
+  }
+
+  const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+  const safeLimit = Math.max(10, Math.min(200, Number(limit) || 200));
+
+  const [rows] = await pool.query(
+    `SELECT id, phone, fullname, last_platform, last_seen_month, status, wa_message_id,
+            outcome, reply_text, replied_at, read_at, outcome_notes, outcome_updated_by,
+            sent_message, error_message, processed_at, created_at
+     FROM winback_queue
+     ${whereSql}
+     ORDER BY COALESCE(replied_at, read_at, processed_at, created_at) DESC, id DESC
+     LIMIT ?`,
+    [...params, safeLimit]
+  );
+
+  return { success: true, results: rows };
+}
+
 module.exports = {
   ensureWinbackTables,
   populateWinbackQueue,
@@ -401,5 +605,9 @@ module.exports = {
   sendWinbackTest,
   processNextWinbackItem,
   initWinbackScheduler,
-  formatWinbackMessage
+  formatWinbackMessage,
+  recordWinbackMessageAck,
+  recordWinbackIncomingReply,
+  updateWinbackOutcome,
+  getWinbackResults
 };
