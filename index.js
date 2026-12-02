@@ -5558,6 +5558,71 @@ const BOT_START_TIME = Math.floor(Date.now() / 1000);
 
 let startupLock = Promise.resolve();
 
+async function tryHandlePaymentPromise(message, userId, userStates, inputText, userAccounts = null) {
+    if (!inputText || message.hasMedia) return false;
+    try {
+        const { detectPaymentPromise } = require('./aiService');
+        const promiseResult = await detectPaymentPromise(inputText, "");
+        if (!promiseResult || !promiseResult.isPromise || !promiseResult.dateStr) return false;
+
+        let accounts = userAccounts;
+        if (!Array.isArray(accounts)) {
+            const phoneNumber = userId.replace('@c.us', '').replace(/\D/g, '');
+            try { accounts = await getAccountsByPhone(phoneNumber); } catch (e) { accounts = []; }
+        }
+        if (!accounts || accounts.length === 0) return false;
+
+        let targetAccount = null;
+        if (accounts.length === 1) {
+            targetAccount = accounts[0];
+        } else {
+            if (promiseResult.platform) {
+                const term = promiseResult.platform.toLowerCase();
+                targetAccount = accounts.find(acc => (acc.Streaming || "").toLowerCase().includes(term));
+            }
+            if (!targetAccount) {
+                const { getJsDateFromExcel } = require('./apiService');
+                targetAccount = [...accounts].sort((a, b) => {
+                    const dA = getJsDateFromExcel(a.deben || a.vencimiento) || new Date(0);
+                    const dB = getJsDateFromExcel(b.deben || b.vencimiento) || new Date(0);
+                    return dA - dB;
+                })[0];
+            }
+        }
+        if (!targetAccount || !targetAccount._rowNumber) return false;
+
+        const promiseDate = new Date(promiseResult.dateStr + 'T12:00:00');
+        const today = new Date();
+        today.setHours(0, 0, 0, 0);
+        const diffDays = Math.ceil((promiseDate - today) / (1000 * 60 * 60 * 24));
+        if (diffDays > 14 || diffDays < 0) return false;
+
+        const day = String(promiseDate.getDate()).padStart(2, '0');
+        const month = String(promiseDate.getMonth() + 1).padStart(2, '0');
+        const formattedNoteDate = `${day}/${month}`;
+
+        const { updateExcelData } = require('./apiService');
+        await updateExcelData(targetAccount._rowNumber, { "observaciones": `paga el ${formattedNoteDate} (bot)` });
+
+        const existingState = userStates.get(userId) || {};
+        userStates.set(userId, {
+            ...existingState,
+            state: 'awaiting_payment_schedule',
+            scheduleRowNumber: targetAccount._rowNumber,
+            scheduleDateStr: formattedNoteDate,
+            schedulePlatform: targetAccount.Streaming || 'tu servicio',
+            timestamp: Date.now()
+        });
+
+        const dateLabel = diffDays === 0 ? 'de hoy' : `del ${formattedNoteDate}`;
+        await message.reply(`🤖 ¡Listo! ¿A qué hora deseas agendar el pago ${dateLabel} para tenerlo en cuenta? 😊`);
+        return true;
+    } catch (err) {
+        console.error('[Promesa de Pago] Error en tryHandlePaymentPromise:', err.message);
+        return false;
+    }
+}
+
 async function processFallbackWithEscalation(message, userId, isMedia, mediaData, historyText) {
     const phoneNumber = userId.replace('@c.us', '').replace(/\D/g, '');
     let userAccounts = [];
@@ -11125,6 +11190,7 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
                     userStates.set(userId, { ...stateData, state: 'awaiting_payment_confirmation' });
                     return;
                 }
+                if (await tryHandlePaymentPromise(message, userId, userStates, inputToUse || message.body, userAccounts)) return;
                 const durationMonths = getDurationMonths(detection, inputToUse);
                 await processCheckPrices(message, userId, userStates, inputToUse, detection.detectedPlatform, durationMonths);
                 return;
@@ -11163,6 +11229,7 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
                 if (userAccounts.length === 0 && stateData.items && stateData.items.length > 0) {
                     await handleAwaitingPaymentMethod(message, userId, false, null, inputToUse);
                 } else {
+                    if (await tryHandlePaymentPromise(message, userId, userStates, inputToUse || message.body, userAccounts)) return;
                     const durationMonths = getDurationMonths(detection, inputToUse);
                     await processCheckPrices(message, userId, userStates, inputToUse, detection.detectedPlatform, durationMonths);
                 }
@@ -11935,6 +12002,23 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
         case 'awaiting_cobros_confirmation':
             await handleAwaitingCobrosConfirmation(message, originalChatJid || userId, userStates, pendingConfirmations, client);
             break;
+        case 'awaiting_payment_schedule':
+            try {
+                const scheduleText = (inputToUse || message.body || '').trim();
+                const stData = userStates.get(userId) || {};
+                if (stData.scheduleRowNumber && scheduleText) {
+                    const { updateExcelData } = require('./apiService');
+                    const obsNote = `paga el ${stData.scheduleDateStr || ''} a las ${scheduleText} (bot)`.trim();
+                    await updateExcelData(stData.scheduleRowNumber, { "observaciones": obsNote });
+                }
+                userStates.delete(userId);
+                await message.reply(`🤖 ¡Perfecto! Queda agendado tu pago${scheduleText ? ` para las *${scheduleText}*` : ''}. Cuando realices la transferencia nos envías el comprobante por aquí. ¡Gracias! 😊`);
+            } catch (schedErr) {
+                console.error('[Promesa de Pago] Error guardando hora agendada:', schedErr.message);
+                userStates.delete(userId);
+                await message.reply("🤖 ¡Listo! Quedamos muy pendientes de tu pago. Cuando lo realices nos envías el comprobante por aquí. 😊");
+            }
+            break;
         case 'awaiting_payment_confirmation':
             await handleAwaitingPaymentConfirmation(message, userId, message.hasMedia, (mediaData && mediaData.length > 0) ? mediaData[0] : null);
             break;
@@ -12459,6 +12543,7 @@ async function handleMainMenuSelection(message, userId, detection, isMedia = fal
                         userStates.set(userId, { ...existingState, state: 'awaiting_payment_confirmation' });
                         return;
                     }
+                    if (await tryHandlePaymentPromise(message, userId, userStates, inputToUse || message.body, null)) return;
                     const durationMonths = getDurationMonths(detection, inputToUse);
                     await processCheckPrices(message, userId, userStates, inputToUse, detection.detectedPlatform, durationMonths);
                     return;
