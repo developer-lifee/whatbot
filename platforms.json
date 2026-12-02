@@ -675,8 +675,9 @@
       {
         "id": 2304,
         "name": "Claude Max Scale (50x a 100x vs Gratis)",
-        "price": 190000,
-        "originalPrice": 250000,
+        "price": 230000,
+        "originalPrice": 280000,
+        "promoEndsAt": "2026-12-06T23:59:59-05:00",
         "characteristics": [
           "Capacidad máxima: 50x a 100x respecto a una cuenta gratuita",
           "Basado en la suscripción de máxima potencia de $200 USD de Anthropic",
