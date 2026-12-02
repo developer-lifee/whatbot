@@ -1351,13 +1351,19 @@ function getTenantSessionState(tenantId) {
   if (!mem) {
     return { status: 'DISCONNECTED', qrDataUrl: null, pairingCode: null, qrUpdatedAt: null, phone: null, lastError: null };
   }
+  let liveStatus = mem.status || 'DISCONNECTED';
+  let lastError = mem.lastError || null;
+  if (liveStatus === 'CONNECTED' && (!mem.client || !mem.client.pupPage || mem.client.pupPage.isClosed())) {
+    liveStatus = 'CONNECTING';
+    lastError = lastError || 'Verificando o reconectando sesión de WhatsApp Web...';
+  }
   return {
-    status: mem.status || 'DISCONNECTED',
+    status: liveStatus,
     qrDataUrl: mem.qrDataUrl || null,
     pairingCode: mem.pairingCode || null,
     qrUpdatedAt: mem.qrUpdatedAt || null,
     phone: mem.phone || null,
-    lastError: mem.lastError || null
+    lastError
   };
 }
 
@@ -1762,6 +1768,10 @@ async function startTenantSession(tenantId, options = {}) {
       clearInterval(existing.authReadyInterval);
       existing.authReadyInterval = null;
     }
+    if (existing.healthInterval) {
+      clearInterval(existing.healthInterval);
+      existing.healthInterval = null;
+    }
     if (existing.client) {
       try { await existing.client.destroy(); } catch {}
     }
@@ -1781,7 +1791,9 @@ async function startTenantSession(tenantId, options = {}) {
     isStarting: true,
     manualStop: false,
     startupWatchdog: null,
-    authReadyInterval: null
+    authReadyInterval: null,
+    healthInterval: null,
+    healthFailures: 0
   };
   const clearStartupWatchdog = () => {
     if (stateObj.startupWatchdog) {
@@ -1793,6 +1805,12 @@ async function startTenantSession(tenantId, options = {}) {
     if (stateObj.authReadyInterval) {
       clearInterval(stateObj.authReadyInterval);
       stateObj.authReadyInterval = null;
+    }
+  };
+  const clearHealthInterval = () => {
+    if (stateObj.healthInterval) {
+      clearInterval(stateObj.healthInterval);
+      stateObj.healthInterval = null;
     }
   };
   sessions.set(id, stateObj);
@@ -1909,6 +1927,7 @@ async function startTenantSession(tenantId, options = {}) {
     client.on('ready', async () => {
       clearStartupWatchdog();
       clearAuthReadyInterval();
+      clearHealthInterval();
       client._readyEmitted = true;
       const phone = client.info?.wid?.user ? String(client.info.wid.user).replace(/\D/g, '') : null;
       stateObj.status = 'CONNECTED';
@@ -1918,16 +1937,57 @@ async function startTenantSession(tenantId, options = {}) {
       stateObj.qrUpdatedAt = null;
       stateObj.phone = phone;
       stateObj.lastError = null;
+      stateObj.healthFailures = 0;
       await pool.query(
         'UPDATE saas_bot_tenants SET wa_status = ?, wa_phone = ?, last_connected_at = NOW() WHERE id = ?',
         ['CONNECTED', phone, id]
       ).catch(() => {});
       console.log(`[SaaS Bot #${id}] ✅ WhatsApp Web conectado (${phone || 'OK'})`);
+
+      // Watchdog de salud cada 45s: detecta sesiones zombie sin listeners (ej. recarga interna de WA Web) o página cerrada
+      stateObj.healthInterval = setInterval(async () => {
+        if (stateObj.manualStop || stateObj.status !== 'CONNECTED') return;
+        try {
+          if (!client || !client.pupPage || client.pupPage.isClosed()) {
+            console.warn(`[SaaS Bot #${id}] ⚠️ Página Chromium cerrada en sesión CONNECTED. Reconectando automáticamente...`);
+            clearHealthInterval();
+            stateObj.status = 'CONNECTING';
+            stateObj.lastError = 'Sesión interrumpida. Reconectando automáticamente...';
+            await pool.query('UPDATE saas_bot_tenants SET wa_status = ? WHERE id = ?', ['CONNECTING', id]).catch(() => {});
+            startTenantSession(id, { forceRestart: true }).catch(() => {});
+            return;
+          }
+
+          const health = await client.pupPage.evaluate(() => ({
+            hasStore: typeof window.Store !== 'undefined' && typeof window.Store.Msg !== 'undefined',
+            hasBinding: typeof window.onAddMessageEvent === 'function',
+            hasMsgAddHook: Boolean(window.__whatbotMsgAddAttached),
+            attachedFlag: Boolean(window.__whatbotListenersAttached)
+          }));
+
+          stateObj.healthFailures = 0;
+          if (health.hasStore && (!health.hasMsgAddHook || !health.attachedFlag || !health.hasBinding)) {
+            console.warn(`[SaaS Bot #${id}] 🩹 Detectada pérdida de listeners en WhatsApp Web (sesión zombie). Re-inyectando automáticamente...`);
+            await ensureTenantClientReady(id, client, stateObj);
+          }
+        } catch (err) {
+          stateObj.healthFailures = (stateObj.healthFailures || 0) + 1;
+          console.warn(`[SaaS Bot #${id}] ⚠️ Healthcheck fallido (${stateObj.healthFailures}/2):`, err.message);
+          if (stateObj.healthFailures >= 2 && !stateObj.manualStop) {
+            clearHealthInterval();
+            stateObj.status = 'CONNECTING';
+            stateObj.lastError = 'Reiniciando sesión de WhatsApp Web por bloqueo...';
+            await pool.query('UPDATE saas_bot_tenants SET wa_status = ? WHERE id = ?', ['CONNECTING', id]).catch(() => {});
+            startTenantSession(id, { forceRestart: true }).catch(() => {});
+          }
+        }
+      }, 45000);
     });
 
     client.on('auth_failure', async (msg) => {
       clearStartupWatchdog();
       clearAuthReadyInterval();
+      clearHealthInterval();
       stateObj.isStarting = false;
       stateObj.status = 'DISCONNECTED';
       stateObj.qrDataUrl = null;
@@ -1939,6 +1999,7 @@ async function startTenantSession(tenantId, options = {}) {
     client.on('disconnected', async (reason) => {
       clearStartupWatchdog();
       clearAuthReadyInterval();
+      clearHealthInterval();
       stateObj.isStarting = false;
       stateObj.qrDataUrl = null;
       const loggedOut = String(reason || '').toUpperCase().includes('LOGOUT');
@@ -2050,6 +2111,7 @@ async function startTenantSession(tenantId, options = {}) {
   } catch (err) {
     clearStartupWatchdog();
     clearAuthReadyInterval();
+    clearHealthInterval();
     stateObj.isStarting = false;
     stateObj.status = 'DISCONNECTED';
     stateObj.lastError = err.message;
@@ -2074,6 +2136,10 @@ async function disconnectTenantSession(tenantId) {
     if (mem.authReadyInterval) {
       clearInterval(mem.authReadyInterval);
       mem.authReadyInterval = null;
+    }
+    if (mem.healthInterval) {
+      clearInterval(mem.healthInterval);
+      mem.healthInterval = null;
     }
     mem.status = 'DISCONNECTED';
     mem.qrDataUrl = null;

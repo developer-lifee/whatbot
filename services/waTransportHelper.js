@@ -135,10 +135,11 @@ async function bootstrapWWebJsClientReady(client, { logPrefix = '[WhatsApp Fix]'
 
   const listenerStatus = await client.pupPage.evaluate(() => ({
     attachedFlag: Boolean(window.__whatbotListenersAttached),
-    hasBinding: typeof window.onAddMessageEvent === 'function'
-  })).catch(() => ({ attachedFlag: false, hasBinding: false }));
+    hasBinding: typeof window.onAddMessageEvent === 'function',
+    hasMsgAddHook: Boolean(window.__whatbotMsgAddAttached)
+  })).catch(() => ({ attachedFlag: false, hasBinding: false, hasMsgAddHook: false }));
 
-  if (!client._eventsAttached || (!listenerStatus.attachedFlag && !listenerStatus.hasBinding)) {
+  if (!client._eventsAttached || !listenerStatus.attachedFlag || !listenerStatus.hasMsgAddHook) {
     let attachedInPage = false;
     if (listenerStatus.hasBinding) {
       attachedInPage = await client.pupPage.evaluate(() => {
@@ -155,8 +156,8 @@ async function bootstrapWWebJsClientReady(client, { logPrefix = '[WhatsApp Fix]'
             return true;
           }
         } catch (_) {}
-        return true;
-      }).catch(() => true);
+        return false;
+      }).catch(() => false);
     } else {
       try {
         await withTimeout(client.attachEventListeners(), 15000, 'attachEventListeners timeout (15s)');
@@ -192,7 +193,7 @@ async function bootstrapWWebJsClientReady(client, { logPrefix = '[WhatsApp Fix]'
       await client.pupPage.evaluate(() => { window.__whatbotListenersAttached = true; }).catch(() => {});
       client._eventsAttached = true;
     }
-  } else if (listenerStatus.hasBinding && !client._eventsAttached) {
+  } else if (listenerStatus.hasBinding && listenerStatus.hasMsgAddHook && !client._eventsAttached) {
     await client.pupPage.evaluate(() => { window.__whatbotListenersAttached = true; }).catch(() => {});
     client._eventsAttached = true;
   }
