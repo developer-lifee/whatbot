@@ -193,7 +193,32 @@ async function getLiveAdminContext({ query = '', agentName = '', agentEmail = ''
  * @param {boolean} [param0.isAuthenticatedTeam]
  * @param {Array} [param0.history] 
  */
-async function processAdminAssistantQuery({ query, activeTab = 'home', agentName = 'Asesor', agentEmail = '', isAuthenticatedTeam = false, history = [] }) {
+async function processAdminAssistantQuery({ query, activeTab = 'home', agentName = 'Asesor', agentEmail = '', agentRole = '', isAuthenticatedTeam = false, history = [], waClient = null }) {
+    if (isAuthenticatedTeam) {
+        try {
+            const { tryExecuteAdminAction } = require('./services/adminAssistantActions');
+            const actionResult = await tryExecuteAdminAction({
+                query,
+                history,
+                agentName,
+                agentEmail,
+                agentRole,
+                waClient
+            });
+            if (actionResult && actionResult.answer) {
+                return {
+                    success: true,
+                    answer: actionResult.answer,
+                    buttons: actionResult.buttons || [],
+                    actionExecuted: Boolean(actionResult.executed),
+                    actionType: actionResult.action || null
+                };
+            }
+        } catch (actErr) {
+            console.warn('[Admin Assistant Service] Error evaluando acción operativa:', actErr.message);
+        }
+    }
+
     const { recentAudit, twoFaSummary, stockOverrides, renewalsSummary, emailVaultSummary, adminDocs } = await getLiveAdminContext({ query, agentName, agentEmail, isAuthenticatedTeam });
 
     const systemPrompt = `Eres el Asistente Ejecutivo de Inteligencia Artificial del Panel Administrativo de Sheerit.
@@ -236,7 +261,8 @@ REGLAS DE RESPUESTA:
    - Explica el cálculo con base en la tarifa estándar ($8,333/hr) o de prueba ($5,000/hr) e indica que el sistema histórico incluye contratos finalizados que estuvieron presentes.
 4. Formatea tu respuesta con Markdown enriquecido, emojis elegantes, viñetas claras y negritas.
 5. Siempre sé resolutivo, claro y profesional.
-6. Si un miembro del equipo autenticado pregunta por la contraseña de un correo, clave de aplicación (App Password), servidor IMAP/SMTP o datos de recuperación, responde exactamente con la información registrada en la Bóveda Privada de Correos (recordando brevemente que es información confidencial interna del equipo).`;
+6. Si un miembro del equipo autenticado pregunta por la contraseña de un correo, clave de aplicación (App Password), servidor IMAP/SMTP o datos de recuperación, responde exactamente con la información registrada en la Bóveda Privada de Correos (recordando brevemente que es información confidencial interna del equipo).
+7. Tienes capacidad real de EJECUCIÓN DIRECTA cuando el equipo te pide: (a) registrar una renovación de cuenta maestra (guardando en account_renewals, caja y Excel), (b) crear y asignar una tarea/labor a un asesor en heavy_tickets, (c) registrar un gasto o ingreso en caja, (d) cambiar la fecha de vencimiento de un cliente, o (e) programar un recordatorio de WhatsApp. Si el usuario pregunta si puedes hacerlo, confírmale que sí y pídele los datos mínimos necesarios.`;
 
     try {
         const { callGemini } = require('./aiService');

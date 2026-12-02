@@ -1252,8 +1252,10 @@ app.post('/api/admin/ai-assistant/query', express.json(), async (req, res) => {
             activeTab,
             agentName: teamSession?.fullname || agentName,
             agentEmail: teamSession?.email || agentEmail,
+            agentRole: teamSession?.role || '',
             isAuthenticatedTeam: Boolean(teamSession),
-            history
+            history,
+            waClient: typeof getClient === 'function' ? getClient() : null
         });
         res.json(response);
     } catch (e) {
