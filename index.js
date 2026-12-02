@@ -9722,7 +9722,8 @@ REGLAS:
                                     return isSamePlatformFamily(s, targetPlatformName);
                                 });
 
-                                if (userHasActiveAccount) {
+                                const hasNewSaleItem = Array.isArray(stateData.items) && stateData.items.some(i => i && (i.isRenewal === false || i.type === 'new_sale'));
+                                if (userHasActiveAccount && !stateData.hasMixedCart && !hasNewSaleItem) {
                                     stateData.isRenewal = true;
                                 }
 
@@ -9768,10 +9769,9 @@ REGLAS:
                                     return;
                                 }
 
-                                // SI EL CARRITO FUE AUTO-RELLENADO DESDE LA IA / HISTORIAL (CARRITO VACÍO PREVIO PARA VENTA NUEVA), CONFIRMAR CON EL USUARIO ANTES DE ENTREGAR
-                                if (!stateData.isRenewal && stateData.isAutoFilled && stateData.items && stateData.items.length > 0) {
-                                    const item = stateData.items[0];
-                                    const targetPlat = (item.Streaming || (item.platform ? item.platform.name : "") || item.name || "Servicio").toUpperCase();
+                                // SI EL CARRITO FUE AUTO-RELLENADO DESDE LA IA / HISTORIAL (CARRITO VACÍO PREVIO PARA VENTA NUEVA O MIXTA), CONFIRMAR CON EL USUARIO ANTES DE ENTREGAR
+                                if ((stateData.hasMixedCart || !stateData.isRenewal) && stateData.isAutoFilled && stateData.items && stateData.items.length > 0) {
+                                    const targetPlat = stateData.items.map(i => (i.Streaming || (i.platform ? i.platform.name : "") || i.name || "Servicio").toUpperCase()).join(' + ');
                                     const actionWord = "activar tu";
                                     const buttonWord = "activar";
 

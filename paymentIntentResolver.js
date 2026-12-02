@@ -447,8 +447,12 @@ async function resolvePaymentCartAndIntent({
             } else if (userAccounts.length === 1 && !isNewRequested) {
                 const singlePrice = accountsWithPrices[0]?.calculatedPrice || 14000;
                 let mixedMatchedPlat = null;
-                if (amount && amount > singlePrice * 1.3 && platforms.length > 0) {
-                    for (const plat of platforms) {
+                const mentionedForMixed = extractMentionedPlatforms(
+                    `${candidateTargetPlatform || ''} ${(check && check.inferredPlatform) || ''} ${batchText || ''} ${combinedClientText || ''}`,
+                    platforms
+                );
+                if (amount && amount > singlePrice * 1.3 && mentionedForMixed.length > 0) {
+                    for (const plat of mentionedForMixed) {
                         const candidatePlans = plat.plans && plat.plans.length > 0 ? plat.plans : [{ name: plat.name, price: plat.price }];
                         for (const pl of candidatePlans) {
                             const pPrice = pl.price || plat.price;
