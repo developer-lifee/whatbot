@@ -3255,6 +3255,18 @@ app.get('/api/admin/analytics/executive', async (req, res) => {
     }
 });
 
+app.get('/api/admin/analytics/deep-mines', async (req, res) => {
+    try {
+        const analyticsService = require('../services/analyticsSqlService');
+        const days = parseInt(req.query.days, 10) || 90;
+        const data = await analyticsService.getDeepDataMinesAnalytics({ days });
+        res.json(data);
+    } catch (e) {
+        console.error('[Deep Mines Analytics GET error]:', e);
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
 app.get('/api/admin/accounting/price-history', async (req, res) => {
     try {
         const accountingService = require('../accountingService');
