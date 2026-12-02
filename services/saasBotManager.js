@@ -11,56 +11,32 @@ const {
   downloadMediaWithRetry,
   bootstrapWWebJsClientReady
 } = require('./waTransportHelper');
+const {
+  isLidJid,
+  detectExplicitHumanHandoffRequest,
+  createScopedSessionCore
+} = require('./waSessionCore');
 
 const SESSIONS_ROOT = path.join(__dirname, '..', 'saas_wa_sessions');
 if (!fs.existsSync(SESSIONS_ROOT)) {
   fs.mkdirSync(SESSIONS_ROOT, { recursive: true });
 }
 
+const sessionCore = createScopedSessionCore();
 const sessions = new Map(); // tenantId -> { client, status, qrDataUrl, phone, lastError, isStarting, manualStop }
 const chatHistories = new Map(); // `${tenantId}:${chatId}` -> [{ role, content }]
 const incomingBatches = new Map(); // `${tenantId}:${chatId}` -> { items: [], timer: Timeout }
 const tenantQueues = new Map(); // tenantId -> Promise chain
-const humanPausedChats = new Map(); // `${tenantId}:${chatId}` -> { pausedUntil, reason, updatedAt }
-const botSentMessageIds = new Set();
-const processedHumanMsgIds = new Set();
-const recentProgrammaticOutbound = new Map(); // `${tenantId}:${chatId}` -> expiresAt
+const humanPausedChats = sessionCore.humanPausedChats;
+const botSentMessageIds = sessionCore.botSentMessageIds;
+const canonicalToReplyJidCache = sessionCore.canonicalToReplyJidCache;
 const recentOutboundLogDedup = new Map(); // `${tenantId}:${chatId}:${bodyPrefix}` -> expiresAt
-const lidToCanonicalCache = new Map(); // `${tenantId}:${lidJid}` -> `${phone}@c.us`
-const canonicalToReplyJidCache = new Map(); // `${tenantId}:${phone}@c.us` -> original reply JID
 
-function markBotSentMessage(sentMsg) {
-  const id = sentMsg?.id?._serialized;
-  if (!id) return;
-  botSentMessageIds.add(id);
-  setTimeout(() => botSentMessageIds.delete(id), 60000);
-}
-
-function markProgrammaticOutbound(tenantId, chatId, ttlMs = 15000) {
-  if (!tenantId || !chatId) return;
-  const key = `${Number(tenantId)}:${chatId}`;
-  recentProgrammaticOutbound.set(key, Date.now() + ttlMs);
-}
-
-function isProgrammaticOutboundActive(tenantId, chatId) {
-  const key = `${Number(tenantId)}:${chatId}`;
-  const expiresAt = recentProgrammaticOutbound.get(key);
-  if (!expiresAt) return false;
-  if (Date.now() > expiresAt) {
-    recentProgrammaticOutbound.delete(key);
-    return false;
-  }
-  return true;
-}
-
-function detectExplicitHumanHandoffRequest(text) {
-  const str = String(text || '').trim();
-  if (!str) return false;
-  return (
-    /(prefiero|quiero|necesito|p[aá]same|comun[ií]came|hablar)\s+.*(persona|humano|asesor|agente|alguien real)/i.test(str) ||
-    /atenci[oó]n humana|con un asesor|con una persona/i.test(str)
-  );
-}
+const markBotSentMessage = (sentMsg) => sessionCore.markBotSentMessage(sentMsg);
+const markProgrammaticOutbound = (tenantId, chatId, ttlMs = 15000) =>
+  sessionCore.markProgrammaticOutbound(Number(tenantId), chatId, ttlMs);
+const isProgrammaticOutboundActive = (tenantId, chatId) =>
+  sessionCore.isProgrammaticOutboundActive(Number(tenantId), chatId);
 
 function buildRichAudioHistorySummary(pickedAudios = [], mode = 'audio', replyText = '', reason = '') {
   const parts = [];
@@ -113,85 +89,18 @@ function buildRichAudioHistorySummary(pickedAudios = [], mode = 'audio', replyTe
   return parts.join('\n');
 }
 
-function markHumanMsgProcessed(msgId) {
-  if (!msgId) return false;
-  if (processedHumanMsgIds.has(msgId)) return true;
-  processedHumanMsgIds.add(msgId);
-  setTimeout(() => processedHumanMsgIds.delete(msgId), 120000);
-  return false;
-}
-
-function isLidJid(jid) {
-  const str = String(jid || '');
-  if (str.endsWith('@lid')) return true;
-  const digits = str.replace(/@.*/, '').replace(/\D/g, '');
-  return digits.length > 13;
-}
+const markHumanMsgProcessed = (msgId) => sessionCore.markHumanMsgProcessed(msgId);
 
 async function resolveCanonicalChatJid(tenantId, client, rawJid, msg = null) {
-  const original = String(rawJid || '').trim();
-  if (!original || !isLidJid(original)) return original;
-
-  const cacheKey = `${Number(tenantId)}:${original}`;
-  const cached = lidToCanonicalCache.get(cacheKey);
-  if (cached) return cached;
-
-  const lidDigits = original.replace(/@.*/, '').replace(/\D/g, '');
-  let resolvedPhone = '';
-
-  if (client && typeof client.getContactLidAndPhone === 'function') {
-    try {
-      const res = await Promise.race([
-        client.getContactLidAndPhone([original]),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 2000))
-      ]);
-      const item = Array.isArray(res) ? res[0] : res;
-      const pnCand = String(item?.pn || '').replace(/@.*/, '').replace(/\D/g, '');
-      if (pnCand && pnCand.length >= 10 && pnCand.length <= 13 && pnCand !== lidDigits) {
-        resolvedPhone = pnCand;
-      }
-    } catch (_) {}
-  }
-
-  if (!resolvedPhone && msg && typeof msg.getContact === 'function') {
-    try {
-      const contact = await Promise.race([
-        msg.getContact(),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 2000))
-      ]);
-      const numCand = String(contact?.number || '').replace(/\D/g, '');
-      if (numCand && numCand.length >= 10 && numCand.length <= 13 && numCand !== lidDigits) {
-        resolvedPhone = numCand;
-      }
-    } catch (_) {}
-  }
-
-  if (!resolvedPhone && client && typeof client.getContactById === 'function') {
-    try {
-      const contact = await Promise.race([
-        client.getContactById(original),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 2000))
-      ]);
-      const numCand = String(contact?.number || '').replace(/\D/g, '');
-      if (numCand && numCand.length >= 10 && numCand.length <= 13 && numCand !== lidDigits) {
-        resolvedPhone = numCand;
-      }
-    } catch (_) {}
-  }
-
-  if (resolvedPhone) {
-    const canonical = `${resolvedPhone}@c.us`;
-    lidToCanonicalCache.set(cacheKey, canonical);
-    canonicalToReplyJidCache.set(`${Number(tenantId)}:${canonical}`, original);
-    // Migrar filas previas de ese @lid en segundo plano para unificar el historial en Chats en Vivo
-    pool.query(
-      'UPDATE saas_bot_messages_log SET customer_jid = ? WHERE tenant_id = ? AND customer_jid = ?',
-      [canonical, Number(tenantId), original]
-    ).catch(() => {});
-    return canonical;
-  }
-
-  return original;
+  return sessionCore.resolveCanonicalChatJid(Number(tenantId), client, rawJid, msg, {
+    onResolved: async ({ canonical, original }) => {
+      // Migrar filas previas de ese @lid en segundo plano para unificar el historial en Chats en Vivo
+      pool.query(
+        'UPDATE saas_bot_messages_log SET customer_jid = ? WHERE tenant_id = ? AND customer_jid = ?',
+        [canonical, Number(tenantId), original]
+      ).catch(() => {});
+    }
+  });
 }
 
 async function resolveStoredChatLid(tenantId, chatId) {
@@ -208,32 +117,9 @@ async function resolveStoredChatLid(tenantId, chatId) {
   };
 }
 
-function getChatPauseState(tenantId, chatId) {
-  const key = `${Number(tenantId)}:${chatId}`;
-  const entry = humanPausedChats.get(key);
-  if (!entry) return { isPaused: false, pausedUntil: null, reason: null };
-  if (entry.pausedUntil && Date.now() >= entry.pausedUntil) {
-    humanPausedChats.delete(key);
-    return { isPaused: false, pausedUntil: null, reason: null };
-  }
-  return { isPaused: true, pausedUntil: entry.pausedUntil, reason: entry.reason };
-}
-
-function setChatPauseState(tenantId, chatId, pauseMinutes = 30, reason = 'manual', { indefinite = false } = {}) {
-  const key = `${Number(tenantId)}:${chatId}`;
-  if (indefinite) {
-    humanPausedChats.set(key, { pausedUntil: null, reason, updatedAt: Date.now() });
-    return { isPaused: true, pausedUntil: null, reason };
-  }
-  const mins = Number(pauseMinutes) || 0;
-  if (mins <= 0) {
-    humanPausedChats.delete(key);
-    return { isPaused: false, pausedUntil: null, reason: null };
-  }
-  const pausedUntil = Date.now() + mins * 60 * 1000;
-  humanPausedChats.set(key, { pausedUntil, reason, updatedAt: Date.now() });
-  return { isPaused: true, pausedUntil, reason };
-}
+const getChatPauseState = (tenantId, chatId) => sessionCore.getChatPauseState(Number(tenantId), chatId);
+const setChatPauseState = (tenantId, chatId, pauseMinutes = 30, reason = 'manual', opts = {}) =>
+  sessionCore.setChatPauseState(Number(tenantId), chatId, pauseMinutes, reason, opts);
 
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 const randomBetween = (min, max) => Math.floor(Math.random() * (max - min + 1)) + min;
