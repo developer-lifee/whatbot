@@ -1,6 +1,14 @@
 const fetch = require('node-fetch'); // Assuming node-fetch is available or using built-in fetch if Node 18+
 const fs = require('fs');
 const path = require('path');
+const {
+  getAllInventorySlots,
+  updateInventorySlot,
+  createInventorySlot,
+  deleteInventorySlot
+} = require('./services/inventoryDbService');
+
+const USE_MARIADB_INVENTORY = process.env.USE_MARIADB_INVENTORY !== 'false';
 
 const AZURE_API_URL = "https://jsondeexcel-c2f5befzdqgyfah9.canadaeast-01.azurewebsites.net/api/readexcelfunction";
 const AZURE_HISTORICO_API_URL = "https://jsondeexcel-c2f5befzdqgyfah9.canadaeast-01.azurewebsites.net/api/readhistoricofunction";
@@ -355,6 +363,22 @@ async function fetchRawData(retries = 3, delay = 2000, force = false) {
   }
   
   global.activeRawDataPromise = (async () => {
+    // 0. Fuente principal: MariaDB (inventory_slots)
+    if (USE_MARIADB_INVENTORY) {
+      try {
+        let dbRows = await getAllInventorySlots();
+        if (Array.isArray(dbRows) && dbRows.length > 0) {
+          dbRows = sanitizeCustomersList(dbRows);
+          rawDataCache = dbRows;
+          rawDataCacheTime = Date.now();
+          recordOneDriveHealth('ONLINE');
+          return dbRows;
+        }
+      } catch (dbErr) {
+        console.warn('[API Service] Fallback temporal desde MariaDB inventory_slots hacia Graph:', dbErr.message);
+      }
+    }
+
     // 1. Intentar conexión DIRECTA a Microsoft Graph (tiempo real sin depender de Azure)
     try {
       let directData = await fetchDirectFromGraph();
@@ -441,7 +465,7 @@ async function fetchCustomersData(retries = 3, delay = 2000, force = false) {
     if (!Array.isArray(data)) return [];
     return data.map((cliente, index) => {
         if (cliente) {
-            cliente._rowNumber = index + 2;
+            cliente._rowNumber = cliente.rowNumber || (index + 2);
             // 'deben' es la fecha en que vence la suscripción del CLIENTE (antes Columna4, ahora 'deben' en Excel)
             const clientDue = cliente.deben || cliente.Deben || cliente.Columna4;
             if (clientDue !== undefined && clientDue !== null) {
@@ -1094,6 +1118,14 @@ async function updateExcelData(rowNumber, updates) {
         updates.deben = updates.Columna4;
       }
     }
+
+    if (USE_MARIADB_INVENTORY) {
+      const dbResult = await updateInventorySlot(rowNumber, updates);
+      rawDataCache = null;
+      rawDataCacheTime = 0;
+      return { ...dbResult, updates };
+    }
+
     let isWriteSuccess = false;
     let result = null;
 
@@ -1366,6 +1398,8 @@ async function getPricingRules() {
 module.exports = {
   fetchRawData,
   fetchCustomersData,
+  fetchDirectFromGraph,
+  sanitizeCustomersList,
   getAccountsByPhone,
   fetchHistoricoData,
   fetchHistoricoFromGraph,
@@ -1374,6 +1408,8 @@ module.exports = {
   updateExcelData,
   writeRowToGraphDirect,
   syncPendingExcelUpdates,
+  createInventorySlot,
+  deleteInventorySlot,
   getSupportKnowledge,
   getTodayInBogota,
   getJsDateFromExcel,
