@@ -108,6 +108,7 @@ function normalizeStreamingName(name) {
         return 'paramount';
     }
     if (normalized.includes('platzi')) {
+        if (normalized.includes('compartida')) return 'platzi_compartida';
         return 'platzi';
     }
     if (normalized.includes('iptv')) {

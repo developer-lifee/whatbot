@@ -70,6 +70,11 @@ function isSamePlatformFamily(name1, name2) {
         return false;
     }
 
+    // REGLA CRÍTICA PLATZI: 'platzi' (Trimestral Personal) y 'platzi_compartida' NUNCA deben mezclarse
+    if ((n1.startsWith('platzi') || n2.startsWith('platzi')) && n1 !== n2) {
+        return false;
+    }
+
     // REGLA CRÍTICA 6: ChatGPT Plus (4x a 6x) / Alta Capacidad NUNCA debe cruzarse con ChatGPT Estándar / Normal
     const isGptHigh1 = n1.includes('4x') || n1.includes('6x') || name1.toLowerCase().includes('4x') || name1.toLowerCase().includes('6x');
     const isGptHigh2 = n2.includes('4x') || n2.includes('6x') || name2.toLowerCase().includes('4x') || name2.toLowerCase().includes('6x');
@@ -471,12 +476,28 @@ async function recordNewSale(userId, userState, paymentMethod, overrideMonths = 
             } else if (planName && !platformName) {
                 platformName = planName;
             }
-            const lowerName = platformName.toLowerCase();
+            let lowerName = platformName.toLowerCase();
 
-            // Determinar duración y tipo de suscripción para el ítem (ej: Platzi Trimestral Personal = 3 meses)
+            // Determinar duración y tipo de suscripción para el ítem (ej: Platzi Trimestral Personal = 3 meses, Platzi Compartida = 1 mes / $20.000)
             let itemSubscriptionType = subscriptionType;
             let itemMonths = months;
-            const isPlatziPersonal = (lowerName.includes('platzi') && !lowerName.includes('compartida')) || planName.toLowerCase().includes('trimestral') || item.price === 150000;
+            const itemPriceNum = Number(item.price || (item.chosenPlan && item.chosenPlan.price) || (item.platform && item.platform.price) || 0);
+            const totalPaidNum = Number(userState.total || 0);
+            const effectivePlatziPrice = itemPriceNum > 0 ? itemPriceNum : (expandedItems.length === 1 ? totalPaidNum : 0);
+            const isPlatziCompartidaByPrice = lowerName.includes('platzi') && (
+                lowerName.includes('compartida') ||
+                planName.toLowerCase().includes('compartida') ||
+                (effectivePlatziPrice > 0 && Math.abs(effectivePlatziPrice - 20000) <= 1000 && itemSubscriptionType === 'mensual' && (!itemMonths || itemMonths === 1))
+            );
+            if (isPlatziCompartidaByPrice && !lowerName.includes('compartida')) {
+                platformName = 'PLATZI COMPARTIDA';
+                lowerName = platformName.toLowerCase();
+            }
+            const isPlatziPersonal = !isPlatziCompartidaByPrice && (
+                (lowerName.includes('platzi') && !lowerName.includes('compartida')) ||
+                planName.toLowerCase().includes('trimestral') ||
+                itemPriceNum === 150000
+            );
             if (isPlatziPersonal && (!itemMonths || itemMonths === 1) && itemSubscriptionType === 'mensual') {
                 itemSubscriptionType = 'trimestral';
                 itemMonths = 3;
@@ -538,9 +559,7 @@ async function recordNewSale(userId, userState, paymentMethod, overrideMonths = 
                         const whatsappDigits = (r.whatsapp || "").toString().replace(/\D/g, '');
                         const hasPhone = (rowPhone && rowPhone.includes(phoneLast10)) || (whatsappDigits && whatsappDigits.includes(phoneLast10));
                         if (!hasPhone) return false;
-                        return isSamePlatformFamily(rowStreaming, platformName) ||
-                            normalizeStreamingName(rowStreaming).includes(normalizeStreamingName(platformName)) ||
-                            normalizeStreamingName(platformName).includes(normalizeStreamingName(rowStreaming));
+                        return isSamePlatformFamily(rowStreaming, platformName);
                     });
                     if (matchedByPhone) {
                         targetRow = matchedByPhone._rowNumber || (allRows.indexOf(matchedByPhone) + 2);
