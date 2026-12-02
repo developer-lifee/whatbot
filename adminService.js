@@ -942,16 +942,18 @@ async function getUpcomingExpirationsReport(targetEmailsArray = null) {
     try {
         const data = await fetchCustomersData();
 
-        // 1. Filtrar por fecha y por la regla de Netflix (solo 'net' en método de pago)
+        // 1. Filtrar por fecha y por la regla de cuentas propias (incluyendo Spotify para evitar cortes en cuentas propias)
         const upcoming = data.filter(c => {
             const expDate = getJsDateFromExcel(c.vencimiento);
             const isWithinWindow = expDate && expDate >= startDate && expDate <= endDate;
             if (!isWithinWindow) return false;
 
             const clientEmail = (c.correo || "").toString().toLowerCase().trim();
+            const streamingUpper = (c.Streaming || c.Plataforma || "").toString().toUpperCase().trim();
+            const isSpotify = streamingUpper.includes('SPOTIFY');
             
-            // Omit target emails if they belong to our managed accounts (direct keys)
-            if (managedEmails.includes(clientEmail)) return false;
+            // En reporte interno (targetEmailsArray === null), incluir siempre cuentas de Spotify aunque el correo esté en managedEmails
+            if (managedEmails.includes(clientEmail) && !(!targetEmailsArray && isSpotify)) return false;
 
             // If a specific list of provider emails is requested, restrict strictly to it
             if (targetEmailsArray && !targetEmailsArray.includes(clientEmail)) {
@@ -963,17 +965,18 @@ async function getUpcomingExpirationsReport(targetEmailsArray = null) {
 
         if (upcoming.length === 0) return "No hay vencimientos programados para el periodo reportado. ✅";
 
-        // 2. Agrupar por correo para evitar duplicados y mostrar el correo en lugar del nombre
+        // 2. Agrupar por correo para evitar duplicados (normalizando SPOTIFY OWNER -> SPOTIFY)
         const uniqueAccounts = new Map();
         upcoming.forEach(c => {
             const email = (c.correo || "Sin Correo").trim();
-            const streaming = (c.Streaming || "Servicio").toUpperCase();
-            const key = `${email}|${streaming}`;
+            const streaming = (c.Streaming || c.Plataforma || "Servicio").toUpperCase().trim();
+            const displayStreaming = streaming.includes('SPOTIFY') ? 'SPOTIFY' : streaming;
+            const key = `${email.toLowerCase()}|${displayStreaming}`;
 
             if (!uniqueAccounts.has(key)) {
                 uniqueAccounts.set(key, {
                     email,
-                    streaming,
+                    streaming: displayStreaming,
                     vencimiento: c.vencimiento
                 });
             }
@@ -981,7 +984,8 @@ async function getUpcomingExpirationsReport(targetEmailsArray = null) {
 
         let report = `📅 *VENCIMIENTOS PRÓXIMOS (Ventana extendida)*\n\n`;
         uniqueAccounts.forEach(acc => {
-            report += `• ${acc.email} (${acc.streaming}): ${acc.vencimiento}\n`;
+            const icon = acc.streaming === 'SPOTIFY' ? '🎵 ' : '';
+            report += `• ${icon}${acc.email} (${acc.streaming}): ${acc.vencimiento}\n`;
         });
 
         return report;
