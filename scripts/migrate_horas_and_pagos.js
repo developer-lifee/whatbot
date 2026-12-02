@@ -419,6 +419,9 @@ async function resolveOrCreateAgentId(employeeRaw) {
 async function migrateHoras(rows) {
   const entries = parseHorasBlocks(rows);
   try {
+    await pool.query('ALTER TABLE monthly_payroll ADD INDEX idx_mp_agent (agent_id)');
+  } catch (_) {}
+  try {
     await pool.query('ALTER TABLE monthly_payroll DROP INDEX unique_agent_month');
   } catch (_) {}
   await pool.query('DELETE FROM monthly_payroll WHERE period_label LIKE ?', [`${LEGACY_HORAS_PREFIX}%`]);
