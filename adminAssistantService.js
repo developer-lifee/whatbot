@@ -5,6 +5,7 @@ const { getAuditLogs, formatAuditLogsForPrompt } = require('./auditService');
 const { loadSecrets } = require('./totpService');
 const { getAvailabilityConfig } = require('./availabilityService');
 const { formatChunksForPrompt, retrieveRelevantChunks } = require('./wikiRagService');
+const { searchVaultForAdminAssistant } = require('./services/emailVaultService');
 
 const ADMIN_KNOWLEDGE_FILE = path.join(__dirname, 'admin_knowledge.json');
 
@@ -139,7 +140,7 @@ async function getRenewalsContext(query = '') {
 /**
  * Gathers all real-time dynamic context for the Admin AI Assistant.
  */
-async function getLiveAdminContext({ query = '', agentName = '', agentEmail = '' } = {}) {
+async function getLiveAdminContext({ query = '', agentName = '', agentEmail = '', isAuthenticatedTeam = false } = {}) {
     // 1. Audit Logs
     const recentAudit = formatAuditLogsForPrompt(30);
 
@@ -161,7 +162,13 @@ async function getLiveAdminContext({ query = '', agentName = '', agentEmail = ''
     // 4. Renovaciones de Cuentas Maestras
     const renewalsSummary = await getRenewalsContext(query);
 
-    // 5. Admin Knowledge docs & Semantic RAG Chunks
+    // 5. Bóveda Privada de Correos (SOLO equipo autenticado, nunca clientes)
+    let emailVaultSummary = 'Acceso a bóveda restringido: inicia sesión en el panel para consultar contraseñas de correos.';
+    if (isAuthenticatedTeam) {
+        emailVaultSummary = await searchVaultForAdminAssistant(query).catch(() => 'No se pudo consultar la bóveda de correos en este momento.');
+    }
+
+    // 6. Admin Knowledge docs & Semantic RAG Chunks
     const ragKnowledge = formatChunksForPrompt(query, 4);
     const standardDocs = loadAdminDocs(query).map(d => `[${d.category}] ${d.text}`).join('\n\n');
     const adminDocs = [standardDocs, ragKnowledge].filter(Boolean).join('\n\n---\n\n');
@@ -171,6 +178,7 @@ async function getLiveAdminContext({ query = '', agentName = '', agentEmail = ''
         twoFaSummary,
         stockOverrides,
         renewalsSummary,
+        emailVaultSummary,
         adminDocs
     };
 }
@@ -182,10 +190,11 @@ async function getLiveAdminContext({ query = '', agentName = '', agentEmail = ''
  * @param {string} [param0.activeTab] 
  * @param {string} [param0.agentName] 
  * @param {string} [param0.agentEmail] 
+ * @param {boolean} [param0.isAuthenticatedTeam]
  * @param {Array} [param0.history] 
  */
-async function processAdminAssistantQuery({ query, activeTab = 'home', agentName = 'Asesor', agentEmail = '', history = [] }) {
-    const { recentAudit, twoFaSummary, stockOverrides, renewalsSummary, adminDocs } = await getLiveAdminContext({ query, agentName, agentEmail });
+async function processAdminAssistantQuery({ query, activeTab = 'home', agentName = 'Asesor', agentEmail = '', isAuthenticatedTeam = false, history = [] }) {
+    const { recentAudit, twoFaSummary, stockOverrides, renewalsSummary, emailVaultSummary, adminDocs } = await getLiveAdminContext({ query, agentName, agentEmail, isAuthenticatedTeam });
 
     const systemPrompt = `Eres el Asistente Ejecutivo de Inteligencia Artificial del Panel Administrativo de Sheerit.
 Tu objetivo es responder con precisión milimétrica a las consultas de los administradores y asesores de la plataforma.
@@ -207,6 +216,9 @@ ${twoFaSummary}
 --- 📦 ESTADO DE STOCK & INCIDENTES ACTIVOS ---
 ${stockOverrides}
 
+--- 🔐 BÓVEDA PRIVADA DE CORREOS Y SERVIDORES EMAIL (SOLO EQUIPO INTERNO) ---
+${emailVaultSummary}
+
 --- INFORMACIÓN DE LA SESIÓN ACTUAL ---
 Asesor consultando: ${agentName} (${agentEmail || 'correo no especificado'})
 Sección activa del panel: ${activeTab}
@@ -223,7 +235,8 @@ REGLAS DE RESPUESTA:
 3. Si te preguntan por horarios, fechas pasadas (como 15 de julio), o nómina:
    - Explica el cálculo con base en la tarifa estándar ($8,333/hr) o de prueba ($5,000/hr) e indica que el sistema histórico incluye contratos finalizados que estuvieron presentes.
 4. Formatea tu respuesta con Markdown enriquecido, emojis elegantes, viñetas claras y negritas.
-5. Siempre sé resolutivo, claro y profesional.`;
+5. Siempre sé resolutivo, claro y profesional.
+6. Si un miembro del equipo autenticado pregunta por la contraseña de un correo, clave de aplicación (App Password), servidor IMAP/SMTP o datos de recuperación, responde exactamente con la información registrada en la Bóveda Privada de Correos (recordando brevemente que es información confidencial interna del equipo).`;
 
     try {
         const { callGemini } = require('./aiService');
@@ -251,6 +264,9 @@ REGLAS DE RESPUESTA:
             }
             if (qLower.includes('renov') || qLower.includes('proveedor') || qLower.includes('salida') || qLower.includes('gasto') || qLower.includes('conta')) {
                 buttons.push({ label: '📊 Ir a Contabilidad & Renovaciones', tab: 'accounting' });
+            }
+            if (qLower.includes('boveda') || qLower.includes('bóveda') || qLower.includes('imap') || qLower.includes('smtp') || qLower.includes('correo') || qLower.includes('contraseña') || qLower.includes('contrasena')) {
+                buttons.push({ label: '🔐 Ir a Bóveda de Correos', tab: 'gpt' });
             }
 
             return {

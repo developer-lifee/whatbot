@@ -6,6 +6,20 @@ const { pool } = require('../database');
 
 const ROOT_DIR = path.resolve(__dirname, '..');
 
+function verifyTeamRequest(req) {
+    try {
+        const { verifySessionToken } = require('../authService');
+        const authHeader = String(req.headers['authorization'] || '');
+        const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+        const headerToken = String(req.headers['x-agent-token'] || '').trim();
+        const token = bearerToken || headerToken;
+        if (!token) return null;
+        return verifySessionToken(token);
+    } catch {
+        return null;
+    }
+}
+
 /**
  * Helper unificado para determinar si una cuenta streaming cuenta con extracción 2FA automatizada
  */
@@ -1231,8 +1245,16 @@ app.post('/api/admin/ai-assistant/query', express.json(), async (req, res) => {
         const { query, activeTab, agentName, agentEmail, history } = req.body;
         if (!query) return res.status(400).json({ success: false, message: 'Falta la consulta (query)' });
 
+        const teamSession = verifyTeamRequest(req);
         const { processAdminAssistantQuery } = require('../adminAssistantService');
-        const response = await processAdminAssistantQuery({ query, activeTab, agentName, agentEmail, history });
+        const response = await processAdminAssistantQuery({
+            query,
+            activeTab,
+            agentName: teamSession?.fullname || agentName,
+            agentEmail: teamSession?.email || agentEmail,
+            isAuthenticatedTeam: Boolean(teamSession),
+            history
+        });
         res.json(response);
     } catch (e) {
         console.error('[AI Assistant API Error]:', e.message);
@@ -3286,6 +3308,74 @@ app.post('/api/admin/historical-rescue/commit-all-auto', express.json(), async (
     } catch (e) {
         console.error('[Historical Rescue POST /commit-all-auto error]:', e);
         res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+// ============================================================================
+// BÓVEDA CIFRADA DE CORREOS Y SERVIDORES EMAIL (SOLO EQUIPO INTERNO)
+// ============================================================================
+
+app.get('/api/admin/email-vault', async (req, res) => {
+    const teamSession = verifyTeamRequest(req);
+    if (!teamSession) {
+        return res.status(401).json({ success: false, error: 'Sesión de equipo requerida' });
+    }
+    try {
+        const { listVaultEntries } = require('../services/emailVaultService');
+        const entries = await listVaultEntries({ search: req.query.search || '' });
+        res.json({ success: true, entries });
+    } catch (e) {
+        console.error('[Email Vault GET error]:', e.message);
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.post('/api/admin/email-vault/save', express.json(), async (req, res) => {
+    const teamSession = verifyTeamRequest(req);
+    if (!teamSession) {
+        return res.status(401).json({ success: false, error: 'Sesión de equipo requerida' });
+    }
+    try {
+        const { upsertVaultEntry } = require('../services/emailVaultService');
+        const { logAdminAction } = require('../auditService');
+        const saved = await upsertVaultEntry({
+            ...(req.body || {}),
+            updatedBy: teamSession.fullname || teamSession.email || 'Admin'
+        });
+        logAdminAction({
+            agentEmail: teamSession.email,
+            agentName: teamSession.fullname,
+            action: req.body?.id ? 'EMAIL_VAULT_UPDATE' : 'EMAIL_VAULT_SAVE',
+            target: saved.email,
+            details: { provider: saved.provider, imapHost: saved.imapHost, smtpHost: saved.smtpHost }
+        });
+        res.json({ success: true, entry: saved });
+    } catch (e) {
+        console.error('[Email Vault SAVE error]:', e.message);
+        res.status(400).json({ success: false, error: e.message });
+    }
+});
+
+app.delete('/api/admin/email-vault/:id', async (req, res) => {
+    const teamSession = verifyTeamRequest(req);
+    if (!teamSession) {
+        return res.status(401).json({ success: false, error: 'Sesión de equipo requerida' });
+    }
+    try {
+        const { deleteVaultEntry } = require('../services/emailVaultService');
+        const { logAdminAction } = require('../auditService');
+        const result = await deleteVaultEntry(req.params.id);
+        logAdminAction({
+            agentEmail: teamSession.email,
+            agentName: teamSession.fullname,
+            action: 'EMAIL_VAULT_DELETE',
+            target: result.email || String(req.params.id),
+            details: { id: result.id }
+        });
+        res.json({ success: true, ...result });
+    } catch (e) {
+        console.error('[Email Vault DELETE error]:', e.message);
+        res.status(400).json({ success: false, error: e.message });
     }
 });
 }
