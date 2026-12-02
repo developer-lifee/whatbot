@@ -213,8 +213,12 @@ function getChatPauseState(tenantId, chatId) {
   return { isPaused: true, pausedUntil: entry.pausedUntil, reason: entry.reason };
 }
 
-function setChatPauseState(tenantId, chatId, pauseMinutes = 30, reason = 'manual') {
+function setChatPauseState(tenantId, chatId, pauseMinutes = 30, reason = 'manual', { indefinite = false } = {}) {
   const key = `${Number(tenantId)}:${chatId}`;
+  if (indefinite) {
+    humanPausedChats.set(key, { pausedUntil: null, reason, updatedAt: Date.now() });
+    return { isPaused: true, pausedUntil: null, reason };
+  }
   const mins = Number(pauseMinutes) || 0;
   if (mins <= 0) {
     humanPausedChats.delete(key);
@@ -1167,7 +1171,8 @@ Reglas para decidir:
 3. Si ningún audio aplica a lo que preguntó el cliente, usa "mode": "text", deja "audio_ids": [] y redacta en "reply_text" una respuesta humana, natural y breve para WhatsApp.
 4. Si el cliente responde de forma breve afirmativa o negativa ("Sí", "Dale", "Sí, porfa", "Claro", "No"), interprétalo como respuesta directa a la pregunta o invitación descrita en la última nota de voz del historial y avanza al siguiente paso del flujo.
 5. No repitas un audio_id que ya fue enviado en el turno inmediatamente anterior del historial, salvo que el cliente vuelva a pedir explícitamente esa misma información.
-6. Si el cliente pide hablar con un asesor humano o el caso debe derivarse a revisión humana sin respuesta automática, usa "mode": "handoff", deja "audio_ids": [] y "reply_text": "".`
+6. Si el cliente pide hablar con un asesor humano o el caso debe derivarse a revisión humana sin respuesta automática, usa "mode": "handoff", deja "audio_ids": [] y "reply_text": "".
+7. Conserva en memoria la cantidad o promoción elegida por el cliente en turnos anteriores (ej. "la promoción de los tres" = 3 unidades) y cotízala directamente sin reenviar audios de cobertura si no preguntó por cobertura. Si el precio/total ya fue informado y el cliente confirma la compra, pide únicamente los datos pendientes.`
   ].filter(Boolean).join('\n\n');
 
   const llmMessages = [
@@ -1513,10 +1518,10 @@ async function processHumanTenantBatch(tenantId, remoteJid, batchItems) {
   let sentType = 'text';
   let logSummary = '';
   let decisionMeta = null;
-  const markAutoSending = () => {
-    markProgrammaticOutbound(tenantId, remoteJid, 25000);
+  const markAutoSending = (ttlMs = 45000) => {
+    markProgrammaticOutbound(tenantId, remoteJid, ttlMs);
     if (sendTargetJid !== remoteJid) {
-      markProgrammaticOutbound(tenantId, sendTargetJid, 25000);
+      markProgrammaticOutbound(tenantId, sendTargetJid, ttlMs);
     }
   };
 
@@ -1563,6 +1568,7 @@ async function processHumanTenantBatch(tenantId, remoteJid, batchItems) {
       for (const picked of decision.pickedAudios) {
         const cleanFollowup = picked.followup_text ? String(picked.followup_text).trim() : '';
         if (picked.image_path && fs.existsSync(picked.image_path)) {
+          markAutoSending();
           await sendHumanImage(sess.client, sendTargetJid, picked.image_path, cleanFollowup).catch(imgErr => {
             console.warn(`[SaaS Bot #${tenantId}] Error enviando imagen:`, imgErr.message);
           });
@@ -1573,7 +1579,9 @@ async function processHumanTenantBatch(tenantId, remoteJid, batchItems) {
             sentFollowups.add(cleanFollowup);
           }
         } else if (cleanFollowup && !sentFollowups.has(cleanFollowup)) {
+          markAutoSending();
           await sleep(randomBetween(900, 1800));
+          markAutoSending();
           await sendHumanText(sess.client, sendTargetJid, cleanFollowup);
           sentType = audioFailed ? 'text' : 'audio+text';
           logSummary += `${logSummary ? '\n' : ''}${cleanFollowup}`;
@@ -1582,7 +1590,9 @@ async function processHumanTenantBatch(tenantId, remoteJid, batchItems) {
       }
 
       if ((decision.mode === 'audio_and_text' || audioFailed) && decision.replyText && !sentFollowups.has(decision.replyText.trim())) {
+        markAutoSending();
         await sleep(randomBetween(1000, 2200));
+        markAutoSending();
         await sendHumanText(sess.client, sendTargetJid, decision.replyText);
         sentType = audioFailed ? 'text' : (sentType === 'flow' ? 'flow' : 'audio+text');
         logSummary += `${logSummary ? '\n' : ''}${decision.replyText}`;
@@ -1592,6 +1602,8 @@ async function processHumanTenantBatch(tenantId, remoteJid, batchItems) {
         return;
       }
     } else if (decision.mode === 'handoff') {
+      setChatPauseState(tenantId, remoteJid, 0, 'handoff', { indefinite: true });
+      console.log(`[SaaS Bot #${tenantId}] 🤝 Handoff automático en ${remoteJid} (${decision.reason || 'derivación a asesor'}) — chat cambiado a Manual.`);
       return;
     } else if (decision.replyText) {
       markAutoSending();
