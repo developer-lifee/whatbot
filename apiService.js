@@ -1119,11 +1119,9 @@ async function updateExcelData(rowNumber, updates) {
       }
     }
 
+    let dbResult = null;
     if (USE_MARIADB_INVENTORY) {
-      const dbResult = await updateInventorySlot(rowNumber, updates);
-      rawDataCache = null;
-      rawDataCacheTime = 0;
-      return { ...dbResult, updates };
+      dbResult = await updateInventorySlot(rowNumber, updates);
     }
 
     let isWriteSuccess = false;
@@ -1199,6 +1197,9 @@ async function updateExcelData(rowNumber, updates) {
     rawDataCacheTime = 0;
 
     if (isWriteSuccess) {
+      if (dbResult) {
+        return { ...dbResult, excelSynced: true, graphResult: result, updates };
+      }
       return result;
     }
 
@@ -1236,6 +1237,10 @@ async function updateExcelData(rowNumber, updates) {
       }
     } catch (alertErr) {
       console.error('[API Service] Error disparando alerta de desincronización:', alertErr.message);
+    }
+
+    if (dbResult) {
+      return { ...dbResult, excelSynced: false, localOnly: true, queuedForExcel: true, updates, message: "Actualizado en MariaDB y caché local (Encolado para sincronización con Excel Online)" };
     }
 
     return { success: true, localOnly: true, rowNumber, updates, message: "Actualizado localmente en caché (Encolado para sincronización)" };
