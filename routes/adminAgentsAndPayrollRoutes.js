@@ -2517,6 +2517,25 @@ app.post('/api/admin/bot/toggle-sleep', express.json(), (req, res) => {
         message: ctx.getGlobalBotSleep() ? 'Bot dormido (solo web admin activa)' : 'Bot despierto (atendiendo clientes)'
     });
 });
+
+// POST Auto-liquidación de nómina (fuerza o evalúa regla de 3 días de gracia)
+app.post('/api/admin/payroll/auto-settle', express.json(), async (req, res) => {
+    try {
+        const { autoSettlePendingPreviousMonth } = require('../services/autoPayrollService');
+        const client = typeof ctx.getClient === 'function' ? ctx.getClient() : null;
+        const status = typeof ctx.getCurrentWhatsappStatus === 'function' ? ctx.getCurrentWhatsappStatus() : '';
+        const force = Boolean(req.body?.force);
+        const result = await autoSettlePendingPreviousMonth({
+            force,
+            client: client && status === 'CONNECTED' ? client : null,
+            notifyJid: null
+        });
+        res.json({ success: true, ...result });
+    } catch (e) {
+        console.error('[AutoPayroll POST error]:', e);
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
 }
 
 module.exports = {

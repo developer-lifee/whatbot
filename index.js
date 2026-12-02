@@ -5154,6 +5154,14 @@ client.on('ready', () => {
         console.error('❌ Error inicializando scheduler winback:', wbErr.message);
     }
 
+    // Iniciar Auto-Liquidación de Nómina (3 días de gracia después de fin de mes)
+    try {
+        const { initAutoPayrollScheduler } = require('./services/autoPayrollService');
+        initAutoPayrollScheduler(() => client, () => currentWhatsappStatus, OPERATOR_NUMBER);
+    } catch (apErr) {
+        console.error('❌ Error inicializando auto-liquidación de nómina:', apErr.message);
+    }
+
     // Respaldo rodante de sesión saludable (90s después de conectar y luego cada 6 horas)
     setTimeout(() => backupHealthyWhatsappSession(), 90000);
     if (!sessionBackupIntervalStarted) {
