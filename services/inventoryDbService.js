@@ -44,10 +44,10 @@ async function ensureInventorySlotsTable() {
       correo VARCHAR(255) NOT NULL DEFAULT '',
       contrasena VARCHAR(255) NOT NULL DEFAULT '',
       vencimiento VARCHAR(64) NOT NULL DEFAULT '',
-      metodo_pago VARCHAR(255) NOT NULL DEFAULT '',
-      customer_mail VARCHAR(255) NOT NULL DEFAULT '',
-      operador VARCHAR(120) NOT NULL DEFAULT '',
-      pin_perfil VARCHAR(120) NOT NULL DEFAULT '',
+      metodo_pago VARCHAR(512) NOT NULL DEFAULT '',
+      customer_mail VARCHAR(512) NOT NULL DEFAULT '',
+      operador TEXT NULL,
+      pin_perfil VARCHAR(255) NOT NULL DEFAULT '',
       deben VARCHAR(64) NOT NULL DEFAULT '',
       observaciones TEXT NULL,
       ingreso_mensual DECIMAL(12,2) NULL,
@@ -61,6 +61,7 @@ async function ensureInventorySlotsTable() {
       INDEX idx_inv_numero (numero)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
   `);
+  await pool.query('ALTER TABLE inventory_slots MODIFY COLUMN operador TEXT NULL, MODIFY COLUMN metodo_pago VARCHAR(512) NOT NULL DEFAULT "", MODIFY COLUMN customer_mail VARCHAR(512) NOT NULL DEFAULT "", MODIFY COLUMN pin_perfil VARCHAR(255) NOT NULL DEFAULT ""').catch(() => {});
   inventoryTableReady = true;
 }
 
