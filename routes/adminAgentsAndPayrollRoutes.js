@@ -164,7 +164,9 @@ async function runRpaRecipe(recipe, variables = {}, jobId = null) {
     };
 
     try {
-        for (const rawStep of recipe.steps) {
+        let lastWaitSelectorFailed = false;
+        for (let stepIdx = 0; stepIdx < recipe.steps.length; stepIdx++) {
+            const rawStep = recipe.steps[stepIdx];
             const step = { ...rawStep };
             console.log(`[RPA Runner] Ejecutando paso: ${step.action} - ${step.description || ''}`);
 
@@ -207,16 +209,18 @@ async function runRpaRecipe(recipe, variables = {}, jobId = null) {
             if (jobId) {
                 const job = rpaJobs.get(jobId);
                 if (job) {
-                    job.progress = `Paso ${recipe.steps.indexOf(rawStep) + 1} de ${recipe.steps.length}: ${step.description || step.action}`;
+                    job.progress = `Paso ${stepIdx + 1} de ${recipe.steps.length}: ${step.description || step.action}`;
                 }
             }
 
             switch (step.action) {
                 case 'navigate':
+                    lastWaitSelectorFailed = false;
                     await page.goto(step.url, { waitUntil: 'networkidle2', timeout: getTimeout(30000) });
                     await new Promise(r => setTimeout(r, 2000)); // Pacing delay
                     break;
                 case 'type': {
+                    lastWaitSelectorFailed = false;
                     await waitForSmartSelector(step.selector, getTimeout(15000));
                     if (parseTextSelectorParts(step.selector)) {
                         const elHandle = await findSmartElementHandle(step.selector);
@@ -229,6 +233,7 @@ async function runRpaRecipe(recipe, variables = {}, jobId = null) {
                     break;
                 }
                 case 'click': {
+                    lastWaitSelectorFailed = false;
                     await waitForSmartSelector(step.selector, getTimeout(15000));
                     if (parseTextSelectorParts(step.selector)) {
                         const elHandle = await findSmartElementHandle(step.selector);
@@ -241,16 +246,31 @@ async function runRpaRecipe(recipe, variables = {}, jobId = null) {
                     break;
                 }
                 case 'wait_navigation':
+                    lastWaitSelectorFailed = false;
                     await page.waitForNavigation({ waitUntil: 'networkidle2', timeout: getTimeout(20000) });
                     break;
-                case 'wait_selector':
-                    await waitForSmartSelector(step.selector, getTimeout(60000));
+                case 'wait_selector': {
+                    const nextStep = recipe.steps[stepIdx + 1];
+                    const canFallbackToExtract = Boolean(step.optional) || (nextStep && nextStep.action === 'extract_text');
+                    try {
+                        await waitForSmartSelector(step.selector, getTimeout(60000));
+                        lastWaitSelectorFailed = false;
+                    } catch (waitErr) {
+                        if (!canFallbackToExtract) {
+                            throw waitErr;
+                        }
+                        lastWaitSelectorFailed = true;
+                        console.warn(`[RPA Runner] wait_selector (${step.selector}) agotó el tiempo (${waitErr.message}). Continuando hacia extract_text con fallback inteligente.`);
+                    }
                     break;
-                case 'extract_text':
+                }
+                case 'extract_text': {
                     let extracted = null;
                     try {
-                        // 1. Try target selector first with a shorter, fast timeout (12s)
-                        await waitForSmartSelector(step.selector, 12000);
+                        // 1. Try target selector first with a shorter, fast timeout (12s, or 2s if prior wait_selector already timed out)
+                        const extractWaitMs = lastWaitSelectorFailed ? 2000 : 12000;
+                        lastWaitSelectorFailed = false;
+                        await waitForSmartSelector(step.selector, extractWaitMs);
                         if (parseTextSelectorParts(step.selector)) {
                             const elHandle = await findSmartElementHandle(step.selector);
                             extracted = elHandle
@@ -301,7 +321,7 @@ async function runRpaRecipe(recipe, variables = {}, jobId = null) {
                                         `page.screenshot intento ${attempt + 1}/7`
                                     );
                                     const item = {
-                                        step: recipe.steps.indexOf(rawStep) + 1,
+                                        step: stepIdx + 1,
                                         action: 'extract_wait',
                                         description: `Cargando código (intento ${attempt + 1})...`,
                                         img: `data:image/jpeg;base64,${screenshotBase64}`
@@ -352,7 +372,9 @@ async function runRpaRecipe(recipe, variables = {}, jobId = null) {
                     results[step.save_as || 'extracted'] = extracted;
                     await new Promise(r => setTimeout(r, 1000)); // Pacing delay
                     break;
+                }
                 default:
+                    lastWaitSelectorFailed = false;
                     console.warn(`[RPA Runner] Acción desconocida: ${step.action}`);
             }
 
@@ -360,7 +382,7 @@ async function runRpaRecipe(recipe, variables = {}, jobId = null) {
             try {
                 const screenshotBase64 = await page.screenshot({ encoding: 'base64', type: 'jpeg', quality: 40 });
                 const item = {
-                    step: recipe.steps.indexOf(rawStep) + 1,
+                    step: stepIdx + 1,
                     action: step.action,
                     description: step.description || '',
                     img: `data:image/jpeg;base64,${screenshotBase64}`
