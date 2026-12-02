@@ -111,6 +111,7 @@ async function ensureHistoricalRescueTables() {
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
   `);
   await pool.query('ALTER TABLE excel_historical_records DROP INDEX unique_cut').catch(() => {});
+  await pool.query('ALTER TABLE excel_historical_records ADD COLUMN raw_row_json LONGTEXT NULL').catch(() => {});
   rescueTablesReady = true;
 }
 
@@ -341,6 +342,22 @@ function parseBlockRows(matrix, block) {
     const fecha = cols.fecha !== -1 ? parseExcelDateValue(row[cols.fecha]) : null;
     const metodoPago = cols.metodo_pago !== -1 ? String(row[cols.metodo_pago] || '').trim() : '';
     const pinPerfil = cols.pin_perfil !== -1 ? String(row[cols.pin_perfil] || '').trim() : '';
+    const contrasena = cols.contrasena !== -1 ? String(row[cols.contrasena] || '').trim() : '';
+
+    const rawRow = {};
+    for (let c = block.startCol; c <= block.endCol; c++) {
+      const cellVal = row[c];
+      if (cellVal === '' || cellVal === null || cellVal === undefined) continue;
+      const headerKey = String(hdr[c] || '').trim() || colIndexToLetter(c);
+      const parsedDate = typeof cellVal === 'number' ? parseExcelDateValue(cellVal) : null;
+      const cleanVal = parsedDate || String(cellVal).trim();
+      if (cleanVal !== '') rawRow[headerKey] = cleanVal;
+    }
+    if (masterCorreo) rawRow.correo_matriz = masterCorreo;
+    if (customerMail) rawRow.customer_mail = customerMail;
+    if (contrasena) rawRow.contrasena = contrasena;
+    if (pinPerfil) rawRow.pin_perfil = pinPerfil;
+    rawRow.excel_row = r + 1;
 
     const rawIng = cols.ingreso_mensual !== -1 ? Number(row[cols.ingreso_mensual]) : NaN;
     const rawEgr = cols.egresos_mensual !== -1 ? Number(row[cols.egresos_mensual]) : NaN;
@@ -369,7 +386,8 @@ function parseBlockRows(matrix, block) {
       metodoPago,
       pinPerfil,
       sheetIncome,
-      sheetExpense
+      sheetExpense,
+      rawRow
     });
   }
 
@@ -630,7 +648,8 @@ async function commitHistoricoBlock({
       cleanMonth,
       vencVal,
       r.metodoPago || null,
-      Math.round(unitPrice)
+      Math.round(unitPrice),
+      r.rawRow ? JSON.stringify(r.rawRow) : null
     ]);
   }
 
@@ -650,7 +669,7 @@ async function commitHistoricoBlock({
     const chunk = historyRowsToInsert.slice(i, i + chunkSize);
     await pool.query(
       `INSERT IGNORE INTO excel_historical_records
-       (customer_phone, streaming_platform, account_email, profile_name, profile_pin, fecha_corte, vencimiento, payment_method, amount_paid)
+       (customer_phone, streaming_platform, account_email, profile_name, profile_pin, fecha_corte, vencimiento, payment_method, amount_paid, raw_row_json)
        VALUES ?`,
       [chunk]
     );

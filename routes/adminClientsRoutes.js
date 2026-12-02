@@ -7,6 +7,15 @@ const { recordNewSale } = require('../salesRegistryService');
 
 const ROOT_DIR = path.resolve(__dirname, '..');
 
+let historicalRawColReady = false;
+async function ensureHistoricalRawRowColumn(dbPool) {
+    if (historicalRawColReady || !dbPool) return;
+    try {
+        await dbPool.query('ALTER TABLE excel_historical_records ADD COLUMN raw_row_json LONGTEXT NULL');
+    } catch (_) {}
+    historicalRawColReady = true;
+}
+
 function registerAdminClientsRoutes(app, ctx) {
 app.get('/api/admin/stats', async (req, res) => {
     try {
@@ -543,11 +552,25 @@ app.get('/api/admin/client-history', async (req, res) => {
         // Query the excel_historical_records table to return it
         let excelHistory = [];
         try {
+            await ensureHistoricalRawRowColumn(pool);
             const [dbHistRows] = await pool.query(
-                "SELECT streaming_platform AS streaming, account_email AS correo, profile_pin, fecha_corte, vencimiento, payment_method, amount_paid AS deben FROM excel_historical_records WHERE customer_phone LIKE ? OR customer_phone = ? ORDER BY id DESC",
+                "SELECT id, streaming_platform AS streaming, account_email AS correo, profile_name, profile_pin, fecha_corte, vencimiento, payment_method, payment_method AS metodo_pago, amount_paid AS deben, raw_row_json FROM excel_historical_records WHERE customer_phone LIKE ? OR customer_phone = ? ORDER BY id DESC",
                 [`%${targetTail}`, cleanPhone]
             );
-            excelHistory = dbHistRows;
+            excelHistory = dbHistRows.map((row) => {
+                let rowDetails = null;
+                if (row.raw_row_json) {
+                    try {
+                        rowDetails = typeof row.raw_row_json === 'string'
+                            ? JSON.parse(row.raw_row_json)
+                            : row.raw_row_json;
+                    } catch (_) {
+                        rowDetails = null;
+                    }
+                }
+                const { raw_row_json, ...rest } = row;
+                return { ...rest, rowDetails };
+            });
         } catch (dbHistErr) {
             console.error("[client-history] Error querying excel_historical_records from DB:", dbHistErr.message);
         }
@@ -1151,14 +1174,16 @@ app.post('/api/admin/client/cut-service', express.json(), async (req, res) => {
                 const prevVenc = targetData.deben || targetData.vencimiento || null;
 
                 if (prevPhone && pool) {
+                    await ensureHistoricalRawRowColumn(pool);
                     await pool.query(
                         `INSERT INTO excel_historical_records 
-                            (customer_phone, streaming_platform, account_email, profile_name, profile_pin, fecha_corte, vencimiento, payment_method, amount_paid)
-                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            (customer_phone, streaming_platform, account_email, profile_name, profile_pin, fecha_corte, vencimiento, payment_method, amount_paid, raw_row_json)
+                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                          ON DUPLICATE KEY UPDATE 
                             fecha_corte = VALUES(fecha_corte),
-                            profile_name = VALUES(profile_name)`,
-                        [prevPhone, prevStreaming, prevEmail, prevProfile, prevPin, dateStr, prevVenc, 'Corte Admin', 0]
+                            profile_name = VALUES(profile_name),
+                            raw_row_json = VALUES(raw_row_json)`,
+                        [prevPhone, prevStreaming, prevEmail, prevProfile, prevPin, dateStr, prevVenc, 'Corte Admin', 0, JSON.stringify(targetData)]
                     );
                 }
             } catch (hErr) {
