@@ -35,7 +35,7 @@ async function ensureInventorySlotsTable() {
   if (inventoryTableReady) return;
   await pool.query(`
     CREATE TABLE IF NOT EXISTS inventory_slots (
-      row_number INT AUTO_INCREMENT PRIMARY KEY,
+      slot_row_num INT AUTO_INCREMENT PRIMARY KEY,
       streaming VARCHAR(120) NOT NULL DEFAULT '',
       nombre VARCHAR(255) NOT NULL DEFAULT '',
       apellido VARCHAR(255) NOT NULL DEFAULT '',
@@ -65,7 +65,7 @@ async function ensureInventorySlotsTable() {
 }
 
 function dbRowToLegacyObject(row) {
-  const num = Number(row.row_number);
+  const num = Number(row.slot_row_num);
   const clientDue = row.deben || '';
   return {
     rowNumber: num,
@@ -94,7 +94,7 @@ function dbRowToLegacyObject(row) {
 
 async function getAllInventorySlots() {
   await ensureInventorySlotsTable();
-  const [rows] = await pool.query('SELECT * FROM inventory_slots ORDER BY row_number ASC');
+  const [rows] = await pool.query('SELECT * FROM inventory_slots ORDER BY slot_row_num ASC');
   return rows.map(dbRowToLegacyObject);
 }
 
@@ -142,9 +142,9 @@ async function updateInventorySlot(rowNumber, updates) {
     return { success: true, source: 'mariadb', rowNumber: num, updatedFields: 0 };
   }
 
-  const [existing] = await pool.query('SELECT row_number FROM inventory_slots WHERE row_number = ? LIMIT 1', [num]);
+  const [existing] = await pool.query('SELECT slot_row_num FROM inventory_slots WHERE slot_row_num = ? LIMIT 1', [num]);
   if (existing.length === 0) {
-    const insertCols = ['row_number', ...keys];
+    const insertCols = ['slot_row_num', ...keys];
     const placeholders = insertCols.map(() => '?').join(', ');
     const values = [num, ...keys.map(k => cols[k])];
     await pool.query(`INSERT INTO inventory_slots (${insertCols.join(', ')}) VALUES (${placeholders})`, values);
@@ -153,7 +153,7 @@ async function updateInventorySlot(rowNumber, updates) {
 
   const setClause = keys.map(k => `${k} = ?`).join(', ');
   const values = [...keys.map(k => cols[k]), num];
-  await pool.query(`UPDATE inventory_slots SET ${setClause} WHERE row_number = ?`, values);
+  await pool.query(`UPDATE inventory_slots SET ${setClause} WHERE slot_row_num = ?`, values);
   return { success: true, source: 'mariadb', rowNumber: num, updatedFields: keys.length };
 }
 
@@ -176,7 +176,7 @@ async function deleteInventorySlot(rowNumber) {
   if (!Number.isInteger(num) || num <= 0) {
     throw new Error(`rowNumber inválido: ${rowNumber}`);
   }
-  const [res] = await pool.query('DELETE FROM inventory_slots WHERE row_number = ?', [num]);
+  const [res] = await pool.query('DELETE FROM inventory_slots WHERE slot_row_num = ?', [num]);
   return { success: true, source: 'mariadb', deleted: res.affectedRows > 0, rowNumber: num };
 }
 
@@ -216,7 +216,7 @@ async function syncExcelRowsToMariaDb(excelRows = []) {
 
     await pool.query(
       `INSERT INTO inventory_slots
-       (row_number, streaming, nombre, apellido, whatsapp, numero, correo, contrasena, vencimiento, metodo_pago, customer_mail, operador, pin_perfil, deben, observaciones, ingreso_mensual, ingreso_diario, egreso_mensual, egreso_diario)
+       (slot_row_num, streaming, nombre, apellido, whatsapp, numero, correo, contrasena, vencimiento, metodo_pago, customer_mail, operador, pin_perfil, deben, observaciones, ingreso_mensual, ingreso_diario, egreso_mensual, egreso_diario)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON DUPLICATE KEY UPDATE
          streaming = VALUES(streaming),
