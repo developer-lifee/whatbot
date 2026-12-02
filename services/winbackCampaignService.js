@@ -139,12 +139,61 @@ async function getActiveInventoryTails() {
   return tails;
 }
 
+function getOneYearCutoffMonth() {
+  const bogota = new Date(Date.now() - 5 * 3600 * 1000);
+  const cutoff = new Date(Date.UTC(bogota.getUTCFullYear(), bogota.getUTCMonth() - 13, 1));
+  return cutoff.toISOString().slice(0, 7);
+}
+
+async function hasRecentActivityWithinOneYear(rawPhone) {
+  const tail = normalizeTail10(rawPhone);
+  if (tail.length < 10) return { recent: false, reason: null };
+  const like = `%${tail}%`;
+
+  const [msgRes, payRes, subRes] = await Promise.all([
+    pool.query(
+      `SELECT id, created_at FROM messages
+       WHERE (chat_id LIKE ? OR sender_id LIKE ?)
+         AND created_at >= DATE_SUB(NOW(), INTERVAL 365 DAY)
+       LIMIT 1`,
+      [like, like]
+    ).catch(() => [[]]),
+    pool.query(
+      `SELECT id, created_at FROM validated_payments_log
+       WHERE phone LIKE ?
+         AND created_at >= DATE_SUB(NOW(), INTERVAL 365 DAY)
+       LIMIT 1`,
+      [like]
+    ).catch(() => [[]]),
+    pool.query(
+      `SELECT id, expiration_date FROM subscriptions
+       WHERE customer_phone LIKE ?
+         AND (status = 'active' OR expiration_date >= DATE_SUB(CURDATE(), INTERVAL 365 DAY))
+       LIMIT 1`,
+      [like]
+    ).catch(() => [[]])
+  ]);
+
+  if (msgRes[0] && msgRes[0].length > 0) {
+    return { recent: true, reason: 'Chat reciente (< 1 año)' };
+  }
+  if (payRes[0] && payRes[0].length > 0) {
+    return { recent: true, reason: 'Pago reciente (< 1 año)' };
+  }
+  if (subRes[0] && subRes[0].length > 0) {
+    return { recent: true, reason: 'Suscripción reciente (< 1 año)' };
+  }
+  return { recent: false, reason: null };
+}
+
 async function populateWinbackQueue() {
   await ensureWinbackTables();
   const activeTails = await getActiveInventoryTails();
   const profiles = await extractAllHistoricalPhoneProfiles();
+  const cutoffMonth = getOneYearCutoffMonth();
 
   let activeExcluded = 0;
+  let recentExcluded = 0;
   let newlyQueued = 0;
   let rescuedCustomers = 0;
 
@@ -161,6 +210,11 @@ async function populateWinbackQueue() {
       continue;
     }
 
+    if (!p.lastSeenMonth || p.lastSeenMonth > cutoffMonth) {
+      recentExcluded++;
+      continue;
+    }
+
     const [qRes] = await pool.query(
       `INSERT IGNORE INTO winback_queue (phone, fullname, last_platform, last_seen_month, status)
        VALUES (?, ?, ?, ?, 'pending')`,
@@ -168,6 +222,17 @@ async function populateWinbackQueue() {
     );
     newlyQueued += Number(qRes.affectedRows || 0);
   }
+
+  // Depurar en cola los pendientes cuyo último servicio sea más reciente que el corte de 1 año
+  await pool.query(
+    `UPDATE winback_queue
+     SET status = 'skipped_active',
+         error_message = 'Excluido: último servicio hace menos de 1 año',
+         processed_at = NOW()
+     WHERE status = 'pending'
+       AND (last_seen_month IS NULL OR last_seen_month = '' OR last_seen_month > ?)`,
+    [cutoffMonth]
+  );
 
   const [[pendingRow]] = await pool.query(
     `SELECT COUNT(*) AS cnt FROM winback_queue WHERE status = 'pending'`
@@ -178,6 +243,8 @@ async function populateWinbackQueue() {
     totalHistoricalPhones: profiles.length,
     rescuedCustomers,
     activeExcluded,
+    recentExcluded,
+    cutoffMonth,
     newlyQueued,
     totalPending: Number(pendingRow?.cnt || 0)
   };
@@ -353,7 +420,10 @@ async function processNextWinbackItem(client) {
   }
 
   const [[item]] = await pool.query(
-    `SELECT * FROM winback_queue WHERE status = 'pending' ORDER BY id ASC LIMIT 1`
+    `SELECT * FROM winback_queue
+     WHERE status = 'pending'
+     ORDER BY COALESCE(NULLIF(last_seen_month, ''), '9999-99') ASC, id ASC
+     LIMIT 1`
   );
   if (!item) {
     await pool.query('UPDATE winback_campaign_config SET is_active = 0 WHERE id = 1');
@@ -365,12 +435,34 @@ async function processNextWinbackItem(client) {
   const tail = normalizeTail10(item.phone);
   if (tail && activeTails.has(tail)) {
     await pool.query(
-      `UPDATE winback_queue SET status = 'skipped_active', processed_at = NOW() WHERE id = ?`,
+      `UPDATE winback_queue SET status = 'skipped_active', error_message = 'Activo actualmente en inventario', processed_at = NOW() WHERE id = ?`,
       [item.id]
     );
-    const nextRun = new Date(Date.now() + 60 * 1000);
+    const nextRun = new Date(Date.now() + 15 * 1000);
     await pool.query('UPDATE winback_campaign_config SET next_run_at = ? WHERE id = 1', [nextRun]);
     return { processed: true, status: 'skipped_active', phone: item.phone };
+  }
+
+  const cutoffMonth = getOneYearCutoffMonth();
+  if (!item.last_seen_month || item.last_seen_month > cutoffMonth) {
+    await pool.query(
+      `UPDATE winback_queue SET status = 'skipped_active', error_message = 'Excluido: último servicio hace menos de 1 año', processed_at = NOW() WHERE id = ?`,
+      [item.id]
+    );
+    const nextRun = new Date(Date.now() + 15 * 1000);
+    await pool.query('UPDATE winback_campaign_config SET next_run_at = ? WHERE id = 1', [nextRun]);
+    return { processed: true, status: 'skipped_active', reason: 'recent_month', phone: item.phone };
+  }
+
+  const recentCheck = await hasRecentActivityWithinOneYear(item.phone);
+  if (recentCheck.recent) {
+    await pool.query(
+      `UPDATE winback_queue SET status = 'skipped_active', error_message = ?, processed_at = NOW() WHERE id = ?`,
+      [recentCheck.reason, item.id]
+    );
+    const nextRun = new Date(Date.now() + 15 * 1000);
+    await pool.query('UPDATE winback_campaign_config SET next_run_at = ? WHERE id = 1', [nextRun]);
+    return { processed: true, status: 'skipped_active', reason: recentCheck.reason, phone: item.phone };
   }
 
   const normalized = normalizeWaPhone(item.phone);
