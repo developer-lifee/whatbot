@@ -113,6 +113,17 @@ async function validatePaymentReceiptFreshnessAndRef(check, userId) {
             await pool.query(`CREATE TABLE IF NOT EXISTS used_payment_references (id INT AUTO_INCREMENT PRIMARY KEY, ref_code VARCHAR(100) NOT NULL UNIQUE, user_id VARCHAR(100), amount DECIMAL(12,2), created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)`);
             const [rows] = await pool.query('SELECT user_id, created_at FROM used_payment_references WHERE ref_code = ? LIMIT 1', [ref]);
             if (rows && rows.length > 0) {
+                const usedUser = String(rows[0].user_id || '');
+                const curUser = String(userId || '');
+                const usedDigits = usedUser.replace(/\D/g, '');
+                const curDigits = curUser.replace(/\D/g, '');
+                const sameUser = (usedUser && curUser && usedUser === curUser) ||
+                    (usedDigits.length >= 10 && curDigits.length >= 10 && usedDigits.slice(-10) === curDigits.slice(-10));
+                const ageMs = rows[0].created_at ? (Date.now() - new Date(rows[0].created_at).getTime()) : Infinity;
+                if (sameUser && ageMs <= 4 * 60 * 60 * 1000) {
+                    console.log(`[PAYMENT VALIDATION] ℹ️ Reenvío reciente del mismo cliente para @${userId}: ref=${ref} (${Math.round(ageMs / 60000)}m)`);
+                    return { valid: false, reason: 'already_received_same_user', receiptDateISO, ref };
+                }
                 console.log(`[PAYMENT VALIDATION] ❌ Referencia duplicada rechazada para @${userId}: ref=${ref}`);
                 return { valid: false, reason: 'duplicate_ref', receiptDateISO, ref };
             }
@@ -6735,23 +6746,42 @@ async function baseProcessIncomingMessage(messages) {
         }
     }
 
-    // RESOLUCIÓN LID POR NOMBRE: Si el número es un LID (>12 dígitos) y tenemos el nombre de contacto, buscar en Excel para vincular su teléfono real
-    if (foundName && (userId.includes('@lid') || (realPhone && realPhone.length > 12))) {
+    // RESOLUCIÓN LID POR NOMBRE: Si el número es un LID (>12 dígitos) y tenemos nombre completo (>=2 palabras), buscar en BD sin colisionar con otro @lid ya vinculado
+    if (foundName && foundName.trim().split(/\s+/).length >= 2 && (userId.includes('@lid') || (realPhone && realPhone.length > 12))) {
         try {
             const { getAccountsByPhone } = require('./apiService');
             const userAccounts = await getAccountsByPhone(realPhone, foundName);
             if (userAccounts && userAccounts.length > 0) {
-                const rowPhone = (userAccounts[0].numero || userAccounts[0].Numero || userAccounts[0].whatsapp || userAccounts[0].WhatsApp || '').toString().replace(/\D/g, '');
-                if (rowPhone && rowPhone.length >= 10 && rowPhone.length <= 13) {
-                    realPhone = rowPhone;
-                    console.log(`[LID Resolution by Name/Sheet] @${userId} resuelto a teléfono real ${realPhone} (${foundName})`);
-                    try {
-                        const { pool } = require('./database');
-                        await pool.query(
-                            'UPDATE chats SET customer_phone = ? WHERE chat_id = ?',
-                            [realPhone, userId]
-                        );
-                    } catch (e) { }
+                const candidateTails = new Set();
+                let candidateFullPhone = '';
+                for (const acc of userAccounts) {
+                    const p = (acc.numero || acc.Numero || acc.whatsapp || acc.WhatsApp || '').toString().replace(/\D/g, '');
+                    if (p.length >= 10 && p.length <= 13) {
+                        candidateTails.add(p.slice(-10));
+                        if (!candidateFullPhone) candidateFullPhone = p;
+                    }
+                }
+                if (candidateTails.size === 1 && candidateFullPhone) {
+                    const { pool } = require('./database');
+                    const tail = Array.from(candidateTails)[0];
+                    const [existingLidRows] = await pool.query(
+                        `SELECT chat_id FROM chats WHERE customer_phone LIKE ? AND chat_id LIKE '%@lid' AND chat_id != ? LIMIT 1`,
+                        [`%${tail}`, userId]
+                    );
+                    if (existingLidRows && existingLidRows.length > 0) {
+                        console.warn(`[LID Resolution] ⚠️ Bloqueada colisión por nombre "${foundName}": ${candidateFullPhone} ya pertenece a ${existingLidRows[0].chat_id} (no se asigna a ${userId}).`);
+                    } else {
+                        realPhone = candidateFullPhone;
+                        console.log(`[LID Resolution by Name/Sheet] @${userId} resuelto a teléfono real ${realPhone} (${foundName})`);
+                        try {
+                            await pool.query(
+                                'UPDATE chats SET customer_phone = ? WHERE chat_id = ?',
+                                [realPhone, userId]
+                            );
+                        } catch (e) { }
+                    }
+                } else if (candidateTails.size > 1) {
+                    console.warn(`[LID Resolution] ⚠️ Nombre "${foundName}" coincide con múltiples teléfonos (${candidateTails.size}); omitiendo vinculación automática para ${userId}.`);
                 }
             }
         } catch (e) {
@@ -9179,6 +9209,26 @@ REGLAS:
             if (check.isReceipt) {
                 const receiptCheck = await validatePaymentReceiptFreshnessAndRef(check, userId);
                 if (!receiptCheck.valid) {
+                    if (receiptCheck.reason === 'already_received_same_user') {
+                        await message.reply(
+                            `¡Tranquilo! 😊 Ya recibimos este mismo comprobante (Ref. *${receiptCheck.ref}*) hace un momento y quedó registrado en nuestro sistema. ` +
+                            `Ya avisé a un asesor para verificar que tu renovación/servicio haya quedado aplicado correctamente.`
+                        );
+                        userStates.set(userId, {
+                            ...(userStates.get(userId) || {}),
+                            state: 'waiting_human',
+                            waiting_human_mode: 'advisor',
+                            advisorReason: `Cliente reenvió comprobante reciente (Ref ${receiptCheck.ref}) — verificar aplicación`,
+                            clientWaitingSince: Date.now()
+                        });
+                        try {
+                            const groupChat = await client.getChatById(GROUP_ID);
+                            if (groupChat) {
+                                await groupChat.sendMessage(`🔁 *REENVÍO DE COMPROBANTE RECIENTE* (@${realPhone || userId})\nRef: \`${receiptCheck.ref}\` ($${check.amount || '?'})\n⚠️ El cliente volvió a enviar el mismo comprobante reciente; revisar si su renovación/venta quedó aplicada.`);
+                            }
+                        } catch (_) {}
+                        return;
+                    }
                     const rejectText = receiptCheck.reason === 'duplicate_ref'
                         ? `🤖 Revisé tu comprobante y la referencia *${receiptCheck.ref}* ya fue utilizada anteriormente en nuestro sistema. Por favor envía un comprobante de un pago nuevo para procesar tu solicitud. 😊`
                         : `🤖 Revisé tu comprobante y detecté que tiene fecha del *${receiptCheck.receiptDateISO}* (hace ${receiptCheck.diffDays} días). Para renovaciones o compras actuales solo podemos aceptar comprobantes recientes. Por favor envía el comprobante del pago actual. 😊`;
@@ -9543,9 +9593,6 @@ REGLAS:
 
                                             const allPlatsNames = [...new Set(candidateList.map(acc => (acc.Streaming || acc.Plataforma || "Servicio").toUpperCase()))].join(', ');
                                             
-                                            let promptMsg = `🤖 ¡Hola! He recibido tu comprobante de pago por *$${check.amount.toLocaleString('es-CO')}* COP.\n\n` +
-                                                `Veo que tienes varias cuentas activas en nuestro sistema. Por favor responde únicamente con el número de la opción deseada:\n\n` +
-                                                `1 - Renovar *TODAS* mis cuentas (${allPlatsNames}) ✅\n`;
                                             
                                             candidateList.forEach((acc, idx) => {
                                                 const platName = (acc.Streaming || acc.Plataforma || "Servicio").toUpperCase();
@@ -12981,6 +13028,26 @@ async function handleAwaitingPaymentConfirmation(message, userId, isMedia = fals
                     if (stateData) stateData._lastOcrCheck = check;
                     const receiptCheck = await validatePaymentReceiptFreshnessAndRef(check, userId);
                     if (!receiptCheck.valid) {
+                        if (receiptCheck.reason === 'already_received_same_user') {
+                            await message.reply(
+                                `¡Tranquilo! 😊 Ya recibimos este mismo comprobante (Ref. *${receiptCheck.ref}*) hace un momento y quedó registrado en nuestro sistema. ` +
+                                `Ya avisé a un asesor para verificar que tu renovación/servicio haya quedado aplicado correctamente.`
+                            );
+                            userStates.set(userId, {
+                                ...stateData,
+                                state: 'waiting_human',
+                                waiting_human_mode: 'advisor',
+                                advisorReason: `Cliente reenvió comprobante reciente (Ref ${receiptCheck.ref}) — verificar aplicación`,
+                                clientWaitingSince: Date.now()
+                            });
+                            try {
+                                const groupChat = await client.getChatById(GROUP_ID);
+                                if (groupChat) {
+                                    await groupChat.sendMessage(`🔁 *REENVÍO DE COMPROBANTE RECIENTE* (@${userId.replace(/\D/g, '')})\nRef: \`${receiptCheck.ref}\` ($${check.amount || '?'})\n⚠️ El cliente volvió a enviar el mismo comprobante reciente; revisar si su renovación/venta quedó aplicada.`);
+                                }
+                            } catch (_) {}
+                            return;
+                        }
                         const rejectText = receiptCheck.reason === 'duplicate_ref'
                             ? `🤖 Revisé tu comprobante y la referencia *${receiptCheck.ref}* ya fue utilizada anteriormente en nuestro sistema. Por favor envía un comprobante de un pago nuevo para procesar tu solicitud. 😊`
                             : `🤖 Revisé tu comprobante y detecté que tiene fecha del *${receiptCheck.receiptDateISO}* (hace ${receiptCheck.diffDays} días). Para renovaciones o compras actuales solo podemos aceptar comprobantes recientes. Por favor envía el comprobante del pago actual. 😊`;
