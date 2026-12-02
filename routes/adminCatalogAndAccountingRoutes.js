@@ -908,9 +908,10 @@ app.get('/api/admin/purchase-funnel', async (req, res) => {
 
 app.post('/api/admin/prices/save', async (req, res) => {
     try {
-        const { platform, price, password } = req.body;
+        const { platform, price, password, agentName, notes } = req.body;
         if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
-        await accountingService.savePrice(platform, price);
+        const actor = agentName || req.headers['x-agent-name'] || 'Admin';
+        await accountingService.savePrice(platform, price, actor, notes || null);
 
         // Sincronizar automáticamente con la tienda pública de ventas (platform_plans y platforms)
         try {
@@ -3158,6 +3159,28 @@ app.get('/api/admin/analytics/executive', async (req, res) => {
         res.json(data);
     } catch (e) {
         console.error('[Executive Analytics GET error]:', e);
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.get('/api/admin/accounting/price-history', async (req, res) => {
+    try {
+        const accountingService = require('../accountingService');
+        const history = await accountingService.getPriceHistory(req.query.platform || null, req.query.limit || 100);
+        res.json({ success: true, history });
+    } catch (e) {
+        console.error('[Price History GET error]:', e);
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.post('/api/admin/historical-rescue/commit-all-auto', express.json(), async (req, res) => {
+    try {
+        const rescueService = require('../services/historicalRescueService');
+        const result = await rescueService.commitAllHistoricalBlocksAuto();
+        res.json(result);
+    } catch (e) {
+        console.error('[Historical Rescue POST /commit-all-auto error]:', e);
         res.status(500).json({ success: false, error: e.message });
     }
 });

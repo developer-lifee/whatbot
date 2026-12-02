@@ -159,6 +159,19 @@ async function initAccountingTables() {
     `);
 
     await pool.query(`
+      CREATE TABLE IF NOT EXISTS streaming_price_history (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        platform VARCHAR(100) NOT NULL,
+        old_price DECIMAL(10,2) NULL,
+        new_price DECIMAL(10,2) NOT NULL,
+        changed_by VARCHAR(120) NULL,
+        notes VARCHAR(255) NULL,
+        changed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        INDEX idx_sph_platform (platform, changed_at)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    `);
+
+    await pool.query(`
       CREATE TABLE IF NOT EXISTS streaming_costs (
         id INT AUTO_INCREMENT PRIMARY KEY,
         platform VARCHAR(100) NOT NULL,
@@ -257,13 +270,51 @@ async function getPrices() {
 /**
  * Guarda o actualiza un precio
  */
-async function savePrice(platform, normalPrice) {
+async function savePrice(platform, normalPrice, changedBy = 'Admin', notes = null) {
   await initAccountingTables();
+  const cleanPlat = String(platform || '').trim().toUpperCase();
+  const numericNew = Number(normalPrice || 0);
+  let oldPrice = null;
+  try {
+    const [existing] = await pool.query(
+      'SELECT normal_price FROM streaming_prices WHERE platform = ? LIMIT 1',
+      [cleanPlat]
+    );
+    if (existing && existing.length > 0) {
+      oldPrice = Number(existing[0].normal_price || 0);
+    }
+  } catch (_) {}
+
   await pool.query(
     'INSERT INTO streaming_prices (platform, normal_price) VALUES (?, ?) ON DUPLICATE KEY UPDATE normal_price = ?',
-    [platform.toUpperCase(), normalPrice, normalPrice]
+    [cleanPlat, numericNew, numericNew]
   );
-  return { success: true };
+
+  if (oldPrice === null || Math.abs(oldPrice - numericNew) > 0.01) {
+    await pool.query(
+      'INSERT INTO streaming_price_history (platform, old_price, new_price, changed_by, notes) VALUES (?, ?, ?, ?, ?)',
+      [cleanPlat, oldPrice, numericNew, String(changedBy || 'Admin').slice(0, 120), notes ? String(notes).slice(0, 255) : null]
+    ).catch(e => console.warn('[Price History] Error registrando historial de precio:', e.message));
+  }
+
+  return { success: true, oldPrice, newPrice: numericNew };
+}
+
+async function getPriceHistory(platform = null, limit = 100) {
+  await initAccountingTables();
+  const safeLimit = Math.max(1, Math.min(500, Number(limit) || 100));
+  if (platform && String(platform).trim()) {
+    const [rows] = await pool.query(
+      'SELECT * FROM streaming_price_history WHERE platform = ? ORDER BY changed_at DESC, id DESC LIMIT ?',
+      [String(platform).trim().toUpperCase(), safeLimit]
+    );
+    return rows;
+  }
+  const [rows] = await pool.query(
+    'SELECT * FROM streaming_price_history ORDER BY changed_at DESC, id DESC LIMIT ?',
+    [safeLimit]
+  );
+  return rows;
 }
 
 /**
@@ -1662,6 +1713,7 @@ async function calculateRealCashFlow() {
 module.exports = {
   getPrices,
   savePrice,
+  getPriceHistory,
   getCosts,
   saveCost,
   deleteCost,

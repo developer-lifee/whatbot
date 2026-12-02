@@ -110,6 +110,7 @@ async function ensureHistoricalRescueTables() {
       updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
   `);
+  await pool.query('ALTER TABLE excel_historical_records DROP INDEX unique_cut').catch(() => {});
   rescueTablesReady = true;
 }
 
@@ -512,7 +513,7 @@ async function commitHistoricoBlock({
   for (let i = 0; i < historyRowsToInsert.length; i += chunkSize) {
     const chunk = historyRowsToInsert.slice(i, i + chunkSize);
     await pool.query(
-      `INSERT INTO excel_historical_records
+      `INSERT IGNORE INTO excel_historical_records
        (customer_phone, streaming_platform, account_email, profile_name, profile_pin, fecha_corte, vencimiento, payment_method, amount_paid)
        VALUES ?`,
       [chunk]
@@ -635,10 +636,104 @@ async function rescueAllHistoricalCustomers() {
   };
 }
 
+async function commitAllHistoricalBlocksAuto() {
+  await ensureHistoricalRescueTables();
+  const scan = await scanHistoricoBlocks(false);
+  const blocks = (scan.blocks || []).slice().sort((a, b) => b.blockIndex - a.blockIndex);
+
+  const earlyPrices = {
+    NETFLIX: 10000,
+    'NETFLIX EXTRA': 14000,
+    YOUTUBE: 12000,
+    'YOUTUBE OWNER': 10000,
+    'STAR+': 8000,
+    DISNEY: 9000,
+    HBO: 7000,
+    'HBO PLATINO': 9000,
+    AMAZON: 7000,
+    SPOTIFY: 8000,
+    'SPOTIFY OWNER': 6000,
+    PARAMOUNT: 6000,
+    'CRUNCHY ROLL': 6000,
+    CANVA: 6000,
+    VIX: 6000,
+    IPTV: 8000,
+    'APPLE TV': 7000,
+    'APPLE ONE': 18000,
+    GPT: 16000
+  };
+  const midPrices = {
+    NETFLIX: 12000,
+    'NETFLIX EXTRA': 16000,
+    YOUTUBE: 12000,
+    'YOUTUBE OWNER': 10000,
+    'STAR+': 9000,
+    DISNEY: 12000,
+    HBO: 8000,
+    'HBO PLATINO': 10000,
+    AMAZON: 8000,
+    SPOTIFY: 9000,
+    'SPOTIFY OWNER': 7000,
+    PARAMOUNT: 7000,
+    'CRUNCHY ROLL': 6000,
+    CANVA: 7000,
+    VIX: 6000,
+    IPTV: 9000,
+    GPT: 18000
+  };
+
+  let consolidatedBlocks = 0;
+  let totalInsertedRows = 0;
+  let totalRescuedCustomers = 0;
+  let totalEstimatedIncome = 0;
+
+  for (const b of blocks) {
+    let periodMonth = b.detectedMonth || '';
+    if (b.blockIndex === 21 && periodMonth === '2024-12') {
+      periodMonth = '2024-10';
+    }
+    if (!/^\d{4}-\d{2}$/.test(periodMonth)) continue;
+
+    const platformPrices = {};
+    for (const [plat, base] of Object.entries(b.suggestedPrices || {})) {
+      if (periodMonth <= '2024-06') {
+        platformPrices[plat] = earlyPrices[plat] ?? base;
+      } else if (periodMonth <= '2024-12') {
+        platformPrices[plat] = midPrices[plat] ?? base;
+      } else {
+        platformPrices[plat] = plat === 'YOUTUBE' && periodMonth <= '2025-09' ? 12000 : base;
+      }
+    }
+
+    const res = await commitHistoricoBlock({
+      blockIndex: b.blockIndex,
+      periodMonth,
+      platformPrices,
+      estimatedExpense: b.sumSheetExpense || b.estimatedExpense || 0,
+      notes: 'Consolidación automática histórica por época',
+      includeRowsWithoutPhone: true
+    });
+
+    consolidatedBlocks++;
+    totalInsertedRows += Number(res.insertedHistoryRows || 0);
+    totalRescuedCustomers += Number(res.rescuedCustomers || 0);
+    totalEstimatedIncome += Number(res.estimatedIncome || 0);
+  }
+
+  return {
+    success: true,
+    consolidatedBlocks,
+    totalInsertedRows,
+    totalRescuedCustomers,
+    totalEstimatedIncome
+  };
+}
+
 module.exports = {
   ensureHistoricalRescueTables,
   scanHistoricoBlocks,
   commitHistoricoBlock,
+  commitAllHistoricalBlocksAuto,
   rescueAllHistoricalCustomers,
   extractAllHistoricalPhoneProfiles
 };
