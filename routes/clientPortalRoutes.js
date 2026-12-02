@@ -113,11 +113,15 @@ async function loadFormattedClientAccounts(cleanPhone, isDemo) {
             if (matchedGuest) guestPhone = matchedGuest.guest_phone;
         }
 
+        const { extractIptvAccessUrl } = require('../aiService');
+        const accessUrl = extractIptvAccessUrl(acc, acc.Streaming || "");
+
         return {
             id: acc.id || acc._rowNumber,
             platform: (acc.Streaming || "").toUpperCase(),
             email: acc.correo || "",
             password: acc["contraseña"] || acc.contraseña || acc.clave || acc.Password || acc.password || "",
+            accessUrl,
             profile: pin ? `${perfil} (PIN: ${pin})` : perfil,
             rawProfile: rawPerfil,
             vencimiento: vencFormatted,

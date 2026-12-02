@@ -1630,10 +1630,11 @@ async function approveBoldOrder(orderId) {
 
             const labelPin = (res.name || "").toLowerCase().includes('spotify') ? "DIRECCIÓN/LINK" : "PIN";
             const pinLine = res.pin ? `📌 ${labelPin}: \`${res.pin}\`\n` : "";
+            const urlLine = masked.accessUrl ? `🌐 Link/Servidor: ${masked.accessUrl}\n` : "";
             const vencStr = res.vencimiento || "";
             const vencLine = vencStr ? `📅 Vence: *${vencStr}*\n` : "";
 
-            credentialsMsg += `📺 *${masked.streamingName}*\n📧 Usuario: \`${masked.correo}\`\n🔑 Contraseña: \`${masked.clave}\`\n${pinLine}${vencLine}\n`;
+            credentialsMsg += `📺 *${masked.streamingName}*\n📧 Usuario: \`${masked.correo}\`\n🔑 Contraseña: \`${masked.clave}\`\n${urlLine}${pinLine}${vencLine}\n`;
         }
     });
 
@@ -8319,12 +8320,15 @@ REGLAS:
                 }
 
                 if (targetRow) {
+                    const { extractIptvAccessUrl } = require('./aiService');
                     const finalPlat = (targetRow.Streaming || targetRow.Plataforma || targetPlat || 'Servicio').toUpperCase();
                     const accountEmail = (targetRow.correo || targetRow.Correo || targetRow['E-mail'] || '').toString().trim();
                     const accountPass = (targetRow.contraseña || targetRow.Contraseña || targetRow.clave || targetRow.Clave || targetRow.password || targetRow.Password || '').toString().trim();
                     const accountPin = (targetRow['pin perfil'] || targetRow.pin || targetRow.PIN || targetRow.Pin || '').toString().trim();
                     const accountVenc = (targetRow.vencimiento || targetRow.Vencimiento || '').toString().trim();
+                    const accessUrl = extractIptvAccessUrl(targetRow, finalPlat);
 
+                    const urlLine = accessUrl ? `\n🌐 *Link/Servidor:* ${accessUrl}` : '';
                     const pinLine = accountPin ? `\n📌 *PIN:* \`${accountPin}\`` : '';
                     const vencStr = accountVenc ? `\n📅 *Vence:* ${accountVenc}` : '';
 
@@ -8336,7 +8340,7 @@ REGLAS:
                         const credMsg = `🤖 ¡Hola! Un asesor de nuestro equipo te envía las credenciales de acceso de *${finalPlat}*:\n\n` +
                             `📺 *Plataforma:* ${finalPlat}\n` +
                             `📧 *Usuario:* \`${accountEmail}\`\n` +
-                            `🔑 *Contraseña:* \`${accountPass}\`${pinLine}${vencStr}\n\n` +
+                            `🔑 *Contraseña:* \`${accountPass}\`${urlLine}${pinLine}${vencStr}\n\n` +
                             `¡Que disfrutes tu servicio! 😊`;
                         try {
                             await client.sendMessage(targetJid, credMsg);
@@ -8365,7 +8369,7 @@ REGLAS:
                                     const credMsg = `🤖 ¡Hola! Un asesor de nuestro equipo te envía las credenciales de acceso de *${finalPlat}*:\n\n` +
                                         `📺 *Plataforma:* ${finalPlat}\n` +
                                         `📧 *Usuario:* \`${accountEmail}\`\n` +
-                                        `🔑 *Contraseña:* \`${accountPass}\`${pinLine}${vencStr}\n\n` +
+                                        `🔑 *Contraseña:* \`${accountPass}\`${urlLine}${pinLine}${vencStr}\n\n` +
                                         `¡Que disfrutes tu servicio! 😊`;
                                     try {
                                         await client.sendMessage(targetJid, credMsg);
@@ -8396,7 +8400,7 @@ REGLAS:
                         let detailsMsg = `✅ Credenciales de *${finalPlat}* localizadas:\n\n` +
                             `📧 *Correo:* \`${accountEmail}\`\n` +
                             `🔑 *Contraseña:* \`${accountPass}\`` +
-                            `${pinLine}${vencStr}`;
+                            `${urlLine}${pinLine}${vencStr}`;
 
                         if (allProfileRows.length > 1) {
                             detailsMsg += `\n\n👥 *Perfiles asignados (${allProfileRows.length}):*`;
@@ -8599,9 +8603,11 @@ REGLAS:
                                 const pin = row['pin perfil'] || row['pin'] || 'Sin PIN';
                                 msgToSend = `📍 *PIN / INVITACIÓN DE PERFIL ${streamingName}*\n\n${pin}`;
                             } else if (isCredentialsRequest || msgToSend.toLowerCase().includes('credenciales') || msgToSend.trim().length <= 5) {
+                                const { extractIptvAccessUrl } = require('./aiService');
                                 const streamingName = (row.Streaming || 'Streaming').toUpperCase();
                                 const pin = row['pin perfil'] || row['pin'] || '';
-                                msgToSend = `🔐 *CREDENCIALES ${streamingName}*\n\n📧 Correo: ${row.correo}\n🔒 Clave: ${row.contraseña}${pin ? `\n🔢 PIN: ${pin}` : ''}`;
+                                const iptvUrl = extractIptvAccessUrl(row, streamingName);
+                                msgToSend = `🔐 *CREDENCIALES ${streamingName}*\n\n📧 Correo: ${row.correo}\n🔒 Clave: ${row.contraseña}${iptvUrl ? `\n🌐 Link/Servidor: ${iptvUrl}` : ''}${pin ? `\n🔢 PIN: ${pin}` : ''}`;
                             }
 
                             recipients.push({
