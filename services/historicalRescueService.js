@@ -158,6 +158,7 @@ function mapBlockColumns(hdr, startCol, endCol) {
     whatsapp: -1,
     numero: -1,
     correo: -1,
+    customer_mail: -1,
     contrasena: -1,
     vencimiento: -1,
     metodo_pago: -1,
@@ -181,6 +182,7 @@ function mapBlockColumns(hdr, startCol, endCol) {
     else if ((t === 'apellido' || t === 'apellidos') && cols.apellido === -1) cols.apellido = c;
     else if (t === 'whatsapp' && cols.whatsapp === -1) cols.whatsapp = c;
     else if ((t.includes('numero') || t.includes('número') || t === 'contacto' || t.includes('tel')) && cols.numero === -1) cols.numero = c;
+    else if (t.includes('customer') && (t.includes('mail') || t.includes('correo')) && cols.customer_mail === -1) cols.customer_mail = c;
     else if (t.includes('correo') && !t.includes('customer') && cols.correo === -1) cols.correo = c;
     else if ((t.includes('contraseña') || t.includes('contrasena') || t === 'clave') && cols.contrasena === -1) cols.contrasena = c;
     else if (t.includes('vencimiento') && cols.vencimiento === -1) cols.vencimiento = c;
@@ -286,6 +288,17 @@ function extractBlockFooterSummary(matrix, block) {
   };
 }
 
+function isValidCustomerEmail(val) {
+  const str = String(val || '').trim();
+  return Boolean(str && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(str));
+}
+
+function shouldPreferCustomerMail(streaming) {
+  const plat = String(streaming || '').toUpperCase();
+  return ['NETFLIX EXTRA', 'EXTRA', 'PERSONAL', 'PROPIA', 'SPOTIFY', 'YOUTUBE', 'MICROSOFT', 'CANVA', 'APPLE', 'DUOLINGO']
+    .some(keyword => plat.includes(keyword));
+}
+
 function parseBlockRows(matrix, block) {
   const hdr = matrix[0] || [];
   const cols = mapBlockColumns(hdr, block.startCol, block.endCol);
@@ -317,7 +330,12 @@ function parseBlockRows(matrix, block) {
     const whatsapp = cols.whatsapp !== -1 ? String(row[cols.whatsapp] || '').trim() : '';
     const rawNumero = cols.numero !== -1 ? row[cols.numero] : '';
     const phone = normalizePhone(rawNumero) || normalizePhone(whatsapp) || normalizePhone(nombre);
-    const correo = cols.correo !== -1 ? String(row[cols.correo] || '').trim() : '';
+    const masterCorreo = cols.correo !== -1 ? String(row[cols.correo] || '').trim() : '';
+    const customerMail = cols.customer_mail !== -1 ? String(row[cols.customer_mail] || '').trim() : '';
+    const validCustomerMail = isValidCustomerEmail(customerMail) ? customerMail : '';
+    const correo = (shouldPreferCustomerMail(streaming) && validCustomerMail)
+      ? validCustomerMail
+      : (masterCorreo || validCustomerMail || '');
     const vencimiento = cols.vencimiento !== -1 ? parseExcelDateValue(row[cols.vencimiento]) : null;
     const deben = cols.deben !== -1 ? parseExcelDateValue(row[cols.deben]) : null;
     const fecha = cols.fecha !== -1 ? parseExcelDateValue(row[cols.fecha]) : null;
@@ -345,6 +363,7 @@ function parseBlockRows(matrix, block) {
       phone,
       rawPhone: String(rawNumero || '').trim(),
       correo,
+      customerMail,
       vencimiento: vencimiento || deben || '',
       deben: deben || '',
       metodoPago,

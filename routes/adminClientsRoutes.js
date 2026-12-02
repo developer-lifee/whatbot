@@ -1139,7 +1139,13 @@ app.post('/api/admin/client/cut-service', express.json(), async (req, res) => {
                 const { pool } = require('../database');
                 const prevPhone = (phone || targetData.numero || targetData.Numero || targetData.whatsapp || '').toString().replace(/\D/g, '');
                 const prevStreaming = streaming || targetData.Streaming || targetData.Plataforma || '';
-                const prevEmail = email || targetData.correo || targetData.Correo || '';
+                const rawCustomerMail = String(targetData['customer mail'] || targetData.customer_mail || '').trim();
+                const isValidCustMail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawCustomerMail);
+                const preferCustMail = /(NETFLIX EXTRA|EXTRA|PERSONAL|PROPIA|SPOTIFY|YOUTUBE|MICROSOFT|CANVA|APPLE|DUOLINGO)/i.test(prevStreaming);
+                const masterEmail = email || targetData.correo || targetData.Correo || '';
+                const prevEmail = (preferCustMail && isValidCustMail)
+                    ? rawCustomerMail
+                    : (masterEmail || (isValidCustMail ? rawCustomerMail : ''));
                 const prevProfile = `${targetData.Nombre || ''} ${targetData.Apellido || ''}`.trim();
                 const prevPin = targetData["pin perfil"] || targetData.pin || targetData.pin_perfil || '';
                 const prevVenc = targetData.deben || targetData.vencimiento || null;
