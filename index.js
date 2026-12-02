@@ -9025,9 +9025,9 @@ REGLAS:
     }
 
     // --- GENERAL CODE INTERCEPTOR (Netflix, Disney+, Max, Amazon, GPT, Apple, etc.) ---
-    async function tryHandleVerificationCodeRequest(rawInputText, hasVisualMedia = false) {
+    async function tryHandleVerificationCodeRequest(rawInputText, hasVisualMedia = false, isCodeScreenFromImage = false) {
         const lowerBody = String(rawInputText || '').trim().toLowerCase();
-        if (!lowerBody) return false;
+        if (!lowerBody && !isCodeScreenFromImage) return false;
 
         const wantsCodeKeywords = [
             'código', 'codigo', 'codigoo', 'codigooo', 'actualizar hogar', 'mi codigo', 'mi código',
@@ -9052,9 +9052,11 @@ REGLAS:
         ];
         const isRecentPaymentState = currentStateData && paymentConfirmationStatesList.includes(currentStateData.state) && (!currentStateData.timestamp || (Date.now() - currentStateData.timestamp < 4 * 3600 * 1000));
         const hasPaymentWord = lowerBody.includes('qr') || lowerBody.includes('barras') || lowerBody.includes('pago') || lowerBody.includes('comprobante') || lowerBody.includes('recibo') || lowerBody.includes('abono') || lowerBody.includes('transferencia');
-        const hasExplicitCodeKeyword = wantsCodeKeywords.some(kw => lowerBody.includes(kw)) || /\b(c[oó]dig[oó]+|code)\b/i.test(lowerBody) || /clau(de)?\s*code/i.test(lowerBody);
-        const isPaymentOrReceipt = (isRecentPaymentState && (hasPaymentWord || !hasExplicitCodeKeyword)) || (hasVisualMedia && hasPaymentWord);
-        let hasCodeKeyword = hasExplicitCodeKeyword && !isPaymentOrReceipt;
+        const isPurchaseOrPriceQuery = /\b(comprar|precio|valor|cu[aá]nto\s+cuesta|cotizar|renovar)\b/i.test(lowerBody);
+        const hasAccessRequestKeyword = !isPurchaseOrPriceQuery && (lowerBody.includes('necesito acceso') || lowerBody.includes('dame acceso') || /\bacceso\b/i.test(lowerBody));
+        const hasExplicitCodeKeyword = wantsCodeKeywords.some(kw => lowerBody.includes(kw)) || hasAccessRequestKeyword || /\b(c[oó]dig[oó]+|code)\b/i.test(lowerBody) || /clau(de)?\s*code/i.test(lowerBody);
+        const isPaymentOrReceipt = (isRecentPaymentState && (hasPaymentWord || (!hasExplicitCodeKeyword && !isCodeScreenFromImage))) || (hasVisualMedia && hasPaymentWord);
+        let hasCodeKeyword = (hasExplicitCodeKeyword || isCodeScreenFromImage) && !isPaymentOrReceipt;
         const { isCodeFailureReport } = require('./totpService');
         const isGenericAckOnly = /^(ya|listo)[\s?!.]*$/i.test(lowerBody.trim());
         const isCodeFollowUpMsg = isCodeFailureReport(lowerBody) || /^(ya\s*(lo\s*)?(envi[eé]|ped[ií]|solicit[eé]|mand[eé])|ya|listo|no\s*(me\s*)?llega|no\s+lo\s+tengo|a[uú]n\s+no|todav[ií]a\s+no)[\s?!.]*$/i.test(lowerBody.trim()) || (lowerBody.split(/\s+/).length <= 6 && (lowerBody.includes('ya lo envie') || lowerBody.includes('ya lo envié') || lowerBody.includes('ya lo pedi') || lowerBody.includes('ya lo pedí') || lowerBody.includes('no lo tengo') || lowerBody.includes('no me llega')));
@@ -9295,10 +9297,13 @@ REGLAS:
                     inferredPlatform: validChecks.map(c => c.inferredPlatform).find(Boolean) || validChecks[0].inferredPlatform || null
                 };
             }
-            console.log(`[PAYMENT INTERCEPTOR DEBUG] Result check: isReceipt=${check.isReceipt}, amount=${check.amount}, bank=${check.bank}, platform=${check.inferredPlatform}, receipts=${Array.isArray(check.receipts) ? check.receipts.length : 1}`);
+            const hasCodeScreenImage = checks.some(c => c && c.isCodeScreen === true);
+            const codeScreenPlatform = checks.map(c => c && c.inferredPlatform).find(Boolean) || check.inferredPlatform || '';
+            console.log(`[PAYMENT INTERCEPTOR DEBUG] Result check: isReceipt=${check.isReceipt}, isCodeScreen=${hasCodeScreenImage}, amount=${check.amount}, bank=${check.bank}, platform=${check.inferredPlatform}, receipts=${Array.isArray(check.receipts) ? check.receipts.length : 1}`);
 
-            if (!check.isReceipt && cleanBody) {
-                if (await tryHandleVerificationCodeRequest(cleanBody, true)) {
+            if (!check.isReceipt && (cleanBody || hasCodeScreenImage)) {
+                const codeInputText = [cleanBody, codeScreenPlatform].filter(Boolean).join(' ').trim();
+                if (await tryHandleVerificationCodeRequest(codeInputText, true, hasCodeScreenImage)) {
                     return;
                 }
             }
@@ -10176,9 +10181,11 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
         }
 
         // --- INTERCEPTOR DE TEXTO PARA PAGOS (Sin media) ---
-        // Si el usuario dice algo como "ya pagué" o "aquí el soporte" sin la imagen aún
-        const checkText = await isPaymentReceipt(combinedBody, `Contexto: El usuario está enviando un mensaje de texto. Evalúa si confirma un pago.`);
-        if (checkText.isReceipt) {
+        // Si el usuario dice algo como "ya pagué" o "aquí el soporte" sin la imagen aún (nunca pasar texto plano a isPaymentReceipt)
+        const textLowerForPayment = String(combinedBody || '').trim().toLowerCase();
+        const isExplicitTextPaymentClaim = /\b(ya\s*(te\s*)?(pagu[eé]|transfer[ií]|consign[eé]|envi[eé]\s*(el\s*)?(pago|comprobante|soporte))|acabo\s+de\s+(pagar|transferir|consignar)|ah[ií]\s+(va|est[aá])\s+(el\s+)?(comprobante|soporte|pago)|pago\s+(realizado|hecho|listo))\b/i.test(textLowerForPayment);
+        const isAccessOrCodeIntent = /\b(c[oó]digo|code|acceso|verificaci[oó]n|iniciar\s+sesi[oó]n)\b/i.test(textLowerForPayment);
+        if (isExplicitTextPaymentClaim && !isAccessOrCodeIntent) {
             console.log(`[PAYMENT INTERCEPTOR] 📝 Texto de pago detectado para @${userId}`);
 
             let replyText = "🤖 ¡Entendido! Quedo a la espera de la imagen de tu comprobante para que un asesor pueda validarlo rápidamente. 😊";
@@ -10191,7 +10198,7 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
             }
 
             await message.reply(replyText);
-            userStates.set(userId, { ...state, state: 'awaiting_payment_confirmation' });
+            userStates.set(userId, { ...(state || {}), state: 'awaiting_payment_confirmation', timestamp: Date.now() });
             return;
         }
     }
