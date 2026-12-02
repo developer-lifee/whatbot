@@ -194,6 +194,98 @@ function mapBlockColumns(hdr, startCol, endCol) {
   return cols;
 }
 
+function parseCopAmount(raw) {
+  if (raw === undefined || raw === null || raw === '') return null;
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) ? raw : null;
+  }
+  const str = String(raw).trim();
+  if (!str) return null;
+  const cleaned = str.replace(/[^\d.,-]/g, '');
+  if (!cleaned) return null;
+  let normalized = cleaned;
+  if (/^\-?\d{1,3}(\.\d{3})+(,\d+)?$/.test(normalized)) {
+    normalized = normalized.replace(/\./g, '').replace(',', '.');
+  } else if (/^\-?\d{1,3}(,\d{3})+(\.\d+)?$/.test(normalized)) {
+    normalized = normalized.replace(/,/g, '');
+  } else {
+    normalized = normalized.replace(/,/g, '.');
+  }
+  const n = Number(normalized);
+  return Number.isFinite(n) ? n : null;
+}
+
+/**
+ * Busca tablas resumen al final (o al costado) de cada bloque mensual del Excel histórico
+ * con etiquetas tipo "Ingresos", "Total Ingresos", "Egresos", "Gastos", "Ganancia" / "Utilidad".
+ */
+function extractBlockFooterSummary(matrix, block) {
+  let income = 0;
+  let expense = 0;
+  let profit = 0;
+  const matchedLabels = [];
+
+  const isPlausibleTotal = (val, minVal) => Number.isFinite(val) && val >= minVal && val <= 200000000;
+
+  const findNearbyAmount = (r, c, minVal) => {
+    const row = matrix[r] || [];
+    for (let dc = 1; dc <= 3 && c + dc <= block.endCol; dc++) {
+      const amt = parseCopAmount(row[c + dc]);
+      if (isPlausibleTotal(amt, minVal)) return Math.round(amt);
+    }
+    if (r + 1 < matrix.length) {
+      const nextRow = matrix[r + 1] || [];
+      const amtBelow = parseCopAmount(nextRow[c]);
+      if (isPlausibleTotal(amtBelow, minVal)) return Math.round(amtBelow);
+    }
+    return 0;
+  };
+
+  for (let r = 1; r < matrix.length; r++) {
+    const row = matrix[r];
+    if (!row) continue;
+
+    for (let c = block.startCol; c <= block.endCol; c++) {
+      const rawCell = row[c];
+      if (typeof rawCell !== 'string') continue;
+      const label = rawCell.trim().toLowerCase().replace(/[:\s]+/g, ' ').trim();
+      if (!label || label.length > 42) continue;
+
+      if (/^(total\s*)?(ingresos?|ventas)(\s*(mensual(es)?|totales?|mes))?$/.test(label)) {
+        const amt = findNearbyAmount(r, c, 300000);
+        if (amt > income) {
+          income = amt;
+          matchedLabels.push(`ingresos(f${r + 1}:${amt})`);
+        }
+      } else if (/^(total\s*)?(egresos?|gastos?|costos?)(\s*(mensual(es)?|totales?|mes))?$/.test(label)) {
+        const amt = findNearbyAmount(r, c, 100000);
+        if (amt > expense) {
+          expense = amt;
+          matchedLabels.push(`egresos(f${r + 1}:${amt})`);
+        }
+      } else if (/^(total\s*)?(ganancias?|utilidad(es)?|neto)(\s*(mensual(es)?|neta|total|mes))?$/.test(label)) {
+        const amt = findNearbyAmount(r, c, 50000);
+        if (amt > profit) {
+          profit = amt;
+          matchedLabels.push(`ganancia(f${r + 1}:${amt})`);
+        }
+      }
+    }
+  }
+
+  if (income > 0 && expense === 0 && profit > 0 && profit < income) {
+    expense = income - profit;
+  }
+
+  return {
+    hasFooterSummary: income > 0 || expense > 0,
+    income,
+    expense,
+    profit,
+    matchedLabels
+  };
+}
+
 function parseBlockRows(matrix, block) {
   const hdr = matrix[0] || [];
   const cols = mapBlockColumns(hdr, block.startCol, block.endCol);
@@ -271,7 +363,8 @@ function parseBlockRows(matrix, block) {
     }
   }
 
-  return { cols, parsedRows, detectedMonth };
+  const footerSummary = extractBlockFooterSummary(matrix, block);
+  return { cols, parsedRows, detectedMonth, footerSummary };
 }
 
 async function getBaselinePriceMap() {
@@ -337,7 +430,7 @@ async function scanHistoricoBlocks(forceRefresh = false) {
   let totalHistoricalRows = 0;
 
   for (const b of rawBlocks) {
-    const { cols, parsedRows, detectedMonth } = parseBlockRows(matrix, b);
+    const { cols, parsedRows, detectedMonth, footerSummary } = parseBlockRows(matrix, b);
     if (parsedRows.length === 0) continue;
 
     const platformCounts = {};
@@ -394,6 +487,20 @@ async function scanHistoricoBlocks(forceRefresh = false) {
     if (snap) status = 'committed';
     else if (!detectedMonth || blockPhones.size === 0) status = 'needs_review';
 
+    const realIncome = footerSummary.income > 0
+      ? footerSummary.income
+      : (Math.round(sumSheetIncome) > 0 ? Math.round(sumSheetIncome) : Math.round(estimatedIncome));
+    const incomeSource = footerSummary.income > 0
+      ? 'footer_table'
+      : (Math.round(sumSheetIncome) > 0 ? 'sheet_column' : 'estimated_prices');
+
+    const realExpense = footerSummary.expense > 0
+      ? footerSummary.expense
+      : Math.round(sumSheetExpense);
+    const expenseSource = footerSummary.expense > 0
+      ? 'footer_table'
+      : (Math.round(sumSheetExpense) > 0 ? 'sheet_column' : 'none');
+
     totalHistoricalRows += parsedRows.length;
     blocks.push({
       blockIndex: b.blockIndex,
@@ -405,10 +512,16 @@ async function scanHistoricoBlocks(forceRefresh = false) {
       rowsWithoutPhone,
       hasSheetIncomeCol: cols.ingreso_mensual !== -1,
       hasSheetExpenseCol: cols.egresos_mensual !== -1,
+      hasFooterSummary: footerSummary.hasFooterSummary,
+      footerIncome: footerSummary.income,
+      footerExpense: footerSummary.expense,
+      footerProfit: footerSummary.profit,
+      incomeSource,
+      expenseSource,
       sumSheetIncome: Math.round(sumSheetIncome),
       sumSheetExpense: Math.round(sumSheetExpense),
-      estimatedIncome: snap ? Number(snap.estimated_income) : Math.round(estimatedIncome),
-      estimatedExpense: snap ? Number(snap.estimated_expense) : Math.round(sumSheetExpense),
+      estimatedIncome: snap ? Number(snap.estimated_income) : realIncome,
+      estimatedExpense: snap ? Number(snap.estimated_expense) : realExpense,
       platformCounts,
       suggestedPrices: parsedSnapPrices || suggestedPrices,
       notes: snap?.notes || '',
@@ -437,7 +550,9 @@ async function commitHistoricoBlock({
   platformPrices = {},
   estimatedExpense = null,
   notes = '',
-  includeRowsWithoutPhone = true
+  includeRowsWithoutPhone = true,
+  useRealSheetTotals = true,
+  syncCashFlow = true
 }) {
   await ensureHistoricalRescueTables();
   const cleanMonth = String(periodMonth || '').trim();
@@ -452,17 +567,19 @@ async function commitHistoricoBlock({
     throw new Error(`Bloque #${blockIndex} no encontrado en historico.`);
   }
 
-  const { parsedRows } = parseBlockRows(matrix, block);
+  const { parsedRows, footerSummary } = parseBlockRows(matrix, block);
   const basePrices = await getBaselinePriceMap();
 
   const platformCounts = {};
   const customerBatch = new Map();
   const historyRowsToInsert = [];
   let rowsWithoutPhone = 0;
+  let sumSheetIncome = 0;
   let sumSheetExpense = 0;
 
   for (const r of parsedRows) {
     platformCounts[r.streaming] = (platformCounts[r.streaming] || 0) + 1;
+    if (r.sheetIncome) sumSheetIncome += r.sheetIncome;
     if (r.sheetExpense) sumSheetExpense += r.sheetExpense;
 
     if (r.phone) {
@@ -529,10 +646,34 @@ async function commitHistoricoBlock({
     totalEstimatedIncome += p * count;
   }
 
-  const finalExpense = estimatedExpense !== null && estimatedExpense !== '' && Number.isFinite(Number(estimatedExpense))
-    ? Number(estimatedExpense)
-    : Math.round(sumSheetExpense);
-  const finalProfit = Math.round(totalEstimatedIncome - finalExpense);
+  let incomeSource = 'estimated_prices';
+  let finalIncome = Math.round(totalEstimatedIncome);
+  if (useRealSheetTotals && footerSummary.income > 0) {
+    finalIncome = footerSummary.income;
+    incomeSource = 'footer_table';
+  } else if (useRealSheetTotals && Math.round(sumSheetIncome) > 0) {
+    finalIncome = Math.round(sumSheetIncome);
+    incomeSource = 'sheet_column';
+  }
+
+  let expenseSource = 'none';
+  let finalExpense = 0;
+  if (estimatedExpense !== null && estimatedExpense !== '' && Number.isFinite(Number(estimatedExpense)) && Number(estimatedExpense) > 0) {
+    finalExpense = Math.round(Number(estimatedExpense));
+    expenseSource = footerSummary.expense > 0 ? 'footer_table' : (Math.round(sumSheetExpense) > 0 ? 'sheet_column' : 'estimated_ratio');
+  } else if (footerSummary.expense > 0) {
+    finalExpense = footerSummary.expense;
+    expenseSource = 'footer_table';
+  } else if (Math.round(sumSheetExpense) > 0) {
+    finalExpense = Math.round(sumSheetExpense);
+    expenseSource = 'sheet_column';
+  }
+
+  const finalProfit = Math.round(finalIncome - finalExpense);
+  const fullNotes = [
+    String(notes || '').trim(),
+    `Fuente ingresos: ${incomeSource} | Fuente egresos: ${expenseSource}`
+  ].filter(Boolean).join(' · ');
 
   await pool.query(
     `INSERT INTO monthly_accounting_snapshots
@@ -557,23 +698,63 @@ async function commitHistoricoBlock({
       parsedRows.length,
       customerBatch.size,
       rowsWithoutPhone,
-      Math.round(totalEstimatedIncome),
+      finalIncome,
       finalExpense,
       finalProfit,
       JSON.stringify(platformCounts),
       JSON.stringify(resolvedPrices),
-      String(notes || '').trim() || null
+      fullNotes || null
     ]
   );
+
+  // Sincronizar con cash_flow_entries solo si el mes NO tiene movimientos en vivo (no pisa contabilidad actual)
+  let cashFlowSynced = false;
+  if (syncCashFlow !== false) {
+    try {
+      const [[liveRow]] = await pool.query(
+        `SELECT COUNT(*) AS cnt
+         FROM cash_flow_entries
+         WHERE DATE_FORMAT(entry_date, '%Y-%m') = ?
+           AND (platform IS NULL OR platform != 'HISTORICO_EXCEL')`,
+        [cleanMonth]
+      );
+      if (Number(liveRow?.cnt || 0) === 0) {
+        await pool.query(
+          `DELETE FROM cash_flow_entries
+           WHERE DATE_FORMAT(entry_date, '%Y-%m') = ? AND platform = 'HISTORICO_EXCEL'`,
+          [cleanMonth]
+        );
+        const entryDate = `${cleanMonth}-01`;
+        if (finalIncome > 0) {
+          await pool.query(
+            `INSERT INTO cash_flow_entries (type, platform, amount, description, entry_date, is_automated)
+             VALUES ('income', 'HISTORICO_EXCEL', ?, ?, ?, 1)`,
+            [finalIncome, `Ingresos consolidados histórico Excel (${cleanMonth}) [${incomeSource}]`, entryDate]
+          );
+        }
+        if (finalExpense > 0) {
+          await pool.query(
+            `INSERT INTO cash_flow_entries (type, platform, amount, description, entry_date, is_automated)
+             VALUES ('expense', 'HISTORICO_EXCEL', ?, ?, ?, 1)`,
+            [finalExpense, `Egresos consolidados histórico Excel (${cleanMonth}) [${expenseSource}]`, entryDate]
+          );
+        }
+        cashFlowSynced = finalIncome > 0 || finalExpense > 0;
+      }
+    } catch (_) {}
+  }
 
   return {
     success: true,
     periodMonth: cleanMonth,
     insertedHistoryRows: historyRowsToInsert.length,
     rescuedCustomers,
-    estimatedIncome: Math.round(totalEstimatedIncome),
+    estimatedIncome: finalIncome,
     estimatedExpense: finalExpense,
-    estimatedProfit: finalProfit
+    estimatedProfit: finalProfit,
+    incomeSource,
+    expenseSource,
+    cashFlowSynced
   };
 }
 
@@ -682,10 +863,28 @@ async function commitAllHistoricalBlocksAuto() {
     GPT: 18000
   };
 
+  // Calcular ratio promedio real de egresos/ingresos desde los bloques que SÍ tienen datos reales en Excel
+  let sumRealInc = 0;
+  let sumRealExp = 0;
+  for (const b of blocks) {
+    const inc = b.footerIncome > 0 ? b.footerIncome : (b.sumSheetIncome || 0);
+    const exp = b.footerExpense > 0 ? b.footerExpense : (b.sumSheetExpense || 0);
+    if (inc > 0 && exp > 0) {
+      sumRealInc += inc;
+      sumRealExp += exp;
+    }
+  }
+  const realExpenseRatio = sumRealInc > 0 ? Math.min(0.85, Math.max(0.25, sumRealExp / sumRealInc)) : 0.5;
+
   let consolidatedBlocks = 0;
+  let blocksWithRealFooter = 0;
+  let blocksWithRealColumns = 0;
+  let blocksWithEstimatedPrices = 0;
+  let cashFlowMonthsSynced = 0;
   let totalInsertedRows = 0;
   let totalRescuedCustomers = 0;
   let totalEstimatedIncome = 0;
+  let totalEstimatedExpense = 0;
 
   for (const b of blocks) {
     let periodMonth = b.detectedMonth || '';
@@ -695,37 +894,63 @@ async function commitAllHistoricalBlocksAuto() {
     if (!/^\d{4}-\d{2}$/.test(periodMonth)) continue;
 
     const platformPrices = {};
+    let estIncomeFallback = 0;
     for (const [plat, base] of Object.entries(b.suggestedPrices || {})) {
+      let resolved = base;
       if (periodMonth <= '2024-06') {
-        platformPrices[plat] = earlyPrices[plat] ?? base;
+        resolved = earlyPrices[plat] ?? base;
       } else if (periodMonth <= '2024-12') {
-        platformPrices[plat] = midPrices[plat] ?? base;
+        resolved = midPrices[plat] ?? base;
       } else {
-        platformPrices[plat] = plat === 'YOUTUBE' && periodMonth <= '2025-09' ? 12000 : base;
+        resolved = plat === 'YOUTUBE' && periodMonth <= '2025-09' ? 12000 : base;
       }
+      platformPrices[plat] = resolved;
+      estIncomeFallback += Number(resolved || 0) * Number(b.platformCounts?.[plat] || 0);
     }
+
+    const hasRealInc = b.footerIncome > 0 || b.sumSheetIncome > 0;
+    const realIncVal = b.footerIncome > 0 ? b.footerIncome : b.sumSheetIncome;
+    const realExpVal = b.footerExpense > 0
+      ? b.footerExpense
+      : (b.sumSheetExpense > 0 ? b.sumSheetExpense : Math.round((hasRealInc ? realIncVal : estIncomeFallback) * realExpenseRatio));
 
     const res = await commitHistoricoBlock({
       blockIndex: b.blockIndex,
       periodMonth,
       platformPrices,
-      estimatedExpense: b.sumSheetExpense || b.estimatedExpense || 0,
-      notes: 'Consolidación automática histórica por época',
-      includeRowsWithoutPhone: true
+      estimatedExpense: realExpVal,
+      notes: hasRealInc
+        ? 'Consolidación histórica con totales reales de Excel'
+        : 'Consolidación automática histórica por época y ratio real',
+      includeRowsWithoutPhone: true,
+      useRealSheetTotals: true,
+      syncCashFlow: true
     });
 
     consolidatedBlocks++;
+    if (res.incomeSource === 'footer_table') blocksWithRealFooter++;
+    else if (res.incomeSource === 'sheet_column') blocksWithRealColumns++;
+    else blocksWithEstimatedPrices++;
+    if (res.cashFlowSynced) cashFlowMonthsSynced++;
+
     totalInsertedRows += Number(res.insertedHistoryRows || 0);
     totalRescuedCustomers += Number(res.rescuedCustomers || 0);
     totalEstimatedIncome += Number(res.estimatedIncome || 0);
+    totalEstimatedExpense += Number(res.estimatedExpense || 0);
   }
 
   return {
     success: true,
     consolidatedBlocks,
+    blocksWithRealFooter,
+    blocksWithRealColumns,
+    blocksWithEstimatedPrices,
+    cashFlowMonthsSynced,
+    realExpenseRatio: Math.round(realExpenseRatio * 1000) / 10,
     totalInsertedRows,
     totalRescuedCustomers,
-    totalEstimatedIncome
+    totalEstimatedIncome,
+    totalEstimatedExpense
   };
 }
 
