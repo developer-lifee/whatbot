@@ -3145,6 +3145,22 @@ app.post('/api/admin/winback/outcome', express.json(), async (req, res) => {
         res.status(400).json({ success: false, error: e.message });
     }
 });
+
+// ============================================================================
+// ANALÍTICA INTELIGENTE SOBRE MARIADB (MRR, Rentabilidad Real, Equipo y Mora)
+// ============================================================================
+
+app.get('/api/admin/analytics/executive', async (req, res) => {
+    try {
+        const analyticsService = require('../services/analyticsSqlService');
+        const months = Number(req.query.months) || 6;
+        const data = await analyticsService.getExecutiveAnalytics({ months });
+        res.json(data);
+    } catch (e) {
+        console.error('[Executive Analytics GET error]:', e);
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
 }
 
 module.exports = {
