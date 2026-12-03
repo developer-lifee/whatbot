@@ -612,7 +612,10 @@ async function recordNewSale(userId, userState, paymentMethod, overrideMonths = 
                     } catch (_) {}
                 }
 
-                const nextPaymentDate = calculateNextPaymentDate(itemSubscriptionType, itemMonths, baseDate, fixedDay);
+                const manualExpIso = (userState.customExpirationDate && /^\d{4}-\d{2}-\d{2}$/.test(String(userState.customExpirationDate).trim()))
+                    ? String(userState.customExpirationDate).trim()
+                    : null;
+                const nextPaymentDate = manualExpIso || calculateNextPaymentDate(itemSubscriptionType, itemMonths, baseDate, fixedDay);
 
                 console.log(`[Sales Registry] RENOVACIÓN detectada para ${realStreamingName} en fila ${targetRow}. Nueva fecha: ${nextPaymentDate}`);
                 const updates = {
@@ -883,7 +886,10 @@ async function recordNewSale(userId, userState, paymentMethod, overrideMonths = 
                     } catch (_) {}
                 }
 
-                const nextPaymentDate = calculateNextPaymentDate(itemSubscriptionType, itemMonths, baseDate, fixedDayAuto);
+                const manualExpIsoAuto = (userState.customExpirationDate && /^\d{4}-\d{2}-\d{2}$/.test(String(userState.customExpirationDate).trim()))
+                    ? String(userState.customExpirationDate).trim()
+                    : null;
+                const nextPaymentDate = manualExpIsoAuto || calculateNextPaymentDate(itemSubscriptionType, itemMonths, baseDate, fixedDayAuto);
 
                 const updates = {
                     "deben": nextPaymentDate,
@@ -1008,11 +1014,14 @@ async function recordNewSale(userId, userState, paymentMethod, overrideMonths = 
                     const mRuleNew = findMatchingCustomRule(cRulesNew, slot.rowData.Streaming || platformName);
                     if (mRuleNew && mRuleNew.fixed_billing_day) fixedDayNew = mRuleNew.fixed_billing_day;
                 } catch (_) {}
-                let nextPaymentDate = calculateNextPaymentDate(itemSubscriptionType, itemMonths, null, fixedDayNew);
+                const manualExpIsoNew = (userState.customExpirationDate && /^\d{4}-\d{2}-\d{2}$/.test(String(userState.customExpirationDate).trim()))
+                    ? String(userState.customExpirationDate).trim()
+                    : null;
+                let nextPaymentDate = manualExpIsoNew || calculateNextPaymentDate(itemSubscriptionType, itemMonths, null, fixedDayNew);
 
-                // Descontar automáticamente en días el valor prorrateado de mora previa (si el cliente fue cortado con días de más)
+                // Descontar automáticamente en días el valor prorrateado de mora previa (solo si el asesor no fijó fecha manual)
                 let overdueAdjustment = null;
-                try {
+                if (!manualExpIsoNew) try {
                     const { consumeOverdueDebtForSale } = require('./overdueDebtService');
                     const newSalePlat = slot.rowData.Streaming || platformName;
                     let newSaleMonthlyPrice = Number(item.price || (item.chosenPlan && item.chosenPlan.price) || (item.platform && item.platform.price) || slot.rowData.precio || 0);

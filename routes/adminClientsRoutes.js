@@ -1578,7 +1578,7 @@ app.post('/api/admin/actions/send-info', async (req, res) => {
 
 app.post('/api/admin/sales/create', async (req, res) => {
     try {
-        const { phone, name, items, duration, total, isRenewal, paymentMethod, password } = req.body;
+        const { phone, name, items, duration, total, isRenewal, paymentMethod, customExpirationDate, password } = req.body;
         if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
 
         const { recordNewSale } = require('../salesRegistryService');
@@ -1602,7 +1602,10 @@ app.post('/api/admin/sales/create', async (req, res) => {
             })),
             subscriptionType,
             nombre: name,
-            total: parseFloat(total) || 0
+            total: parseFloat(total) || 0,
+            customExpirationDate: (customExpirationDate && /^\d{4}-\d{2}-\d{2}$/.test(String(customExpirationDate).trim()))
+                ? String(customExpirationDate).trim()
+                : null
         };
 
         const phoneId = phone.includes('@') ? phone : `${phone}@c.us`;
