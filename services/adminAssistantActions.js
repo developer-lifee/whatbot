@@ -1,7 +1,16 @@
 const { pool } = require('../database');
 const { logAdminAction } = require('../auditService');
+const {
+  executeManageAiDevices,
+  executeClientSlotOperation,
+  executeCheckStockAvailability,
+  executeSaveEmailVault,
+  executeManageWinback,
+  executeManageTasks,
+  executeManageSaasBots
+} = require('./adminAssistantModuleActions');
 
-const ACTION_INTENT_REGEX = /\b(renov[eéaoó]|pagu[eé]|compr[eé]|registr[aeo]|anot[aeo]|guard[aeo]|agreg[aeo]|asigna|asígn|asignar|tarea|labor|pendiente|gasto|egreso|ingreso|salida|caja|cambi[aeo]|actualiz[aeo]|modific[aeo]|vencimiento|recordatorio|alarma|avisa|avisar|programa|programar|pon\s+un|crea\s+un|env[ií]a|env[ií]ales|enviar|manda|m[aá]ndale|escrib[ae]|escr[ií]beles|whatsapp|mensaje\s+a|quejaron|queja|reportaron|afectados)\b/i;
+const ACTION_INTENT_REGEX = /\b(renov[eéaoó]|pagu[eé]|compr[eé]|registr[aeo]|anot[aeo]|guard[aeo]|agreg[aeo]|asigna|asígn|asignar|tarea|tareas|labor|labores|pendiente|pendientes|completa|completar|gasto|egreso|ingreso|salida|caja|cambi[aeo]|actualiz[aeo]|modific[aeo]|edit[aeo]|vencimiento|recordatorio|alarma|avisa|avisar|programa|programar|pon\s+un|crea\s+un|env[ií]a|env[ií]ales|enviar|manda|m[aá]ndale|escrib[ae]|escr[ií]beles|whatsapp|mensaje\s+a|quejaron|queja|reportaron|afectados|dispositivo|dispositivos|resetea|resetear|reinicia.*cupo|cort[aeo]|cortar|libera|liberar|virgen|stock|cupos|libres|disponib|agotad|b[oó]veda|winback|win-back|campa[ñn]a|reactivaci[oó]n|pausa|pausar|reanuda|reanudar|kromex|johann|saas|mi-bot|busca.*cliente|datos\s+de|cuenta\s+de)\b/i;
 
 const PENDING_DISPATCH_TTL_MS = 10 * 60 * 1000; // 10 minutos
 const MAX_WHATSAPP_BATCH = 25;
@@ -136,15 +145,45 @@ Solo devuelve una acción si el usuario está dando una ORDEN DE EJECUCIÓN o re
      "target_group": "general | errors | cobros"
    }
 
-6. "prepare_whatsapp_dispatch": Preparar un envío de mensaje de WhatsApp a clientes O listar quiénes se quejaron recientemente para enviarles mensaje (SIEMPRE muestra vista previa y pide confirmación antes de enviar). Úsalo cuando pidan escribir a clientes que se quejaron/reportaron fallas, incluso si aún no definieron el texto del mensaje (ej. "y de enviarle a los que se quejaron?", "envíales a los que se quejaron de Netflix que ya quedó"), a todos los clientes de una cuenta/correo específico, o a uno o varios teléfonos puntuales.
+6. "prepare_whatsapp_dispatch": Preparar un envío de mensaje de WhatsApp a clientes O listar quiénes se quejaron recientemente para enviarles mensaje (SIEMPRE muestra vista previa y pide confirmación antes de enviar).
    params: {
      "target_mode": "complaints | account_email | phones",
      "platform": "opcional (NETFLIX, SPOTIFY, DISNEY, CLAUDE, GPT, etc.)",
-     "account_email": "opcional si target_mode es account_email (ej. alzap1479@gmail.com)",
+     "account_email": "opcional si target_mode es account_email",
      "phones": ["opcional array de teléfonos si target_mode es phones"],
-     "hours_back": número opcional de horas hacia atrás para buscar quejas (default 24, máx 168),
-     "message_text": "texto del mensaje si el usuario lo dio, o cadena vacía '' si solo pidió revisar quiénes se quejaron"
-   }`;
+     "hours_back": número opcional de horas hacia atrás (default 24, máx 168),
+     "message_text": "texto del mensaje si el usuario lo dio, o '' si solo pidió ver quiénes se quejaron"
+   }
+
+7. "manage_ai_devices": Consultar cuántos dispositivos IA (Claude/GPT) lleva un cliente o resetear sus dispositivos a 0/3 (ej. "cuántos dispositivos lleva Nikolas Mendoza", "resetea los dispositivos de 3214747625").
+   params: { "mode": "query | reset", "client_query": "nombre o teléfono", "phone": "opcional", "account_email": "opcional" }
+
+8. "client_slot_operation": Consultar los servicios/credenciales de un cliente en Base de Datos, editar campos de su fila (contraseña, correo, PIN, customer_mail, observaciones) o cortar un servicio / liberar casilla virgen (ej. "busca a Hugo Avila", "cambia la contraseña de alzap1479 a nueva123 en toda la cuenta", "corta el Netflix de 3164602833 y deja casilla virgen").
+   params: {
+     "subaction": "lookup | edit_fields | cut_service",
+     "client_query": "nombre, teléfono o correo",
+     "platform": "opcional",
+     "row_number": número opcional,
+     "fields": { "contraseña": "...", "correo": "...", "customer_mail": "...", "pin_perfil": "...", "observaciones": "..." },
+     "apply_password_to_account": boolean opcional,
+     "leave_virgin": boolean opcional (default true en cut_service),
+     "reason": "motivo opcional en cut_service"
+   }
+
+9. "check_stock_availability": Consultar stock/cupos libres en tiempo real de una plataforma o de todo el inventario (ej. "cuántos cupos libres hay de Netflix", "qué plataformas están agotadas", "muéstrame el stock").
+   params: { "platform": "opcional (vacío para resumen general)" }
+
+10. "save_email_vault": Guardar o actualizar un correo y su contraseña/App Password/notas en la Bóveda Cifrada AES-256 (ej. "guarda en la bóveda nuevo@gmail.com con clave X").
+    params: { "email": "correo@...", "email_password": "opcional", "app_password": "opcional", "provider": "opcional", "notes": "opcional" }
+
+11. "manage_winback": Consultar estado de la campaña de reactivación Win-Back, pausarla, reanudarla o cambiar intervalo/tope/plantilla (ej. "cómo va el winback", "pausa la campaña de reactivación", "cambia el winback a cada 15 minutos").
+    params: { "subaction": "status | pause | resume | update_config", "interval_minutes": número opcional, "daily_cap": número opcional, "message_template": "opcional" }
+
+12. "manage_tasks": Ver tareas pendientes en el tablero de Labores (todas o de un asesor) o marcar una tarea #ID como completada (ej. "qué tareas pendientes tiene Carol", "completa la tarea #14").
+    params: { "subaction": "list | complete", "assigned_agent": "opcional", "task_id": número opcional }
+
+13. "manage_saas_bots": Consultar estado de los clientes de Bots SaaS (/mi-bot, como Kromex/Johann) y tickets de bugs abiertos, o marcar un ticket SaaS #ID como resuelto (ej. "cómo va Johann / Kromex", "marca el ticket saas #22 como resuelto").
+    params: { "subaction": "status | resolve_ticket", "ticket_id": número opcional, "admin_notes": "opcional" }`;
 
   const prompt = `${recentHistory ? `Historial reciente:\n${recentHistory}\n\n` : ''}Mensaje actual de ${agentName}: "${query}"\n\nDevuelve únicamente el JSON:`;
   const raw = await callGemini(prompt, systemPrompt, true);
@@ -808,6 +847,20 @@ async function tryExecuteAdminAction({ query, history = [], agentName = 'Asesor'
         return await executeCreateReminder(params, ctx);
       case 'prepare_whatsapp_dispatch':
         return await executePrepareWhatsappDispatch(params, ctx);
+      case 'manage_ai_devices':
+        return await executeManageAiDevices(params, ctx);
+      case 'client_slot_operation':
+        return await executeClientSlotOperation(params, ctx);
+      case 'check_stock_availability':
+        return await executeCheckStockAvailability(params, ctx);
+      case 'save_email_vault':
+        return await executeSaveEmailVault(params, ctx);
+      case 'manage_winback':
+        return await executeManageWinback(params, ctx);
+      case 'manage_tasks':
+        return await executeManageTasks(params, ctx);
+      case 'manage_saas_bots':
+        return await executeManageSaasBots(params, ctx);
       default:
         return null;
     }
