@@ -1578,7 +1578,7 @@ app.post('/api/admin/actions/send-info', async (req, res) => {
 
 app.post('/api/admin/sales/create', async (req, res) => {
     try {
-        const { phone, name, items, duration, total, isRenewal, paymentMethod, customExpirationDate, operador, netflixIsp, password } = req.body;
+        const { phone, name, items, duration, total, isRenewal, paymentMethod, customExpirationDate, operador, netflixIsp, customerMail, password } = req.body;
         if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
 
         const { recordNewSale } = require('../salesRegistryService');
@@ -1604,6 +1604,7 @@ app.post('/api/admin/sales/create', async (req, res) => {
             nombre: name,
             total: parseFloat(total) || 0,
             netflixIsp: String(operador || netflixIsp || '').trim() || null,
+            correo: String(customerMail || '').trim() || null,
             customExpirationDate: (customExpirationDate && /^\d{4}-\d{2}-\d{2}$/.test(String(customExpirationDate).trim()))
                 ? String(customExpirationDate).trim()
                 : null
