@@ -592,6 +592,16 @@ const {
 
 
 // Crear servidor Express
+const PROCESS_ROLE = (process.env.PROCESS_ROLE || 'all').toLowerCase(); // 'api' | 'worker' | 'all'
+const IS_API_ONLY = PROCESS_ROLE === 'api';
+const IS_WORKER_ONLY = PROCESS_ROLE === 'worker';
+const {
+    createWaWorkerProxyMiddleware,
+    createRemoteWaClientProxy,
+    registerInternalWaBridgeRoutes,
+    callWorkerBridge
+} = require('./services/waBridgeProxy');
+
 const app = express();
 app.disable('x-powered-by');
 app.set('trust proxy', 1);
@@ -627,12 +637,18 @@ app.use(cors({
     methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS', 'PATCH'],
     allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'Accept', 'Origin']
 }));
+if (IS_API_ONLY) {
+    app.use(createWaWorkerProxyMiddleware());
+}
 app.use(express.json({
     limit: '20mb',
     verify: (req, res, buf) => {
         req.rawBody = buf;
     }
 }));
+if (!IS_API_ONLY) {
+    registerInternalWaBridgeRoutes(app, () => client, () => currentWhatsappStatus);
+}
 app.use('/uploads', express.static(path.join(__dirname, 'uploads')));
 
 // Configure Multer for images
@@ -1107,16 +1123,26 @@ app.get('/api/admin/system-health', async (req, res) => {
         const { getOneDriveTokenInfo } = require('./oneDriveAuthService');
         const health = getOneDriveHealth();
         const tokenInfo = getOneDriveTokenInfo();
+        let waStatusLive = (typeof currentWhatsappStatus !== 'undefined' && currentWhatsappStatus) ? currentWhatsappStatus : 'DISCONNECTED';
+        if (IS_API_ONLY) {
+            try {
+                const bridgeHealth = await callWorkerBridge('/internal/wa/health', null, 2500);
+                waStatusLive = bridgeHealth.state || bridgeHealth.status || 'DISCONNECTED';
+            } catch {
+                waStatusLive = 'RESTARTING';
+            }
+        }
         res.json({
             success: true,
             timestamp: new Date().toISOString(),
+            architecture: { decoupled: IS_API_ONLY || IS_WORKER_ONLY, processRole: PROCESS_ROLE },
             oneDrive: {
                 ...health,
                 ...tokenInfo
             },
             whatsapp: {
-                status: (typeof currentWhatsappStatus !== 'undefined' && currentWhatsappStatus) ? currentWhatsappStatus : 'DISCONNECTED',
-                isConnected: (typeof currentWhatsappStatus !== 'undefined') && currentWhatsappStatus === 'CONNECTED',
+                status: waStatusLive,
+                isConnected: waStatusLive === 'CONNECTED',
                 hasQr: (typeof latestQrCode !== 'undefined') && Boolean(latestQrCode),
                 sessionBackupAt: (typeof getSessionBackupMeta === 'function' && getSessionBackupMeta()?.savedAt) || null
             },
@@ -4600,10 +4626,15 @@ async function ensureClientReady() {
 }
 
 const server = http.createServer(app);
-const port = process.env.PORT || 3000;
+const port = Number(process.env.PORT) || (IS_WORKER_ONLY ? 3001 : 3000);
+const listenHost = IS_WORKER_ONLY ? '127.0.0.1' : undefined;
 
-server.listen(port, () => {
-    console.log(`Servidor Express corriendo en el puerto ${port}`);
+server.listen(port, listenHost, () => {
+    console.log(`Servidor Express [${PROCESS_ROLE}] corriendo en ${listenHost || '0.0.0.0'}:${port}`);
+    if (IS_API_ONLY) {
+        console.log('⚡ [sheerit-api] Modo API desacoplado listo: sirviendo peticiones web sin Chromium/Puppeteer.');
+        return;
+    }
     setTimeout(() => {
         require('./services/saasBotManager').autoRestoreSavedSessions().catch(() => {});
     }, 8000);
@@ -4748,7 +4779,9 @@ server.listen(port, () => {
 // Detectamos si estamos en Mac (darwin)
 const isMac = process.platform === 'darwin';
 
-const client = new Client({
+const client = IS_API_ONLY
+    ? createRemoteWaClientProxy()
+    : new Client({
     puppeteer: {
         headless: true,
         args: [
@@ -13923,7 +13956,11 @@ async function startClientWithRetries(maxRetries = 5) {
     }
 }
 
-startClientWithRetries();
+if (!IS_API_ONLY) {
+    startClientWithRetries();
+} else {
+    console.log('⚡ [sheerit-api] Omitiendo inicio de Chromium/WhatsApp Web (delegado a worker whatbot en 127.0.0.1:3001).');
+}
 
 // Escáner Atiende Pendientes deshabilitado de bucle periódico para evitar duplicados y respuestas tardías
 // Los mensajes entrantes se procesan en tiempo real por los eventos 'message' y 'message_create'
