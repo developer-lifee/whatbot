@@ -10,8 +10,6 @@ const {
   executeManageSaasBots
 } = require('./adminAssistantModuleActions');
 
-const ACTION_INTENT_REGEX = /\b(renov[eéaoó]|pagu[eé]|compr[eé]|registr[aeo]|anot[aeo]|guard[aeo]|agreg[aeo]|asigna|asígn|asignar|tarea|tareas|labor|labores|pendiente|pendientes|completa|completar|gasto|egreso|ingreso|salida|caja|cambi[aeo]|actualiz[aeo]|modific[aeo]|edit[aeo]|vencimiento|recordatorio|alarma|avisa|avisar|programa|programar|pon\s+un|crea\s+un|env[ií]a|env[ií]ales|enviar|manda|m[aá]ndale|escrib[ae]|escr[ií]beles|whatsapp|mensaje\s+a|quejaron|queja|reportaron|afectados|dispositivo|dispositivos|resetea|resetear|reinicia.*cupo|cort[aeo]|cortar|libera|liberar|virgen|stock|cupos|libres|disponib|agotad|b[oó]veda|winback|win-back|campa[ñn]a|reactivaci[oó]n|pausa|pausar|reanuda|reanudar|kromex|johann|saas|mi-bot|busca.*cliente|datos\s+de|cuenta\s+de)\b/i;
-
 const PENDING_DISPATCH_TTL_MS = 10 * 60 * 1000; // 10 minutos
 const MAX_WHATSAPP_BATCH = 25;
 const pendingWhatsappDispatches = new Map();
@@ -60,25 +58,9 @@ function parseJsonSafe(raw) {
   }
 }
 
-function looksLikeActionIntent(query, history = []) {
+function looksLikeActionIntent(query) {
   const text = String(query || '').trim();
-  if (!text) return false;
-  if (ACTION_INTENT_REGEX.test(text)) return true;
-
-  // Si el mensaje anterior del asistente pedía confirmación/aclaración para una acción, permitir seguimiento corto
-  if (Array.isArray(history) && history.length > 0) {
-    const lastAssistant = [...history].reverse().find(h => h && (h.role === 'assistant' || h.sender === 'ai' || h.sender === 'bot'));
-    const lastText = String(lastAssistant?.content || lastAssistant?.text || '').toLowerCase();
-    if (
-      lastText.includes('¿cuál de estas') ||
-      lastText.includes('indícame cuál') ||
-      lastText.includes('qué plataforma') ||
-      lastText.includes('correo exacto')
-    ) {
-      return text.length <= 160;
-    }
-  }
-  return false;
+  return text.length >= 3;
 }
 
 async function classifyAdminAction({ query, history = [], agentName = 'Asesor' }) {
@@ -93,10 +75,12 @@ async function classifyAdminAction({ query, history = [], agentName = 'Asesor' }
 Hoy en Colombia (Bogotá) es: ${todayIso}.
 Responde ÚNICAMENTE con un objeto JSON válido, sin texto adicional.
 
-Si el usuario solo está HACIENDO UNA PREGUNTA o CONSULTA (ej. "¿quién renovó X?", "¿cuánto vendimos?", "¿quién trabajó?", "¿cuál es la clave?"), responde:
-{"action":"none","params":{}}
+REGLAS CLAVE:
+- Si el usuario pide hacer algo usando cortesía en forma de pregunta ("puedes ponerlo en el sistema?", "me ayudas a renovar...", "puedes buscar la coincidencia exacta?", "y de enviarle a los que se quejaron?"), ESO SÍ ES UNA ACCIÓN, NO "none".
+- Si el usuario está dando datos de seguimiento a un mensaje anterior del historial (ej. antes dijo "renové apple de estebansparrow" y ahora dice "fue por nu new generation 2 directo 86900"), COMBINA el contexto del historial con el mensaje actual para llenar todos los params de la acción.
+- Devuelve {"action":"none","params":{}} SOLO cuando sea una consulta de auditoría histórica ("¿quién trabajó el 15 de julio?", "¿quién modificó X?"), nómina, política de Wiki, clave de la Bóveda o saludo genérico.
 
-Solo devuelve una acción si el usuario está dando una ORDEN DE EJECUCIÓN o reportando que realizó algo para que el sistema lo REGISTRE ahora mismo:
+ACCIONES DISPONIBLES:
 
 1. "record_account_renewal": Registrar renovación/compra O actualizar el vencimiento de una cuenta maestra/proveedor (ej. "renové la de sparrow por 86900", "pagué alzap1479 de netflix 45000 con nequi", "actualiza la cuenta de apple de jacksparrow de un mes para adelante", "súmale un mes a la cuenta matriz de sparrow").
    params: {
@@ -332,6 +316,29 @@ async function executeRecordAccountRenewal(params, { agentName, agentEmail }) {
     sync_to_cash_flow: amountPaid > 0,
     sync_to_excel: true
   });
+
+  // Sincronizar también filas compañeras de la misma cuenta matriz (ej. APPLE TV cuando se renueva APPLE ONE, SPOTIFY OWNER con SPOTIFY, etc.)
+  const companionMap = {
+    'APPLE ONE': ['APPLE TV'],
+    'SPOTIFY': ['SPOTIFY OWNER'],
+    'YOUTUBE': ['YOUTUBE OWNER'],
+    'NETFLIX': ['NETFLIX EXTRA']
+  };
+  const companions = companionMap[target.platform] || [];
+  let companionSyncedCount = 0;
+  if (companions.length > 0) {
+    try {
+      const { updateExcelData } = require('../apiService');
+      const [compRows] = await pool.query(
+        `SELECT slot_row_num FROM inventory_slots WHERE LOWER(correo) = LOWER(?) AND UPPER(TRIM(streaming)) IN (?)`,
+        [target.email, companions]
+      );
+      for (const cr of compRows) {
+        await updateExcelData(cr.slot_row_num, { vencimiento: expirationDate });
+        companionSyncedCount++;
+      }
+    } catch (_) {}
+  }
 
   logAdminAction({
     agentEmail,
@@ -866,7 +873,12 @@ async function tryExecuteAdminAction({ query, history = [], agentName = 'Asesor'
     }
   } catch (err) {
     console.error('[AdminAssistantActions] Error ejecutando acción:', err.message);
-    return null;
+    return {
+      executed: false,
+      action: 'error',
+      answer: `⚠️ Intenté ejecutar la acción automáticamente pero ocurrió un error técnico: \`${err.message}\`.`,
+      buttons: []
+    };
   }
 }
 
