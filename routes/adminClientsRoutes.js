@@ -990,7 +990,7 @@ app.post('/api/admin/client/unify-expiration', express.json(), async (req, res) 
 // Endpoint para editar datos del cliente, contraseña o customer mail en Excel
 app.post('/api/admin/client/update-fields', express.json(), async (req, res) => {
     try {
-        const { rowNumber, phone, streaming, fields, applyPasswordToAccount = false, originalCorreo = '', password } = req.body;
+        const { rowNumber, phone, streaming, fields, applyPasswordToAccount = false, applyEmailToAccount = false, originalCorreo = '', password } = req.body;
         if (password !== 'admin123') {
             return res.status(401).json({ success: false, message: 'Unauthorized' });
         }
@@ -1064,15 +1064,20 @@ app.post('/api/admin/client/update-fields', express.json(), async (req, res) => 
             ];
             return families.some(rx => rx.test(streamA) && rx.test(streamB));
         };
-        if (applyPasswordToAccount && updates['contraseña'] !== undefined && accountEmailToMatch) {
+        const shouldPropagatePassword = Boolean(applyPasswordToAccount && updates['contraseña'] !== undefined);
+        const shouldPropagateEmail = Boolean(applyEmailToAccount && updates.correo !== undefined && String(updates.correo).trim() !== '');
+        if ((shouldPropagatePassword || shouldPropagateEmail) && accountEmailToMatch) {
             const targetStreamingNorm = (streaming || (matchedRowObj && (matchedRowObj.Streaming || matchedRowObj.Plataforma)) || '').toString().toLowerCase().trim();
+            const siblingPayload = {};
+            if (shouldPropagatePassword) siblingPayload['contraseña'] = updates['contraseña'];
+            if (shouldPropagateEmail) siblingPayload.correo = String(updates.correo).trim();
             for (const row of allRows) {
                 const rNum = row._rowNumber || (allRows.indexOf(row) + 2);
                 if (rNum === targetRow) continue;
                 const rEmail = (row.correo || row.Correo || '').toString().toLowerCase().trim();
                 const rStream = (row.Streaming || row.Plataforma || '').toString().toLowerCase().trim();
                 if (rEmail === accountEmailToMatch && isSamePasswordFamily(targetStreamingNorm, rStream)) {
-                    await updateExcelData(rNum, { 'contraseña': updates['contraseña'] });
+                    await updateExcelData(rNum, siblingPayload);
                     extraUpdatedRows++;
                 }
             }
@@ -1097,10 +1102,15 @@ app.post('/api/admin/client/update-fields', express.json(), async (req, res) => 
             metadata: { rowNumber: targetRow, phone: effPhone, streaming: effStreaming, correo: effCorreo, diffs, extraUpdatedRows }
         });
 
+        const propagatedLabel = shouldPropagateEmail && shouldPropagatePassword
+            ? 'correo y contraseña aplicados'
+            : shouldPropagateEmail
+                ? 'correo aplicado'
+                : 'contraseña aplicada';
         res.json({
             success: true,
             message: extraUpdatedRows > 0
-                ? `Datos actualizados (contraseña aplicada también a ${extraUpdatedRows} cupo(s) de la misma cuenta).`
+                ? `Datos actualizados (${propagatedLabel} también a ${extraUpdatedRows} cupo(s) de la misma cuenta).`
                 : 'Datos del cliente actualizados exitosamente.',
             rowNumber: targetRow,
             updates,
