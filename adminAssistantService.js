@@ -217,6 +217,13 @@ async function processAdminAssistantQuery({ query, activeTab = 'home', agentName
         } catch (actErr) {
             console.warn('[Admin Assistant Service] Error evaluando acción operativa:', actErr.message);
         }
+    } else if (agentEmail) {
+        return {
+            success: true,
+            sessionExpired: true,
+            answer: `🔒 **Tu sesión de seguridad del panel expiró** (o iniciaste sesión antes de la actualización de tokens).\n\nPor seguridad, las consultas directas a Base de Datos, Bóveda de Correos y acciones automáticas requieren un token vigente. Haz clic en **Cerrar sesión** arriba a la derecha y vuelve a ingresar con tu correo y contraseña — con eso se activan de inmediato todos los módulos del Asistente.`,
+            buttons: []
+        };
     }
 
     const { recentAudit, twoFaSummary, stockOverrides, renewalsSummary, emailVaultSummary, adminDocs } = await getLiveAdminContext({ query, agentName, agentEmail, isAuthenticatedTeam });

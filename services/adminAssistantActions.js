@@ -142,10 +142,10 @@ ACCIONES DISPONIBLES:
 7. "manage_ai_devices": Consultar cuántos dispositivos IA (Claude/GPT) lleva un cliente o resetear sus dispositivos a 0/3 (ej. "cuántos dispositivos lleva Nikolas Mendoza", "resetea los dispositivos de 3214747625").
    params: { "mode": "query | reset", "client_query": "nombre o teléfono", "phone": "opcional", "account_email": "opcional" }
 
-8. "client_slot_operation": Consultar los servicios/credenciales de un cliente en Base de Datos, editar campos de su fila (contraseña, correo, PIN, customer_mail, observaciones) o cortar un servicio / liberar casilla virgen (ej. "busca a Hugo Avila", "cambia la contraseña de alzap1479 a nueva123 en toda la cuenta", "corta el Netflix de 3164602833 y deja casilla virgen").
+8. "client_slot_operation": Consultar los servicios/credenciales de un cliente O listar todos los clientes de una cuenta matriz en Base de Datos, editar campos de su fila (contraseña, correo, PIN, customer_mail, observaciones) o cortar un servicio / liberar casilla virgen (ej. "busca a Hugo Avila", "57 310 7981477 cual es el apple id del cliente?", "quienes estan en sheerit 6 de apple?", "que clientes estan en esa cuenta?", "cambia la contraseña de alzap1479 a nueva123 en toda la cuenta", "corta el Netflix de 3164602833 y deja casilla virgen").
    params: {
      "subaction": "lookup | edit_fields | cut_service",
-     "client_query": "nombre, teléfono o correo",
+     "client_query": "OBLIGATORIO: nombre, teléfono o correo/alias de cuenta (ej. sheerit6, estebansparrow, 3107981477). Si preguntan por 'esa cuenta', tómala del historial.",
      "platform": "opcional",
      "row_number": número opcional,
      "fields": { "contraseña": "...", "correo": "...", "customer_mail": "...", "pin_perfil": "...", "observaciones": "..." },

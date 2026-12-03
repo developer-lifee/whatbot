@@ -27,15 +27,17 @@ async function resolveClientPhoneFromQuery(phoneOrName) {
   }
 
   const like = `%${raw}%`;
+  const compactNoSpaces = `%${raw.replace(/\s+/g, '')}%`;
   const [rows] = await pool.query(
     `SELECT slot_row_num, streaming, nombre, apellido, whatsapp, numero, correo, contrasena, customer_mail, pin_perfil, vencimiento, deben, observaciones
      FROM inventory_slots
      WHERE LOWER(CONCAT_WS(' ', nombre, apellido, whatsapp)) LIKE LOWER(?)
         OR LOWER(correo) LIKE LOWER(?)
+        OR REPLACE(LOWER(correo), ' ', '') LIKE LOWER(?)
         OR LOWER(customer_mail) LIKE LOWER(?)
      ORDER BY slot_row_num ASC
-     LIMIT 20`,
-    [like, like, like]
+     LIMIT 30`,
+    [like, like, compactNoSpaces, like]
   );
   const firstPhone = rows[0] ? normalizeTail10(rows[0].numero || rows[0].whatsapp) : '';
   const name = rows[0] ? `${rows[0].nombre || ''} ${rows[0].apellido || ''}`.trim() : raw;
@@ -127,7 +129,7 @@ async function executeClientSlotOperation(params, { agentName, agentEmail }) {
   const subaction = ['lookup', 'edit_fields', 'cut_service'].includes(String(params.subaction || '').toLowerCase())
     ? String(params.subaction).toLowerCase()
     : 'lookup';
-  const queryText = String(params.phone || params.client_query || params.account_email || '').trim();
+  const queryText = String(params.phone || params.client_query || params.account_email || params.account_query || params.email || '').trim();
   const platformFilter = String(params.platform || '').trim().toUpperCase();
 
   if (!queryText) {
