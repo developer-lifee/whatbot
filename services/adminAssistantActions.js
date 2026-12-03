@@ -7,7 +7,8 @@ const {
   executeSaveEmailVault,
   executeManageWinback,
   executeManageTasks,
-  executeManageSaasBots
+  executeManageSaasBots,
+  executeCheckEmailInbox
 } = require('./adminAssistantModuleActions');
 
 const PENDING_DISPATCH_TTL_MS = 10 * 60 * 1000; // 10 minutos
@@ -167,7 +168,10 @@ ACCIONES DISPONIBLES:
     params: { "subaction": "list | complete", "assigned_agent": "opcional", "task_id": número opcional }
 
 13. "manage_saas_bots": Consultar estado de los clientes de Bots SaaS (/mi-bot, como Kromex/Johann) y tickets de bugs abiertos, o marcar un ticket SaaS #ID como resuelto (ej. "cómo va Johann / Kromex", "marca el ticket saas #22 como resuelto").
-    params: { "subaction": "status | resolve_ticket", "ticket_id": número opcional, "admin_notes": "opcional" }`;
+    params: { "subaction": "status | resolve_ticket", "ticket_id": número opcional, "admin_notes": "opcional" }
+
+14. "check_email_inbox": Leer en vivo la bandeja de entrada de Gmail de una cuenta matriz para ver los últimos correos, códigos OTP/verificación o enlaces de inicio de sesión que llegaron (ej. "código que llegó a sheeritdediagama?", "código que llegó a la bandeja", "últimos correos de alzap1479", "enlace de claude en sheeritdediagama", "a la bandeja de correo"). SIEMPRE usa esta acción (y NO client_slot_operation) cuando pidan un código, link o mensaje que llegó al correo/bandeja. Si el usuario no repite el correo en el mensaje actual ("a la bandeja de correo"), toma el correo del historial reciente.
+    params: { "email_query": "correo o alias de la bandeja (ej. sheeritdediagama, alzap1479@gmail.com)", "platform": "opcional (claude, netflix, disney, gpt, apple, etc.)", "limit": número opcional (default 6) }`;
 
   const prompt = `${recentHistory ? `Historial reciente:\n${recentHistory}\n\n` : ''}Mensaje actual de ${agentName}: "${query}"\n\nDevuelve únicamente el JSON:`;
   const raw = await callGemini(prompt, systemPrompt, true);
@@ -868,6 +872,8 @@ async function tryExecuteAdminAction({ query, history = [], agentName = 'Asesor'
         return await executeManageTasks(params, ctx);
       case 'manage_saas_bots':
         return await executeManageSaasBots(params, ctx);
+      case 'check_email_inbox':
+        return await executeCheckEmailInbox(params, ctx);
       default:
         return null;
     }

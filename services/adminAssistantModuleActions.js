@@ -545,6 +545,132 @@ async function executeManageSaasBots(params, { agentName, agentEmail }) {
   };
 }
 
+// 14. BANDEJA DE CORREO / CÓDIGOS OTP: leer últimos correos, códigos y enlaces mágicos en tiempo real
+async function executeCheckEmailInbox(params, { agentName, agentEmail }) {
+  const fs = require('fs');
+  const path = require('path');
+  const { getEmailsFromInbox } = require('../gmailService');
+
+  const rawQuery = String(params.email_query || params.email || params.account_query || '').trim();
+  const platformFilter = String(params.platform || '').trim().toLowerCase();
+  const limit = Math.min(Math.max(Number(params.limit) || 6, 1), 10);
+
+  if (!rawQuery) {
+    return {
+      executed: false,
+      answer: '⚠️ Indícame de qué correo o cuenta quieres revisar la bandeja (ej. *"código que llegó a sheeritdediagama"*).',
+      buttons: [{ label: '📧 Abrir Bandejas de Correo', tab: 'emails' }]
+    };
+  }
+
+  const compactQuery = rawQuery.toLowerCase().replace(/\s+/g, '');
+  const tokensDir = path.join(__dirname, '..', 'tokens');
+  let connectedEmails = [];
+  if (fs.existsSync(tokensDir)) {
+    connectedEmails = fs.readdirSync(tokensDir)
+      .filter(f => f.startsWith('token_') && f.endsWith('.json'))
+      .map(f => f.replace('token_', '').replace('.json', ''))
+      .filter(e => e.includes('@') && e !== 'contacts');
+  }
+
+  // 1. Buscar coincidencia exacta o parcial en bandejas Gmail conectadas
+  let targetEmail = connectedEmails.find(e => e.toLowerCase() === compactQuery)
+    || connectedEmails.find(e => e.toLowerCase().replace(/\s+/g, '').includes(compactQuery))
+    || connectedEmails.find(e => compactQuery.includes(e.split('@')[0].toLowerCase()));
+
+  // 2. Si no está en tokens/, buscar correo completo en inventario para dar diagnóstico claro
+  if (!targetEmail) {
+    const [invRows] = await pool.query(
+      `SELECT DISTINCT correo FROM active_inventory_slots
+       WHERE correo IS NOT NULL AND correo != ''
+         AND (LOWER(correo) LIKE LOWER(?) OR REPLACE(LOWER(correo), ' ', '') LIKE ?)
+       LIMIT 5`,
+      [`%${rawQuery}%`, `%${compactQuery}%`]
+    );
+    const invEmail = invRows[0]?.correo ? String(invRows[0].correo).trim() : rawQuery;
+    const matchedConnected = connectedEmails.find(e => e.toLowerCase() === invEmail.toLowerCase());
+    if (matchedConnected) {
+      targetEmail = matchedConnected;
+    } else {
+      return {
+        executed: true,
+        action: 'check_email_inbox',
+        answer: `📭 La bandeja **\`${invEmail}\`** no tiene un token Gmail OAuth activo en el servidor para lectura automática.\n\n` +
+          `• **Bandejas conectadas disponibles (${connectedEmails.length}):** puedes conectarla o consultarla en **Correos → Bandejas Gmail**.`,
+        buttons: [{ label: '📧 Abrir Bandejas de Correo', tab: 'emails' }]
+      };
+    }
+  }
+
+  let messages = [];
+  try {
+    messages = await getEmailsFromInbox(targetEmail, Math.max(limit, 8));
+  } catch (err) {
+    return {
+      executed: true,
+      action: 'check_email_inbox',
+      answer: `⚠️ No pude leer la bandeja **\`${targetEmail}\`** en este momento: \`${err.message}\`.\n\nSi el token OAuth venció, reconéctalo en **Correos → Bandejas Gmail**.`,
+      buttons: [{ label: '📧 Abrir Bandejas de Correo', tab: 'emails' }]
+    };
+  }
+
+  if (!messages || messages.length === 0) {
+    return {
+      executed: true,
+      action: 'check_email_inbox',
+      answer: `📭 La bandeja **\`${targetEmail}\`** no tiene correos recientes.`,
+      buttons: [{ label: '📧 Abrir Bandejas de Correo', tab: 'emails' }]
+    };
+  }
+
+  // Si pidió una plataforma específica (ej. claude, netflix, disney, gpt), priorizar esos correos
+  let selected = messages;
+  if (platformFilter) {
+    const matched = messages.filter(m =>
+      `${m.subject || ''} ${m.from || ''} ${m.snippet || ''}`.toLowerCase().includes(platformFilter)
+    );
+    if (matched.length > 0) selected = matched;
+  }
+  selected = selected.slice(0, limit);
+
+  const formatAge = (internalDate, fallbackDate) => {
+    const ts = Number(internalDate);
+    if (!ts || Number.isNaN(ts)) return fallbackDate || '';
+    const diffMin = Math.max(0, Math.round((Date.now() - ts) / 60000));
+    if (diffMin < 60) return `hace ${diffMin} min`;
+    const diffH = Math.round(diffMin / 60);
+    if (diffH < 48) return `hace ${diffH} h`;
+    return new Date(ts - 5 * 3600 * 1000).toISOString().slice(0, 16).replace('T', ' ');
+  };
+
+  const lines = selected.map((m, idx) => {
+    const age = formatAge(m.internalDate, m.date);
+    const fromClean = String(m.from || 'Desconocido').replace(/<[^>]+>/g, '').trim();
+    const parts = [`${idx + 1}. **${m.subject || 'Sin asunto'}** _(${age})_\n   De: ${fromClean}`];
+    if (m.code) parts.push(`   🔐 **Código:** \`${m.code}\``);
+    if (m.link) parts.push(`   🔗 **Enlace:** ${m.link}`);
+    if (!m.code && !m.link && m.snippet) {
+      parts.push(`   💬 ${String(m.snippet).slice(0, 140)}`);
+    }
+    return parts.join('\n');
+  });
+
+  logAdminAction({
+    agentEmail,
+    agentName,
+    action: 'AI_ASSISTANT_CHECK_INBOX',
+    target: targetEmail,
+    details: { count: selected.length, platformFilter }
+  });
+
+  return {
+    executed: true,
+    action: 'check_email_inbox',
+    answer: `📧 **Últimos correos / códigos en \`${targetEmail}\` (${selected.length}):**\n\n${lines.join('\n\n')}`,
+    buttons: [{ label: '📧 Abrir Bandejas de Correo', tab: 'emails' }]
+  };
+}
+
 module.exports = {
   executeManageAiDevices,
   executeClientSlotOperation,
@@ -552,5 +678,6 @@ module.exports = {
   executeSaveEmailVault,
   executeManageWinback,
   executeManageTasks,
-  executeManageSaasBots
+  executeManageSaasBots,
+  executeCheckEmailInbox
 };
