@@ -5494,6 +5494,17 @@ client.on('message_create', async (msg) => {
             }
         }
 
+        if (targetId && targetId.includes('3027892574')) {
+            const msgTxt = msg.body || '';
+            const capTxt = msg.caption || (msg._data && msg._data.caption) || '';
+            if (!msgTxt.startsWith('Hola, buenas. Esta cuenta de *')) {
+                const { registerManualNetWarrantyFromAdmin } = require('./services/providerEscalationService');
+                registerManualNetWarrantyFromAdmin({ text: msgTxt, caption: capTxt })
+                    .catch(err => console.error('[ProviderEscalation manual] Error:', err.message));
+            }
+            return;
+        }
+
         // Comando o mención en el chat para reactivar el bot o confirmar pagos
         if (msg.body.toLowerCase().includes('@bot')) {
             const command = msg.body.toLowerCase();
@@ -6850,6 +6861,16 @@ async function baseProcessIncomingMessage(messages) {
 
     // --- MUTE ABSOLUTO PROVEEDORES ---
     if (realPhone.includes('3027892534') || realPhone.includes('3027892574')) {
+        if (realPhone.includes('3027892574') && !firstMsg.fromMe) {
+            const { handleNetProviderReply } = require('./services/providerEscalationService');
+            handleNetProviderReply({
+                client,
+                message: message || firstMsg,
+                text: combinedBody || (message && message.body) || (firstMsg && firstMsg.body) || '',
+                resolveJidForPhone,
+                adminGroupId: GROUP_ID
+            }).catch(err => console.error('[ProviderEscalation Net Reply] Error:', err.message));
+        }
         console.log(`[Mute] Chat con proveedor @${realPhone} ignorado.`);
         return;
     }
