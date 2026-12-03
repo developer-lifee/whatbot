@@ -7410,8 +7410,9 @@ REGLAS:
                         if (check && check.isReceipt) {
                             console.log(`[Waiting Human Bypass] 💳 Comprobante de pago detectado en chat silenciado de @${userId} ($${check.amount || 'N/A'}). Transicionando a awaiting_payment_confirmation.`);
                             const curState = (typeof currentStateData === 'object') ? currentStateData : {};
-                            userStates.set(userId, { ...curState, state: 'awaiting_payment_confirmation' });
-                            if (cleanPhoneJid) userStates.set(cleanPhoneJid, { ...curState, state: 'awaiting_payment_confirmation' });
+                            const nextAwaitState = { ...curState, state: 'awaiting_payment_confirmation', timestamp: Date.now() };
+                            userStates.set(userId, nextAwaitState);
+                            if (cleanPhoneJid) userStates.set(cleanPhoneJid, nextAwaitState);
                             await handleAwaitingPaymentConfirmation(message, userId, true, singleMedia);
                             return;
                         }
@@ -9650,7 +9651,12 @@ REGLAS:
                                 userId
                             });
 
-                            const match = await findMatchingPayment(check.amount, 60, userId); // Ventana de 60 min
+                            const match = await findMatchingPayment(check.amount, 60, userId, {
+                                reference: (typeof receiptCheck !== 'undefined' && receiptCheck && receiptCheck.ref) || check.transactionReference || null,
+                                receiptDateISO: (typeof receiptCheck !== 'undefined' && receiptCheck && receiptCheck.receiptDateISO) || check.receiptDate || null,
+                                bank: check.bank || null,
+                                payerName: check.payerName || (typeof foundName !== 'undefined' ? foundName : null) || null
+                            }); // Ventana de 60 min
                             if (match) {
                                 console.log(`[PAYMENT AUTO-VALIDATE] ✅ Match encontrado en Gmail para @${userId} (${check.amount})`);
 
