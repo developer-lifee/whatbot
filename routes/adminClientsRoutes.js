@@ -307,6 +307,162 @@ app.get('/api/admin/stats', async (req, res) => {
     }
 });
 
+// Endpoint: Analítica de Lidia & Soporte por Plataforma (Índice por 100 clientes + causas reales + muestras)
+app.get('/api/admin/analytics/support-pain', async (req, res) => {
+    try {
+        const days = Math.min(Math.max(parseInt(req.query.days, 10) || 30, 1), 180);
+        const { fetchRawData } = require('../apiService');
+        const { pool } = require('../database');
+
+        const detectPlatform = (rawText) => {
+            const t = String(rawText || '').toLowerCase();
+            if (t.includes('netflix')) return 'NETFLIX';
+            if (t.includes('disney')) return 'DISNEY';
+            if (t.includes('claude') || t.includes('claucode')) return 'CLAUDE';
+            if (t.includes('gpt') || t.includes('chatgpt')) return 'CHATGPT';
+            if (t.includes('prime') || t.includes('amazon')) return 'AMAZON PRIME';
+            if (t.includes('hbo') || /\bmax\b/.test(t)) return 'HBO / MAX';
+            if (t.includes('apple') || t.includes('icloud')) return 'APPLE';
+            if (t.includes('youtube')) return 'YOUTUBE';
+            if (t.includes('spotify')) return 'SPOTIFY';
+            if (t.includes('gemini')) return 'GEMINI';
+            if (t.includes('paramount')) return 'PARAMOUNT';
+            if (t.includes('crunchy')) return 'CRUNCHYROLL';
+            if (t.includes('vix')) return 'VIX';
+            if (t.includes('canva')) return 'CANVA';
+            if (t.includes('platzi')) return 'PLATZI';
+            if (t.includes('microsoft') || t.includes('office')) return 'MICROSOFT';
+            return null;
+        };
+
+        const SUPPORT_REGEX = /(no funciona|no sirve|error|clave|contrase|c[oó]digo|hogar|sac[oó]|bloque|ca[ií]da|no deja|problema|soporte|ayuda|incorrecta|plan familiar|familia|vencid|suspend|sin servicio|no entra|enlace|link|dispositivo|cerr[oó] sesi[oó]n|pantalla)/i;
+
+        const classifyCause = (text) => {
+            const t = String(text || '').toLowerCase();
+            if (/(c[oó]digo|enlace|link|verificaci|2fa|inicio de sesi)/i.test(t)) return 'codigos';
+            if (/(clave|contrase|password|incorrecta|no entra)/i.test(t)) return 'clave_acceso';
+            if (/(hogar|viaje|bloque|sac[oó]|cerr[oó] sesi|dispositivo|pantalla|l[ií]mite)/i.test(t)) return 'hogar_dispositivos';
+            if (/(no funciona|no sirve|error|ca[ií]da|sin servicio|suspend|vencid|plan familiar|familia)/i.test(t)) return 'caida_error';
+            return 'otros';
+        };
+
+        const [rawRows, [msgRows]] = await Promise.all([
+            fetchRawData().catch(() => []),
+            pool.query(
+                `SELECT chat_id, body, CONVERT_TZ(created_at, '+00:00', '-05:00') AS hora_col
+                 FROM messages
+                 WHERE is_from_me = 0
+                   AND body IS NOT NULL AND body != ''
+                   AND created_at >= NOW() - INTERVAL ? DAY
+                 ORDER BY id DESC
+                 LIMIT 8000`,
+                [days]
+            )
+        ]);
+
+        const activeCounts = {};
+        for (const r of (rawRows || [])) {
+            const hasClient = Boolean((r.Nombre && String(r.Nombre).trim()) || (r.numero && String(r.numero).replace(/\D/g, '').length >= 7));
+            if (!hasClient) continue;
+            const plat = detectPlatform(r.Streaming || r.Plataforma || '');
+            if (!plat) continue;
+            activeCounts[plat] = (activeCounts[plat] || 0) + 1;
+        }
+
+        const statsMap = {};
+        const ensureEntry = (plat) => {
+            if (!statsMap[plat]) {
+                statsMap[plat] = {
+                    platform: plat,
+                    activeClients: activeCounts[plat] || 0,
+                    totalMsgs: 0,
+                    supportMsgs: 0,
+                    uniqueClientsSet: new Set(),
+                    supportClientsSet: new Set(),
+                    causes: { codigos: 0, clave_acceso: 0, hogar_dispositivos: 0, caida_error: 0, otros: 0 },
+                    samples: []
+                };
+            }
+            return statsMap[plat];
+        };
+
+        for (const plat of Object.keys(activeCounts)) {
+            ensureEntry(plat);
+        }
+
+        for (const m of (msgRows || [])) {
+            const body = String(m.body || '').trim();
+            if (!body) continue;
+            const plat = detectPlatform(body);
+            if (!plat) continue;
+            const entry = ensureEntry(plat);
+            entry.totalMsgs++;
+            const phone = String(m.chat_id || '').replace(/@.*/, '');
+            if (phone) entry.uniqueClientsSet.add(phone);
+
+            if (SUPPORT_REGEX.test(body)) {
+                entry.supportMsgs++;
+                if (phone) entry.supportClientsSet.add(phone);
+                const cause = classifyCause(body);
+                entry.causes[cause] = (entry.causes[cause] || 0) + 1;
+                if (entry.samples.length < 8) {
+                    entry.samples.push({
+                        phone,
+                        text: body.slice(0, 180),
+                        cause,
+                        date: m.hora_col ? String(m.hora_col).slice(0, 16).replace('T', ' ') : ''
+                    });
+                }
+            }
+        }
+
+        const platformsList = Object.values(statsMap).map(e => {
+            const painIndex = e.activeClients > 0 ? Math.round((e.supportMsgs / e.activeClients) * 100) : 0;
+            const causeEntries = Object.entries(e.causes).sort((a, b) => b[1] - a[1]);
+            const topCause = causeEntries[0] && causeEntries[0][1] > 0 ? causeEntries[0][0] : 'ninguna';
+            return {
+                platform: e.platform,
+                activeClients: e.activeClients,
+                totalMsgs: e.totalMsgs,
+                supportMsgs: e.supportMsgs,
+                uniqueClients: e.uniqueClientsSet.size,
+                supportClients: e.supportClientsSet.size,
+                painIndex,
+                topCause,
+                causes: e.causes,
+                samples: e.samples
+            };
+        }).sort((a, b) => b.painIndex - a.painIndex || b.supportMsgs - a.supportMsgs);
+
+        const totalSupportMsgs = platformsList.reduce((acc, p) => acc + p.supportMsgs, 0);
+        const topByPain = platformsList[0] || null;
+        const topByVolume = [...platformsList].sort((a, b) => b.supportMsgs - a.supportMsgs)[0] || null;
+        const globalCauses = { codigos: 0, clave_acceso: 0, hogar_dispositivos: 0, caida_error: 0, otros: 0 };
+        for (const p of platformsList) {
+            for (const k of Object.keys(globalCauses)) {
+                globalCauses[k] += p.causes[k] || 0;
+            }
+        }
+        const topGlobalCause = Object.entries(globalCauses).sort((a, b) => b[1] - a[1])[0]?.[0] || 'ninguna';
+
+        res.json({
+            success: true,
+            days,
+            summary: {
+                totalSupportMsgs,
+                topByPain: topByPain ? { platform: topByPain.platform, painIndex: topByPain.painIndex, supportMsgs: topByPain.supportMsgs } : null,
+                topByVolume: topByVolume ? { platform: topByVolume.platform, supportMsgs: topByVolume.supportMsgs, activeClients: topByVolume.activeClients } : null,
+                topGlobalCause,
+                globalCauses
+            },
+            platforms: platformsList
+        });
+    } catch (e) {
+        console.error('[Analytics Support Pain Error]:', e.message);
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
 // Endpoint: Dinámica de perfiles libres y ocupados por plataforma y cuenta maestra
 app.get('/api/admin/analytics/free-profiles', async (req, res) => {
     try {
