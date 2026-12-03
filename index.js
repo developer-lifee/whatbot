@@ -10029,13 +10029,21 @@ REGLAS:
                 if (shouldAskNetflixOperatorManual(stateData, userAccounts, explicitlyWantsNew)) {
                     await message.reply("🤖 ¡Gracias! He recibido tu comprobante de pago. 🎉\n\nListo, me confirmas por favor localidad o municipio donde se va a usar y operador de internet\n\nEj. suba-movistar");
 
-                    userStates.set(userId, {
+                    const nextManualNetflixState = {
                         ...stateData,
                         state: 'awaiting_netflix_operator_post_payment',
-                        paymentMethod: check.bank || 'Transferencia',
-                        checkAmount: check.amount,
-                        leftoverAmount: leftoverAmount
-                    });
+                        paymentMethod: check.bank || stateData.paymentMethod || 'Transferencia',
+                        checkAmount: check.amount || stateData.total || null,
+                        leftoverAmount: leftoverAmount,
+                        isRenewal: stateData.isRenewal === true,
+                        timestamp: Date.now()
+                    };
+                    userStates.set(userId, nextManualNetflixState);
+                    const syncPhoneManual = String(stateData.realPhone || realPhone || '').replace(/\D/g, '');
+                    if (syncPhoneManual) {
+                        userStates.set(syncPhoneManual, nextManualNetflixState);
+                        userStates.set(`${syncPhoneManual}@c.us`, nextManualNetflixState);
+                    }
 
                     return;
                 }
@@ -12015,14 +12023,27 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
                 break;
             }
 
-            userStates.set(userId, { ...st, state: 'awaiting_payment_confirmation', netflixIsp: ispInfo });
+            const updatedPostOpState = {
+                ...st,
+                state: 'awaiting_payment_confirmation',
+                netflixIsp: ispInfo,
+                isRenewal: st.isRenewal === true,
+                timestamp: Date.now()
+            };
+            userStates.set(userId, updatedPostOpState);
+            const syncPhonePost = String(st.realPhone || realPhone || '').replace(/\D/g, '');
+            if (syncPhonePost) {
+                userStates.set(syncPhonePost, updatedPostOpState);
+                userStates.set(`${syncPhonePost}@c.us`, updatedPostOpState);
+            }
 
             // Si tenemos un matchId de Gmail precargado o auto-validación por llave/OCR, autovalidar y entregar credenciales inmediatamente!
+            const retryAmount = st.checkAmount || st.total || null;
             let activeMatchId = st.gmailMatchId || null;
-            if (!activeMatchId && st.checkAmount) {
+            if (!activeMatchId && retryAmount) {
                 try {
                     const { findMatchingPayment } = require('./gmailService');
-                    const lateMatch = await findMatchingPayment(st.checkAmount, 60, userId);
+                    const lateMatch = await findMatchingPayment(retryAmount, 60, userId);
                     if (lateMatch && lateMatch.id) activeMatchId = lateMatch.id;
                 } catch (e) { }
             }
@@ -12034,7 +12055,7 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
                     : `Auto-OCR Llave (${st.paymentMethod || 'Transferencia'})`;
                 const validationResult = await executePaymentValidation(
                     userId,
-                    { ...st, isRenewal: false, netflixIsp: ispInfo, total: st.checkAmount || st.total, paymentMethod: methodLabel },
+                    { ...st, isRenewal: st.isRenewal === true, netflixIsp: ispInfo, total: retryAmount, paymentMethod: methodLabel },
                     client,
                     userStates,
                     null,
@@ -12046,15 +12067,57 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
                         const groupChat = await client.getChatById(GROUP_ID);
                         if (false && groupChat) {
                             await groupChat.sendMessage(`✅ *PAGO AUTO-VALIDADO CON OPERADOR* (@${userId.replace('@c.us', '')})\n` +
-                                `Monto: $${st.checkAmount}\n` +
+                                `Monto: ${retryAmount}\n` +
                                 `Banco: ${st.paymentMethod || 'Bre-B'}\n` +
                                 `Operador: ${ispInfo}\n` +
-                                `ID Gmail: ${st.gmailMatchId}\n\n` +
+                                `ID Gmail: ${activeMatchId}\n\n` +
                                 `El bot ya entregó el servicio automáticamente.`);
                         }
                     } catch (e) { }
                     return;
                 }
+            } else if (retryAmount) {
+                const retryDelays = [15000, 35000, 60000];
+                retryDelays.forEach(delayMs => {
+                    setTimeout(async () => {
+                        try {
+                            const currSt = userStates.get(userId);
+                            if (!currSt || currSt.state !== 'awaiting_payment_confirmation') return;
+
+                            const { findMatchingPayment } = require('./gmailService');
+                            const match = await findMatchingPayment(retryAmount, 60, userId);
+                            if (match && match.id) {
+                                console.log(`[PAYMENT AUTO-RETRY NETFLIX] 🎉 ¡Pago encontrado en Gmail tras ${delayMs / 1000}s para ${userId}!`);
+                                const valRes = await executePaymentValidation(
+                                    userId,
+                                    {
+                                        ...currSt,
+                                        isRenewal: currSt.isRenewal === true,
+                                        netflixIsp: ispInfo,
+                                        total: retryAmount,
+                                        paymentMethod: `Gmail Match (${currSt.paymentMethod || 'Bre-B'})`
+                                    },
+                                    client,
+                                    userStates,
+                                    null,
+                                    match.id
+                                );
+                                if (valRes && valRes.success) {
+                                    await safeSend(null, `🤖 ¡Excelente noticia! 🎉 Tu pago de *${Number(retryAmount).toLocaleString('es-CO')}* COP acaba de ser verificado con éxito por el banco. Procedo a activar tu cuenta. ¡Muchas gracias por tu compra! 😊`, originalChatJid || userId, client);
+                                    try {
+                                        const groupChat = await client.getChatById(GROUP_ID);
+                                        if (groupChat) {
+                                            const displayTarget = syncPhonePost || userId.replace('@c.us', '').replace('@lid', '');
+                                            await groupChat.sendMessage(`✅ *PAGO NETFLIX AUTO-VALIDADO TRAS REINTENTO* (@${displayTarget})\nMonto: ${retryAmount}\nBanco: ${currSt.paymentMethod || 'Bre-B'}\nOperador: ${ispInfo}\nGmail ID: ${match.id}\nServicio entregado automáticamente.`);
+                                        }
+                                    } catch (e) { }
+                                }
+                            }
+                        } catch (rErr) {
+                            console.error(`[PAYMENT AUTO-RETRY NETFLIX Error ${delayMs / 1000}s]:`, rErr.message);
+                        }
+                    }, delayMs);
+                });
             }
 
             try {
@@ -13807,7 +13870,20 @@ async function handleAwaitingPaymentConfirmation(message, userId, isMedia = fals
 
         if (hasNetflix && !stateData.isRenewal) {
             await message.reply("🤖 ¡Gracias! He recibido tu comprobante de pago. 🎉\n\nListo, me confirmas por favor localidad o municipio donde se va a usar y operador de internet\n\nEj. suba-movistar");
-            userStates.set(userId, { ...stateData, state: 'awaiting_netflix_operator_post_payment', checkAmount: stateData.total || null });
+            const nextFallbackNetflixState = {
+                ...stateData,
+                state: 'awaiting_netflix_operator_post_payment',
+                paymentMethod: stateData.paymentMethod || (typeof check !== 'undefined' && check && check.bank) || 'Transferencia',
+                checkAmount: stateData.checkAmount || stateData.total || null,
+                isRenewal: stateData.isRenewal === true,
+                timestamp: Date.now()
+            };
+            userStates.set(userId, nextFallbackNetflixState);
+            const syncPhoneFallback = String(stateData.realPhone || realPhone || '').replace(/\D/g, '');
+            if (syncPhoneFallback) {
+                userStates.set(syncPhoneFallback, nextFallbackNetflixState);
+                userStates.set(`${syncPhoneFallback}@c.us`, nextFallbackNetflixState);
+            }
             return;
         }
 
