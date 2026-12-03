@@ -121,6 +121,83 @@ const getChatPauseState = (tenantId, chatId) => sessionCore.getChatPauseState(Nu
 const setChatPauseState = (tenantId, chatId, pauseMinutes = 30, reason = 'manual', opts = {}) =>
   sessionCore.setChatPauseState(Number(tenantId), chatId, pauseMinutes, reason, opts);
 
+// Registra pausas humanas en chats fríos (sin entrante reciente) para revertirlas si llega un mensaje CTWA en <30s
+const recentColdHumanPauses = new Map();
+
+function hasCtwaOrAutomatedMetadata(msg) {
+  if (!msg) return false;
+  const sysTypes = new Set(['e2e_notification', 'notification_template', 'gp2', 'call_log', 'protocol', 'ciphertext']);
+  if (msg.type && sysTypes.has(String(msg.type).toLowerCase())) return true;
+  const d = msg._data || {};
+  if (
+    d.ctwaContext ||
+    d.adContext ||
+    d.entryPointConversionSource ||
+    d.entryPointConversionApp ||
+    d.isFromTemplate === true ||
+    d.bizAutomated === true ||
+    d.isAutomated === true ||
+    d.isAutoReply === true ||
+    d.automatedGreetingMessageShown === true ||
+    d.greetingMessage === true
+  ) {
+    return true;
+  }
+  const subtype = String(d.subtype || '').toLowerCase();
+  if (/ctwa|greeting|welcome|biz_intro|ad_/.test(subtype)) return true;
+  return false;
+}
+
+function looksLikeAutomatedAdGreetingText(text) {
+  const norm = String(text || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^\p{L}\p{N}\s¿?¡!]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!norm || norm.length > 280) return false;
+  const startsWithGreeting = /^(?:[¡!¿?\s]*)(?:hola|bienvenid[oa]s?|buen(?:os|as)?\s+(?:dias|tardes|noches)|gracias\s+por)/.test(norm);
+  if (!startsWithGreeting) return false;
+  const hasAutoPrompt = /(te interesa|estas interesad|escribenos|te ayudamos|como podemos ayudarte|como te podemos ayudar|en que te podemos ayudar|gracias por comunicarte|gracias por escribirnos|gracias por contactarnos|mensaje automatico|cuentanos como podemos|dejanos tu mensaje)/.test(norm);
+  return hasAutoPrompt;
+}
+
+async function detectAutomatedOutboundGreeting(tenantId, targetChat, msg, manualBody) {
+  if (hasCtwaOrAutomatedMetadata(msg)) {
+    return { isAutomated: true, reason: 'wa_metadata', hasRecentInbound: false };
+  }
+  const [[recentIn]] = await pool.query(
+    `SELECT id FROM saas_bot_messages_log
+     WHERE tenant_id = ? AND customer_jid = ? AND direction = 'in'
+       AND created_at >= NOW() - INTERVAL 12 HOUR
+     ORDER BY id DESC LIMIT 1`,
+    [Number(tenantId), targetChat]
+  ).catch(() => [[]]);
+
+  const hasRecentInbound = Boolean(recentIn?.id);
+  if (!hasRecentInbound && looksLikeAutomatedAdGreetingText(manualBody)) {
+    return { isAutomated: true, reason: 'cold_chat_ad_greeting', hasRecentInbound: false };
+  }
+
+  // Si es un chat frío y exactamente el mismo texto ya se disparó en otro chat distinto en los últimos 7 días, es plantilla de anuncio
+  if (!hasRecentInbound && manualBody && manualBody.length >= 15) {
+    const [[repeated]] = await pool.query(
+      `SELECT id FROM saas_bot_messages_log
+       WHERE tenant_id = ? AND direction = 'out' AND message_type IN ('human', 'ad_greeting')
+         AND customer_jid != ? AND body = ?
+         AND created_at >= NOW() - INTERVAL 7 DAY
+       LIMIT 1`,
+      [Number(tenantId), targetChat, manualBody]
+    ).catch(() => [[]]);
+    if (repeated?.id) {
+      return { isAutomated: true, reason: 'repeated_ad_greeting', hasRecentInbound: false };
+    }
+  }
+
+  return { isAutomated: false, reason: null, hasRecentInbound };
+}
+
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 const randomBetween = (min, max) => Math.floor(Math.random() * (max - min + 1)) + min;
 
@@ -1577,6 +1654,19 @@ async function handleIncomingTenantMessage(tenantId, msg) {
   const sess = sessions.get(Number(tenantId));
   const remoteJid = await resolveCanonicalChatJid(tenantId, sess?.client, rawJid, msg).catch(() => rawJid);
 
+  // Capa 2 CTWA: si el mensaje entrante viene de un anuncio CTWA o llega <30s tras un saludo saliente en chat frío, revertir pausa falsa
+  const coldKey = `${Number(tenantId)}:${remoteJid}`;
+  const coldPausedAt = recentColdHumanPauses.get(coldKey);
+  const incomingIsCtwa = Boolean(msg?._data?.ctwaContext || msg?._data?.entryPointConversionSource);
+  if (coldPausedAt && (Date.now() - coldPausedAt <= 30000 || incomingIsCtwa)) {
+    const curPause = getChatPauseState(tenantId, remoteJid);
+    if (curPause.isPaused && curPause.reason === 'human') {
+      setChatPauseState(tenantId, remoteJid, 0);
+      recentColdHumanPauses.delete(coldKey);
+      console.log(`[SaaS Bot #${tenantId}] 📣 Anuncio CTWA / mensaje inicial en ${remoteJid}: se revirtió pausa falsa del saludo previo.`);
+    }
+  }
+
   // Agrupa ráfagas de mensajes del mismo cliente durante 5.5s antes de procesar en la cola humana
   const batchKey = `${tenantId}:${remoteJid}`;
   let batch = incomingBatches.get(batchKey);
@@ -1932,14 +2022,26 @@ async function startTenantSession(tenantId, options = {}) {
           return;
         }
 
+        const manualBody = String(msg.body || '').trim() || (msg.hasMedia ? '[Archivo enviado manualmente]' : '[Mensaje manual]');
+
+        // Capa 1 CTWA: ignorar saludos automáticos de anuncios Clic a WhatsApp o mensajes de bienvenida automáticos
+        const greetingCheck = await detectAutomatedOutboundGreeting(id, targetChat, msg, manualBody);
+        if (greetingCheck.isAutomated) {
+          console.log(`[SaaS Bot #${id}] 📣 Saludo automático de anuncio/bienvenida detectado en ${targetChat} (${greetingCheck.reason}) -> chat permanece en Auto.`);
+          await logTenantMessage(id, targetChat, 'out', 'ad_greeting', manualBody);
+          return;
+        }
+
         const tenant = await getTenantById(id).catch(() => null);
         const pauseMins = tenant && tenant.human_pause_minutes !== undefined ? Number(tenant.human_pause_minutes) : 30;
         if (pauseMins > 0) {
           setChatPauseState(id, targetChat, pauseMins, 'human');
+          if (!greetingCheck.hasRecentInbound) {
+            recentColdHumanPauses.set(`${id}:${targetChat}`, Date.now());
+          }
           console.log(`[SaaS Bot #${id}] 👤 Intervención humana detectada en ${targetChat} -> bot pausado ${pauseMins} min.`);
         }
 
-        const manualBody = String(msg.body || '').trim() || (msg.hasMedia ? '[Archivo enviado manualmente]' : '[Mensaje manual]');
         await logTenantMessage(id, targetChat, 'out', 'human', manualBody);
       } catch (e) {
         console.warn(`[SaaS Bot #${id}] Error en listener message_create:`, e.message);
