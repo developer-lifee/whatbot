@@ -11548,6 +11548,13 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
                         return;
                     }
 
+                    const isResolutionConfirm = /^(ya\s+me\s+dej[oó]|ya\s+pude|ya\s+funcion[oó]|ya\s+qued[oó]|ya\s+se\s+conect[oó]|ya\s+sirve|ya\s+entr[oó]|ya\s+est[aá](\s+listo)?|listo\s+ya\s+(me\s+dej[oó]|funcion[oó]|pude|qued[oó]))[!.,🙏😊👍\s]*$/i.test(cleanText);
+                    if (isResolutionConfirm) {
+                        console.log(`[Support Direct Answer] ✅ Cliente confirmó resolución ("${cleanText}") para @${userId}. Respondiendo cierre cordial.`);
+                        await safeReply(message, `¡Qué buena noticia! 😊 Cualquier otra cosa que necesites me escribes por aquí. 🙌`, userId);
+                        return;
+                    }
+
                     const isPureAckOrCourtesy = /^(si|s[ií]\s+se[nñ]or[a]?|ok|okay|okey|ah\s+okey(\s+gracias)?|gracias|muchas\s+gracias|listo|dale|claro|bueno|perfecto|entendido)[!.,🙏😊👍\s]*$/i.test(cleanText);
                     if (isPureAckOrCourtesy) {
                         console.log(`[Support Direct Answer] 🤫 Afirmación/cortesía corta ("${cleanText}") sin descripción de falla para @${userId}. Omitiendo prompt genérico de soporte.`);

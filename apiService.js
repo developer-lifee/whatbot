@@ -673,6 +673,64 @@ async function getAccountsByPhone(phoneNumber, contactName = null, force = false
       }
     }
 
+    // PRODUCTOS BOT SAAS (/mi-bot): Incluir suscripción activa de saas_bot_tenants como un producto más de Sheerit
+    try {
+      const { pool } = require('./database');
+      const normalizeName = (s) => String(s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+      const last10 = cleanInputPhone.length >= 10 ? cleanInputPhone.slice(-10) : '';
+      const [saasTenants] = await pool.query(
+        `SELECT id, business_name, owner_name, email, plan_name, wa_phone, wa_status,
+                messages_used_month, monthly_message_limit, expires_at, status, is_bot_active
+         FROM saas_bot_tenants
+         WHERE status != 'deleted'
+         LIMIT 100`
+      );
+      if (saasTenants && saasTenants.length > 0) {
+        const candidateNames = new Set();
+        if (contactName) candidateNames.add(normalizeName(contactName));
+        if (userAccounts.length > 0) {
+          const n = normalizeName(`${userAccounts[0].Nombre || userAccounts[0].nombre || ''} ${userAccounts[0].Apellido || userAccounts[0].apellido || ''}`);
+          if (n) candidateNames.add(n);
+        }
+        for (const t of saasTenants) {
+          const tPhone = String(t.wa_phone || '').replace(/\D/g, '');
+          const phoneMatch = Boolean(last10 && tPhone.length >= 10 && tPhone.slice(-10) === last10);
+          const tOwnerNorm = normalizeName(t.owner_name);
+          const tOwnerTokens = tOwnerNorm.split(' ').filter(w => w.length >= 3);
+          let nameMatch = false;
+          if (!phoneMatch && tOwnerTokens.length >= 2) {
+            for (const cand of candidateNames) {
+              const candTokens = cand.split(' ').filter(w => w.length >= 3);
+              if (candTokens.length >= 2 && candTokens[0] === tOwnerTokens[0] && candTokens[1] === tOwnerTokens[1]) {
+                nameMatch = true;
+                break;
+              }
+            }
+          }
+          if (phoneMatch || nameMatch) {
+            const expIso = t.expires_at ? new Date(t.expires_at).toISOString().slice(0, 10) : '';
+            const liveWa = t.wa_status || 'DISCONNECTED';
+            userAccounts.push({
+              Streaming: `BOT SAAS /mi-bot (${t.business_name})`,
+              Nombre: t.owner_name || t.business_name,
+              Apellido: '',
+              correo: t.email || '',
+              contraseña: 'Acceso en https://sheerit.co/mi-bot',
+              numero: t.wa_phone || cleanInputPhone,
+              deben: expIso,
+              vencimiento: expIso,
+              observaciones: `Plan: ${t.plan_name || 'Bot SaaS'} | Estado WhatsApp Bot: ${liveWa} | Mensajes ciclo: ${t.messages_used_month || 0}/${t.monthly_message_limit || 500} | Panel: https://sheerit.co/mi-bot (botón "Reportar problema" para soporte técnico del bot)`,
+              _isSaasBotProduct: true,
+              _saasTenantId: t.id,
+              _saasWaStatus: liveWa
+            });
+          }
+        }
+      }
+    } catch (saasErr) {
+      console.warn('[getAccountsByPhone] Error consultando saas_bot_tenants:', saasErr.message);
+    }
+
     return userAccounts;
   } catch (error) {
     console.error("[API Service] Error buscando cuentas por número:", error);
