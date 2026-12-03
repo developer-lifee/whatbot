@@ -10069,7 +10069,7 @@ REGLAS:
 
                 globalLastPaymentUserId = userId; // Guardamos en memoria para que el admin solo diga "@bot confirmar"
 
-                const AUTO_KEYS = ['0087387259'];
+                const AUTO_KEYS = ['0087387259', '46772753713', '1032936324'];
                 const normalizeKey = (k) => (k || '').replace(/[\s\-\.]/g, '');
                 const rawKey = normalizeKey(check.destinationKey);
                 const rawName = (check.destinationName || '').toUpperCase();
@@ -13266,10 +13266,10 @@ async function handleAwaitingPaymentConfirmation(message, userId, isMedia = fals
             try {
                 const { isPaymentReceipt } = require('./aiService');
 
-                // Llave de validación AUTOMÁTICA (Bre-V - aparece en el comprobante del cliente)
-                const AUTO_KEYS = ['0087387259'];
-                // Llaves de validación MANUAL (también son nuestras, pero requieren revisión de asesor)
-                const MANUAL_KEYS = ['46772753713', '1032936324', '3118587974'];
+                // Llaves de validación AUTOMÁTICA (Bre-V 0087387259, CC 1032936324 y Bancolombia Ahorros 46772753713 -> alertas en Gmail)
+                const AUTO_KEYS = ['0087387259', '46772753713', '1032936324'];
+                // Llaves de validación MANUAL (requieren revisión de asesor)
+                const MANUAL_KEYS = ['3118587974', '24111572331'];
                 const ALL_VALID_KEYS = [...AUTO_KEYS, ...MANUAL_KEYS];
                 const normalizeKey = (k) => (k || '').replace(/[\s\-\.]/g, '');
 
