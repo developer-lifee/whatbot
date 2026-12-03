@@ -6041,7 +6041,17 @@ async function processAccountVerificationCode(message, userId, targetAccount, re
             try {
                 const nameLower = streamingName.toLowerCase();
                 const isClaude = nameLower.includes('claude');
-                const searchFilter = isClaude ? '(claude OR anthropic)' : '';
+                let searchFilter = '';
+                if (isClaude) searchFilter = '(claude OR anthropic)';
+                else if (nameLower.includes('youtube')) searchFilter = '(youtube OR google)';
+                else if (nameLower.includes('netflix')) searchFilter = 'netflix';
+                else if (nameLower.includes('disney') || nameLower.includes('star')) searchFilter = '(disney OR star)';
+                else if (nameLower.includes('amazon') || nameLower.includes('prime')) searchFilter = '(amazon OR prime)';
+                else if (nameLower.includes('hbo') || nameLower.includes('max')) searchFilter = '(max OR hbo)';
+                else if (nameLower.includes('paramount')) searchFilter = 'paramount';
+                else if (nameLower.includes('gpt') || nameLower.includes('chatgpt')) searchFilter = '(openai OR chatgpt)';
+                else if (nameLower.includes('canva')) searchFilter = 'canva';
+                else if (nameLower.includes('apple')) searchFilter = 'apple';
                 let codes = await findRecentCodes(accountEmail, 10, searchFilter, streamingName);
 
                 if (codes && codes.length > 0 && nameLower.includes('netflix')) {
@@ -9096,11 +9106,12 @@ REGLAS:
         ];
         const isRecentPaymentState = currentStateData && paymentConfirmationStatesList.includes(currentStateData.state) && (!currentStateData.timestamp || (Date.now() - currentStateData.timestamp < 4 * 3600 * 1000));
         const hasPaymentWord = lowerBody.includes('qr') || lowerBody.includes('barras') || lowerBody.includes('pago') || lowerBody.includes('comprobante') || lowerBody.includes('recibo') || lowerBody.includes('abono') || lowerBody.includes('transferencia');
-        const isPurchaseOrPriceQuery = /\b(comprar|precio|valor|cu[aá]nto\s+cuesta|cotizar|renovar)\b/i.test(lowerBody);
-        const hasAccessRequestKeyword = !isPurchaseOrPriceQuery && (lowerBody.includes('necesito acceso') || lowerBody.includes('dame acceso') || /\bacceso\b/i.test(lowerBody));
+        const isPurchaseOrPriceQuery = /\b(comprar|precio|valor|cu[aá]nto\s+cuesta|cotizar|renovar|renovaci[oó]n|pagu[eé])\b/i.test(lowerBody);
+        const isAccessLossOrSupportComplaint = /\b(no\s+tengo\s+acceso|no\s+he\s+tenido\s+acceso|sin\s+acceso|no\s+funciona|ni\s+ayer|desactivad[oa]|suspendid[oa]|vencid[oa]|no\s+me\s+deja\s+entrar)\b/i.test(lowerBody);
+        const hasAccessRequestKeyword = !isPurchaseOrPriceQuery && !isAccessLossOrSupportComplaint && (lowerBody.includes('necesito acceso') || lowerBody.includes('dame acceso') || /\bacceso\b/i.test(lowerBody));
         const hasExplicitCodeKeyword = wantsCodeKeywords.some(kw => lowerBody.includes(kw)) || hasAccessRequestKeyword || /\b(c[oó]dig[oó]+|code)\b/i.test(lowerBody) || /clau(de)?\s*code/i.test(lowerBody);
         const isPaymentOrReceipt = (isRecentPaymentState && (hasPaymentWord || (!hasExplicitCodeKeyword && !isCodeScreenFromImage))) || (hasVisualMedia && hasPaymentWord);
-        let hasCodeKeyword = (hasExplicitCodeKeyword || isCodeScreenFromImage) && !isPaymentOrReceipt;
+        let hasCodeKeyword = (hasExplicitCodeKeyword || isCodeScreenFromImage) && !isPaymentOrReceipt && !(isAccessLossOrSupportComplaint && !/\b(c[oó]dig[oó]+|code|2fa|token)\b/i.test(lowerBody));
         const { isCodeFailureReport } = require('./totpService');
         const isGenericAckOnly = /^(ya|listo)[\s?!.]*$/i.test(lowerBody.trim());
         const isCodeFollowUpMsg = isCodeFailureReport(lowerBody) || /^(ya\s*(lo\s*)?(envi[eé]|ped[ií]|solicit[eé]|mand[eé])|ya|listo|no\s*(me\s*)?llega|no\s+lo\s+tengo|a[uú]n\s+no|todav[ií]a\s+no)[\s?!.]*$/i.test(lowerBody.trim()) || (lowerBody.split(/\s+/).length <= 6 && (lowerBody.includes('ya lo envie') || lowerBody.includes('ya lo envié') || lowerBody.includes('ya lo pedi') || lowerBody.includes('ya lo pedí') || lowerBody.includes('no lo tengo') || lowerBody.includes('no me llega')));

@@ -503,11 +503,43 @@ function isValidVerificationCode(code, fullText) {
 }
 
 /**
+ * Valida que el asunto, remitente o snippet del correo coincida con la plataforma solicitada
+ * para evitar entregar códigos de otro servicio en buzones compartidos.
+ */
+function matchesRequestedPlatform(streamingName, subject, from, snippet = '') {
+    if (!streamingName) return true;
+    const plat = String(streamingName).trim().toLowerCase();
+    if (!plat) return true;
+
+    const context = `${subject || ''} ${from || ''} ${snippet || ''}`.toLowerCase();
+
+    if (plat.includes('claude')) return /claude|anthropic/.test(context);
+    if (plat.includes('youtube')) return /youtube|google/.test(context);
+    if (plat.includes('netflix')) return /netflix/.test(context);
+    if (plat.includes('disney') || plat.includes('star')) return /disney|star\+|starplus/.test(context);
+    if (plat.includes('amazon') || plat.includes('prime')) return /amazon|prime/.test(context);
+    if (plat.includes('hbo') || plat.includes('max')) return /\bmax\b|hbo/.test(context);
+    if (plat.includes('paramount')) return /paramount/.test(context);
+    if (plat.includes('gpt') || plat.includes('chatgpt')) return /openai|chatgpt/.test(context);
+    if (plat.includes('canva')) return /canva/.test(context);
+    if (plat.includes('apple')) return /apple|icloud/.test(context);
+    if (plat.includes('crunchyroll')) return /crunchyroll/.test(context);
+    if (plat.includes('spotify')) return /spotify/.test(context);
+    if (plat.includes('vix')) return /\bvix\b/.test(context);
+
+    const tokens = plat.split(/\s+/).filter(t => t.length >= 3);
+    if (tokens.length === 0) return true;
+    return tokens.some(t => context.includes(t));
+}
+
+/**
  * Busca códigos de verificación (OTP) o inicios de sesión en los últimos minutos en una cuenta específica.
  * @param {string} email El correo donde buscar.
  * @param {number} toleranceMinutes Tiempo máximo hacia atrás.
+ * @param {string} searchQuery Filtro de búsqueda opcional para Gmail.
+ * @param {string} streamingName Plataforma solicitada para validar asunto/remitente.
  */
-async function findRecentCodes(email, toleranceMinutes = 10, searchQuery = '') {
+async function findRecentCodes(email, toleranceMinutes = 10, searchQuery = '', streamingName = '') {
     if (!email) {
         console.error("[GMAIL CODES] ❌ No se proporcionó un email para buscar códigos.");
         return [];
@@ -553,10 +585,15 @@ async function findRecentCodes(email, toleranceMinutes = 10, searchQuery = '') {
             if (!isRelevantSubject) continue;
 
             const snippet = fullMsg.data.snippet || '';
+            const decodedSnippet = decodeQuotedPrintable(snippet);
+
+            if (streamingName && !matchesRequestedPlatform(streamingName, decodedSubject, decodedFrom, decodedSnippet)) {
+                continue;
+            }
+
             const parts = getMessageParts(fullMsg.data.payload);
             const decodedText = decodeQuotedPrintable(parts.text || "");
             const decodedHtml = decodeQuotedPrintable(parts.html || "");
-            const decodedSnippet = decodeQuotedPrintable(snippet);
 
             // Combinar snippet, texto plano y HTML para no perder códigos que solo aparecen en el cuerpo HTML
             // Eliminar URLs completas y UUIDs (ej. messageGuid partido en varias líneas) para evitar extraer números/IDs falsos dentro de enlaces
