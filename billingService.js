@@ -579,6 +579,9 @@ function getPlatformPriceFromExcel(accountOrStreaming, platforms = [], inputToUs
                     if (isPersonal) {
                         const persPlan = p.plans.find(pl => pl.isPersonalEmail || (pl.name && (pl.name.toLowerCase().includes('personal') || pl.name.toLowerCase().includes('tu correo') || pl.name.toLowerCase().includes('extra'))));
                         if (persPlan && persPlan.price) return persPlan.price;
+                        // Si la plataforma solo tiene 1 plan oficial (ej. YouTube Premium = $15.000) o precio base vigente en catálogo, priorizar el catálogo sobre Ingreso Mensual2 histórico de Excel
+                        if (p.plans.length === 1 && p.plans[0].price) return Number(p.plans[0].price);
+                        if (p.price) return Number(p.price);
                         if (fallbackExcelPrice > 0) return fallbackExcelPrice;
                     } else {
                         const sharedPlan = p.plans.find(pl => !pl.isPersonalEmail && (pl.name && (
