@@ -1166,6 +1166,46 @@ function extractHistoricoFlatRows(matriz2D) {
  * @param {Object} updates - Un objeto con las columnas a actualizar { "columna": "nuevo_valor" }.
  * @returns {Promise<Object>} - La respuesta de la API.
  */
+// Cola secuencial de escritura a Microsoft Graph (OneDrive) para evitar bloqueos HTTP y throttling 429 en lotes
+const graphBackgroundQueue = [];
+let isDrainingGraphQueue = false;
+
+async function drainGraphBackgroundQueue() {
+  if (isDrainingGraphQueue) return;
+  isDrainingGraphQueue = true;
+  try {
+    while (graphBackgroundQueue.length > 0) {
+      const job = graphBackgroundQueue.shift();
+      if (!job) continue;
+      let synced = false;
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        try {
+          await writeRowToGraphDirect(job.rowNumber, job.updates);
+          synced = true;
+          break;
+        } catch (gErr) {
+          if (attempt < 3) await new Promise(r => setTimeout(r, attempt * 2000));
+          else console.warn(`[API Service] ⚠️ Sync BG Graph falló (Fila ${job.rowNumber}): ${gErr.message}`);
+        }
+      }
+      if (!synced) {
+        try {
+          const pendingPath = path.join(__dirname, 'pending_excel_updates.json');
+          let pendingList = [];
+          if (fs.existsSync(pendingPath)) {
+            try { pendingList = JSON.parse(fs.readFileSync(pendingPath, 'utf8')); } catch {}
+          }
+          pendingList.push({ rowNumber: job.rowNumber, updates: job.updates, timestamp: new Date().toISOString() });
+          fs.writeFileSync(pendingPath, JSON.stringify(pendingList, null, 2));
+          console.warn(`[API Service] ⚠️ Sync BG encolada en pending_excel_updates.json (Fila ${job.rowNumber}).`);
+        } catch {}
+      }
+    }
+  } finally {
+    isDrainingGraphQueue = false;
+  }
+}
+
 async function updateExcelData(rowNumber, updates, options = {}) {
   try {
     if (updates && typeof updates === 'object') {
@@ -1182,9 +1222,10 @@ async function updateExcelData(rowNumber, updates, options = {}) {
       dbResult = await updateInventorySlot(rowNumber, updates);
     }
 
-    // Modo rápido (backgroundGraphSync): actualiza MariaDB + caché local de inmediato (<30ms)
-    // y sincroniza Excel Online en segundo plano con los mismos reintentos y cola de respaldo.
-    if (options && options.backgroundGraphSync) {
+    // Modo rápido por defecto cuando MariaDB está activo (salvo que se pida { syncGraphNow: true }):
+    // actualiza MariaDB + caché local de inmediato (<30ms) y sincroniza Excel Online en cola secuencial en segundo plano.
+    const useBackgroundSync = Boolean(options?.backgroundGraphSync || (USE_MARIADB_INVENTORY && !options?.syncGraphNow));
+    if (useBackgroundSync) {
       try {
         const localCachePath = path.join(__dirname, 'excel_cache.json');
         if (fs.existsSync(localCachePath)) {
@@ -1205,32 +1246,8 @@ async function updateExcelData(rowNumber, updates, options = {}) {
       rawDataCache = null;
       rawDataCacheTime = 0;
 
-      const updatesClone = { ...updates };
-      setImmediate(async () => {
-        let synced = false;
-        for (let attempt = 1; attempt <= 3; attempt++) {
-          try {
-            await writeRowToGraphDirect(rowNumber, updatesClone);
-            synced = true;
-            break;
-          } catch (gErr) {
-            if (attempt < 3) await new Promise(r => setTimeout(r, attempt * 2000));
-            else console.warn(`[API Service] ⚠️ Sync BG Graph falló (Fila ${rowNumber}): ${gErr.message}`);
-          }
-        }
-        if (!synced) {
-          try {
-            const pendingPath = path.join(__dirname, 'pending_excel_updates.json');
-            let pendingList = [];
-            if (fs.existsSync(pendingPath)) {
-              try { pendingList = JSON.parse(fs.readFileSync(pendingPath, 'utf8')); } catch {}
-            }
-            pendingList.push({ rowNumber, updates: updatesClone, timestamp: new Date().toISOString() });
-            fs.writeFileSync(pendingPath, JSON.stringify(pendingList, null, 2));
-            console.warn(`[API Service] ⚠️ Sync BG encolada en pending_excel_updates.json (Fila ${rowNumber}).`);
-          } catch {}
-        }
-      });
+      graphBackgroundQueue.push({ rowNumber, updates: { ...updates } });
+      setImmediate(() => { drainGraphBackgroundQueue().catch(() => {}); });
 
       return { ...(dbResult || { success: true }), rowNumber, excelSynced: 'queued', updates };
     }
