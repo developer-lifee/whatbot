@@ -642,7 +642,7 @@ async function recordNewSale(userId, userState, paymentMethod, overrideMonths = 
                     "Columna4": nextPaymentDate,
                     "observaciones": `Renovación Dashboard${renDebtTag} - ${new Date().toLocaleDateString()}`
                 };
-                await updateExcelData(targetRow, updates);
+                await updateExcelData(targetRow, updates, { backgroundGraphSync: true });
                 try {
                     const { resetDeviceUsage } = require('./deviceLimitService');
                     resetDeviceUsage(phone, excelRow.correo || excelRow.Correo || realStreamingName, excelRow.Nombre || excelRow.nombre || null);
@@ -935,7 +935,7 @@ async function recordNewSale(userId, userState, paymentMethod, overrideMonths = 
                     "Columna4": nextPaymentDate,
                     "observaciones": `Renovación Auto${autoRenDebtTag} - ${new Date().toLocaleDateString()}`
                 };
-                await updateExcelData(finalRow, updates);
+                await updateExcelData(finalRow, updates, { backgroundGraphSync: true });
                 const renewalEmail = matchedRow.correo || matchedRow.Correo || "";
                 const renewalPlatName = matchedRow.Streaming || platformName;
                 const renewalItemsCount = Math.max(1, (userState.items || []).length);
@@ -1121,7 +1121,7 @@ async function recordNewSale(userId, userState, paymentMethod, overrideMonths = 
                     updates["customer mail"] = userState.correo;
                 }
 
-                await updateExcelData(slot.index, updates);
+                await updateExcelData(slot.index, updates, { backgroundGraphSync: true });
                 // Marcar el row en nuestro array local como usado para evitar colisiones
                 if (allRows[slot.index - 2]) {
                     allRows[slot.index - 2].whatsapp = phone;

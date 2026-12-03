@@ -549,9 +549,12 @@ async function executePaymentValidation(userId, userState, client, userStates, a
         : (userState.paymentMethod || 'Auto-OCR Llave');
     let enrichedState = { ...userState, gmailMatchId: userState.gmailMatchId || matchId || null };
     let results;
+    console.log(`[Payment Auto-Validate] ▶️ Iniciando recordNewSale para ${userId} (monto: $${amount}, método: ${paymentLabel})...`);
     try {
         results = await recordNewSale(userId, enrichedState, paymentLabel);
+        console.log(`[Payment Auto-Validate] ✅ recordNewSale finalizado para ${userId} (${Array.isArray(results) ? results.length : 0} ítem(s)).`);
     } catch (saleErr) {
+        console.error(`[Payment Auto-Validate] ❌ Error en recordNewSale para ${userId}:`, saleErr.message);
         if (matchId) processedGmailMatchIds.delete(String(matchId));
         throw saleErr;
     }
@@ -626,7 +629,7 @@ async function executePaymentValidation(userId, userState, client, userStates, a
     if (userState.isRenewal && !anySuccess) {
         report += `\n⚠️ *ATENCIÓN:* Excel NO fue actualizado automáticamente para esta renovación. Por favor actualiza la fecha en Excel manualmente.`;
     }
-    console.log(`[Payment Auto-Validate] ✅ Registro en Excel completado para ${userId}`);
+    console.log(`[Payment Auto-Validate] ✅ Registro local/cola completado para ${userId}`);
 
     if (adminMessage) {
         await adminMessage.reply(report);
@@ -644,7 +647,9 @@ async function executePaymentValidation(userId, userState, client, userStates, a
                 if (userState.leftoverAmount && userState.leftoverAmount >= 2000) {
                     renewalMsg += `\n\n💰 *Nota:* Tienes un saldo a favor de *$${userState.leftoverAmount.toLocaleString('es-CO')}* COP. Un asesor lo revisará con calma. 😊`;
                 }
+                console.log(`[Payment Auto-Validate] 📤 Enviando confirmación de renovación inmediata a ${targetJid}...`);
                 await client.sendMessage(targetJid, renewalMsg);
+                console.log(`[Payment Auto-Validate] ✅ Confirmación de renovación enviada a ${targetJid}.`);
                 syncUserStateAcrossKeys(userStates, userId, targetJid, userState, { state: 'main_menu', nombre: userState.nombre, chatJid: targetJid, lastPaymentValidated: Date.now() });
                 return { success: true };
             }
@@ -698,7 +703,9 @@ async function executePaymentValidation(userId, userState, client, userStates, a
                     } catch (e) { }
                 }
 
+                console.log(`[Payment Auto-Validate] 📤 Enviando credenciales inmediatas a ${targetJid}...`);
                 await client.sendMessage(targetJid, credentialsMsg);
+                console.log(`[Payment Auto-Validate] ✅ Credenciales enviadas exitosamente a ${targetJid}.`);
 
                 if (manualItems.length > 0) {
                     const newManualItems = manualItems.filter(item => item.type !== 'renewal');
@@ -835,7 +842,9 @@ async function executePaymentValidation(userId, userState, client, userStates, a
                     const venc = successfulRenewals[0].vencimiento ? formatVencimientoDate(successfulRenewals[0].vencimiento) : "";
                     const vencLine = venc ? `\n📅 *Nueva fecha de vencimiento:* ${venc}` : "";
                     const successMsg = `🤖 ¡Tu pago ha sido verificado con éxito! 🎉\n\nTu suscripción de *${renewalPlats}* ha sido renovada exitosamente.${vencLine}\n\n¡Gracias por renovar con Sheerit! 😊`;
+                    console.log(`[Payment Auto-Validate] 📤 Enviando confirmación de renovación inmediata a ${targetJid}...`);
                     await client.sendMessage(targetJid, successMsg);
+                    console.log(`[Payment Auto-Validate] ✅ Confirmación de renovación enviada a ${targetJid}.`);
                     await removeLabelFromChat(userId, client, ['pago', 'revisión', 'manual']);
                     syncUserStateAcrossKeys(userStates, userId, targetJid, userState, { state: 'main_menu', nombre: userState.nombre, chatJid: targetJid, lastPaymentValidated: Date.now() });
                     return { success: true };
