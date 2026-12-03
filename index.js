@@ -5738,6 +5738,19 @@ async function processFallbackWithEscalation(message, userId, isMedia, mediaData
     }
 
     if (fallbackResult.needsEscalation) {
+        const { maybeForwardUnpaidNetAccountToProvider } = require('./services/providerEscalationService');
+        maybeForwardUnpaidNetAccountToProvider({
+            client,
+            message,
+            userId,
+            userAccounts,
+            replyText: fallbackResult.replyMessage || '',
+            captionText: message.body || '',
+            mediaData,
+            resolveJidForPhone,
+            adminGroupId: GROUP_ID
+        }).catch(err => console.error('[ProviderEscalation fallback] Error:', err.message));
+
         const { isSupportOpen, getSupportScheduleConfig, getQueuePosition } = require('./supportScheduleService');
         const supportStatus = await isSupportOpen();
 
@@ -11535,6 +11548,19 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
                         await safeReply(message, `🤖 ¡Hola! He recibido la captura de pantalla del error que me enviaste. 📺\n\nYa notifiqué a nuestro equipo de soporte técnico para revisar la falla y darte solución lo antes posible. ¡Gracias por tu paciencia! 😊`, userId);
                     }
 
+                    const { maybeForwardUnpaidNetAccountToProvider } = require('./services/providerEscalationService');
+                    maybeForwardUnpaidNetAccountToProvider({
+                        client,
+                        message,
+                        userId,
+                        userAccounts: (turnContext && turnContext.userAccounts) || [],
+                        replyText: fallbackMsg,
+                        captionText: [message.body || '', precomputedDesc || ''].filter(Boolean).join(' '),
+                        mediaData,
+                        resolveJidForPhone,
+                        adminGroupId: GROUP_ID
+                    }).catch(err => console.error('[ProviderEscalation support_media] Error:', err.message));
+
                     const prevSt = userStates.get(userId) || {};
                     const captionReason = (message.body || '').trim() || 'Captura de pantalla de error enviada por el cliente';
                     userStates.set(userId, {
@@ -11598,6 +11624,17 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
                             console.log(`[Support Direct Answer] Respondiendo duda técnica/soporte directamente con IA a @${userId}`);
                             await safeReply(message, fallbackMsg, userId);
                             if (dispatchRes.needsEscalation) {
+                                const { maybeForwardUnpaidNetAccountToProvider } = require('./services/providerEscalationService');
+                                maybeForwardUnpaidNetAccountToProvider({
+                                    client,
+                                    message,
+                                    userId,
+                                    userAccounts: (turnContext && turnContext.userAccounts) || [],
+                                    replyText: fallbackMsg,
+                                    captionText: message.body || '',
+                                    resolveJidForPhone,
+                                    adminGroupId: GROUP_ID
+                                }).catch(err => console.error('[ProviderEscalation support_text] Error:', err.message));
                                 userStates.set(userId, { state: 'waiting_human', waitingCount: 0, waiting_human_mode: 'bot', nombre: foundName });
                             }
                             return;
