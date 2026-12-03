@@ -2,13 +2,18 @@ const http = require('http');
 
 const WORKER_HOST = '127.0.0.1';
 const WORKER_PORT = Number(process.env.WA_WORKER_PORT || 3001);
+const SAAS_WORKER_PORT = Number(process.env.SAAS_WORKER_PORT || 3002);
 const WORKER_BASE_URL = process.env.WA_WORKER_URL || `http://${WORKER_HOST}:${WORKER_PORT}`;
 const INTERNAL_BRIDGE_KEY = process.env.WA_BRIDGE_KEY || process.env.SESSION_SECRET || 'sheerit-internal-wa-bridge-v1';
 
-// Rutas que dependen de sesiones vivas en memoria de Puppeteer / WhatsApp Web / saasBotManager
-const WORKER_PROXY_PREFIXES = [
+// Rutas del motor SaaS (/mi-bot, clientes como Kromex) -> proceso dedicado sheerit-saas-worker (127.0.0.1:3002)
+const SAAS_PROXY_PREFIXES = [
   '/api/saas-bot',
-  '/api/admin/saas-bots',
+  '/api/admin/saas-bots'
+];
+
+// Rutas del bot principal de Sheerit (WhatsApp Web, tickets, QR) -> worker whatbot (127.0.0.1:3001)
+const WORKER_PROXY_PREFIXES = [
   '/api/whatsapp',
   '/api/admin/whatsapp',
   '/api/admin/tickets',
@@ -19,28 +24,36 @@ const WORKER_PROXY_PREFIXES = [
   '/api/events'
 ];
 
-function shouldProxyToWorker(reqPath) {
+function resolveProxyTarget(reqPath) {
   const clean = String(reqPath || '').split('?')[0];
-  return WORKER_PROXY_PREFIXES.some(prefix => clean === prefix || clean.startsWith(`${prefix}/`));
+  if (SAAS_PROXY_PREFIXES.some(prefix => clean === prefix || clean.startsWith(`${prefix}/`))) {
+    return { port: SAAS_WORKER_PORT, label: 'sheerit-saas-worker' };
+  }
+  if (WORKER_PROXY_PREFIXES.some(prefix => clean === prefix || clean.startsWith(`${prefix}/`))) {
+    return { port: WORKER_PORT, label: 'whatbot' };
+  }
+  return null;
 }
 
 /**
- * Middleware transparente en sheerit-api (puerto 3000) que reenvía únicamente las rutas
- * que necesitan las sesiones vivas de WhatsApp Web hacia whatbot (127.0.0.1:3001).
+ * Middleware transparente en sheerit-api (puerto 3000) que reenvía:
+ * - /api/saas-bot* y /api/admin/saas-bots* -> sheerit-saas-worker (127.0.0.1:3002)
+ * - /api/admin/tickets*, /api/whatsapp*, /api/qr, /api/events -> whatbot (127.0.0.1:3001)
  * Soporta JSON, multipart/form-data (audios/imágenes) y SSE sin corromper streams.
  */
 function createWaWorkerProxyMiddleware() {
   return (req, res, next) => {
-    if (!shouldProxyToWorker(req.path)) return next();
+    const target = resolveProxyTarget(req.path);
+    if (!target) return next();
 
     const headers = { ...req.headers };
-    headers.host = `${WORKER_HOST}:${WORKER_PORT}`;
+    headers.host = `${WORKER_HOST}:${target.port}`;
     headers['x-forwarded-by'] = 'sheerit-api';
 
     const proxyReq = http.request(
       {
         hostname: WORKER_HOST,
-        port: WORKER_PORT,
+        port: target.port,
         path: req.originalUrl || req.url,
         method: req.method,
         headers,
@@ -58,16 +71,16 @@ function createWaWorkerProxyMiddleware() {
     );
 
     proxyReq.on('timeout', () => {
-      proxyReq.destroy(new Error('Worker timeout'));
+      proxyReq.destroy(new Error(`${target.label} timeout`));
     });
 
     proxyReq.on('error', (err) => {
       if (res.headersSent) return;
-      console.warn(`[sheerit-api -> whatbot proxy] ${req.method} ${req.originalUrl} falló: ${err.message}`);
+      console.warn(`[sheerit-api -> ${target.label} proxy] ${req.method} ${req.originalUrl} falló: ${err.message}`);
       res.status(503).json({
         success: false,
         workerRestarting: true,
-        message: 'El motor de WhatsApp se está reiniciando (~10s). Los demás módulos del panel siguen funcionando con normalidad.'
+        message: `El servicio ${target.label} se está reiniciando (~10s). Los demás módulos del panel siguen funcionando con normalidad.`
       });
     });
 

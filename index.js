@@ -4635,9 +4635,13 @@ server.listen(port, listenHost, () => {
         console.log('⚡ [sheerit-api] Modo API desacoplado listo: sirviendo peticiones web sin Chromium/Puppeteer.');
         return;
     }
-    setTimeout(() => {
-        require('./services/saasBotManager').autoRestoreSavedSessions().catch(() => {});
-    }, 8000);
+    if (PROCESS_ROLE === 'all') {
+        setTimeout(() => {
+            require('./services/saasBotManager').autoRestoreSavedSessions().catch(() => {});
+        }, 8000);
+    } else {
+        console.log('ℹ️ [whatbot] Sesiones Bots SaaS (/mi-bot) delegadas al proceso dedicado sheerit-saas-worker (127.0.0.1:3002).');
+    }
 
     // Heartbeat cada 2 minutos (con detector anti-zombie de estados atascados OPENING / DISCONNECTED)
     let nonConnectedHeartbeatCount = 0;

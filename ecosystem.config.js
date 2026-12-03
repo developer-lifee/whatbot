@@ -9,6 +9,7 @@ module.exports = {
         PROCESS_ROLE: 'api',
         PORT: 3000,
         WA_WORKER_PORT: 3001,
+        SAAS_WORKER_PORT: 3002,
         WA_WORKER_URL: 'http://127.0.0.1:3001'
       },
       max_memory_restart: '700M',
@@ -24,6 +25,20 @@ module.exports = {
         PORT: 3001
       },
       max_memory_restart: '1800M',
+      restart_delay: 3000
+    },
+    {
+      name: 'sheerit-saas-worker',
+      script: 'saasWorker.js',
+      cwd: '/root/whatbot',
+      env: {
+        NODE_ENV: 'production',
+        PROCESS_ROLE: 'saas',
+        PORT: 3002,
+        WA_WORKER_PORT: 3001,
+        WA_WORKER_URL: 'http://127.0.0.1:3001'
+      },
+      max_memory_restart: '1500M',
       restart_delay: 3000
     }
   ]
