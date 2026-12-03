@@ -1576,10 +1576,37 @@ app.post('/api/admin/actions/send-info', async (req, res) => {
     }
 });
 
+const recentDirectSalesLock = new Map(); // Anti-doble-clic / idempotencia (25s)
+
 app.post('/api/admin/sales/create', async (req, res) => {
+    let lockKey = null;
     try {
-        const { phone, name, items, duration, total, isRenewal, paymentMethod, customExpirationDate, operador, netflixIsp, customerMail, password } = req.body;
+        const { phone, name, items, duration, total, isRenewal, paymentMethod, customExpirationDate, operador, netflixIsp, customerMail, idempotencyKey, password } = req.body;
         if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
+
+        // Protección anti-duplicados: si llega un doble clic o reintento en <25s para el mismo cliente/servicios, NO asignar 2 cupos
+        const cleanLockPhone = String(phone || '').replace(/\D/g, '').slice(-10);
+        const itemsSig = (Array.isArray(items) ? items : [])
+            .map(it => `${String(it.platformName || '').trim().toLowerCase()}:${String(it.planName || '').trim().toLowerCase()}:${String(it.preferredEmail || it.correo || '').trim().toLowerCase()}`)
+            .sort()
+            .join('|');
+        lockKey = idempotencyKey
+            ? `idem:${String(idempotencyKey)}`
+            : `sale:${cleanLockPhone}:${itemsSig}:${isRenewal ? 'R' : 'N'}:${Number(total) || 0}`;
+
+        const nowMs = Date.now();
+        for (const [k, v] of recentDirectSalesLock.entries()) {
+            if (nowMs - v.ts > 25000 && !v.inFlight) recentDirectSalesLock.delete(k);
+        }
+        const existingLock = recentDirectSalesLock.get(lockKey);
+        if (existingLock && (existingLock.inFlight || (nowMs - existingLock.ts) < 25000)) {
+            console.warn(`[Admin Sales Create] 🛡️ Solicitud duplicada bloqueada (${lockKey}). Evitando doble asignación de cupo.`);
+            if (existingLock.inFlight) {
+                return res.status(409).json({ success: false, deduplicated: true, message: 'Esta venta ya se está registrando en este momento. Espera 2 segundos.' });
+            }
+            return res.json({ success: true, deduplicated: true, results: existingLock.results || [] });
+        }
+        recentDirectSalesLock.set(lockKey, { inFlight: true, ts: nowMs, results: null });
 
         const { recordNewSale } = require('../salesRegistryService');
 
@@ -1593,6 +1620,7 @@ app.post('/api/admin/sales/create', async (req, res) => {
             items: items.map(it => ({
                 platform: { name: it.platformName },
                 platformName: it.platformName,
+                chosenPlan: it.planName || null,
                 preferredEmail: it.preferredEmail || it.correo || null,
                 _rowNumber: it._rowNumber || it.index || null,
                 correo: it.correo || it.preferredEmail || null,
@@ -1612,6 +1640,7 @@ app.post('/api/admin/sales/create', async (req, res) => {
 
         const phoneId = phone.includes('@') ? phone : `${phone}@c.us`;
         const results = await recordNewSale(phoneId, userState, paymentMethod || "Web Admin", parseInt(duration) || null);
+        recentDirectSalesLock.set(lockKey, { inFlight: false, ts: Date.now(), results });
 
         const actor = extractActor(req);
         const platList = (items || []).map(it => it.platformName).filter(Boolean).join(', ');
@@ -1624,6 +1653,7 @@ app.post('/api/admin/sales/create', async (req, res) => {
 
         res.json({ success: true, results });
     } catch (e) {
+        if (lockKey) recentDirectSalesLock.delete(lockKey);
         res.status(500).json({ error: e.message });
     }
 });
