@@ -391,6 +391,23 @@ async function ensureSaasBotTables() {
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
   `);
 
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS saas_bot_ai_usage_log (
+      id BIGINT AUTO_INCREMENT PRIMARY KEY,
+      tenant_id INT NOT NULL,
+      source VARCHAR(30) NOT NULL DEFAULT 'whatsapp',
+      provider VARCHAR(20) NOT NULL DEFAULT 'deepseek',
+      model VARCHAR(60) NOT NULL DEFAULT 'deepseek-chat',
+      prompt_tokens INT NOT NULL DEFAULT 0,
+      cached_tokens INT NOT NULL DEFAULT 0,
+      completion_tokens INT NOT NULL DEFAULT 0,
+      total_tokens INT NOT NULL DEFAULT 0,
+      cost_usd DECIMAL(12, 6) NOT NULL DEFAULT 0,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      INDEX idx_ai_usage_tenant_date (tenant_id, created_at)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+  `);
+
   saasTablesReady = true;
 }
 
@@ -405,17 +422,8 @@ async function getTenantById(tenantId) {
   await ensureSaasBotTables();
   const [rows] = await pool.query('SELECT * FROM saas_bot_tenants WHERE id = ? LIMIT 1', [tenantId]);
   if (rows.length === 0) return null;
-  const tenant = rows[0];
-  const monthKey = getCurrentMonthKey();
-  if (tenant.usage_reset_month !== monthKey) {
-    await pool.query(
-      'UPDATE saas_bot_tenants SET messages_used_month = 0, usage_reset_month = ? WHERE id = ?',
-      [monthKey, tenant.id]
-    );
-    tenant.messages_used_month = 0;
-    tenant.usage_reset_month = monthKey;
-  }
-  return tenant;
+  // La cuota de mensajes dura todo el ciclo de facturación (created_at -> expires_at) y solo se reinicia al renovar el mes.
+  return rows[0];
 }
 
 function parseDashboardPrefs(raw) {
@@ -962,7 +970,80 @@ function getGeminiKeys() {
   ));
 }
 
-async function callLlmCompletion(messages, { temperature = 0.5, maxTokens = 700, jsonMode = false } = {}) {
+const DEEPSEEK_PRICE_INPUT_MISS_PER_M = 0.27;
+const DEEPSEEK_PRICE_INPUT_HIT_PER_M = 0.07;
+const DEEPSEEK_PRICE_OUTPUT_PER_M = 1.10;
+const DEFAULT_USD_TO_COP = 4200;
+
+function computeAiCostUsd(provider, promptTokens, cachedTokens, completionTokens) {
+  const p = Math.max(0, Number(promptTokens) || 0);
+  const hit = Math.min(p, Math.max(0, Number(cachedTokens) || 0));
+  const miss = Math.max(0, p - hit);
+  const comp = Math.max(0, Number(completionTokens) || 0);
+  if (provider === 'deepseek') {
+    return (
+      (miss * DEEPSEEK_PRICE_INPUT_MISS_PER_M +
+        hit * DEEPSEEK_PRICE_INPUT_HIT_PER_M +
+        comp * DEEPSEEK_PRICE_OUTPUT_PER_M) / 1_000_000
+    );
+  }
+  // Gemini Flash estimado conservador
+  return ((p * 0.10) + (comp * 0.40)) / 1_000_000;
+}
+
+function recordTenantAiUsage({ tenantId, source = 'whatsapp', provider = 'deepseek', model = 'deepseek-chat', promptTokens = 0, cachedTokens = 0, completionTokens = 0 }) {
+  const tid = Number(tenantId);
+  if (!tid) return;
+  const p = Math.max(0, Number(promptTokens) || 0);
+  const hit = Math.min(p, Math.max(0, Number(cachedTokens) || 0));
+  const comp = Math.max(0, Number(completionTokens) || 0);
+  const total = p + comp;
+  const costUsd = Number(computeAiCostUsd(provider, p, hit, comp).toFixed(6));
+  pool.query(
+    `INSERT INTO saas_bot_ai_usage_log
+     (tenant_id, source, provider, model, prompt_tokens, cached_tokens, completion_tokens, total_tokens, cost_usd)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [tid, String(source || 'whatsapp').slice(0, 30), provider, String(model || '').slice(0, 60), p, hit, comp, total, costUsd]
+  ).catch((err) => {
+    console.warn(`[SaaS Bot #${tid}] Error registrando consumo IA:`, err.message);
+  });
+}
+
+async function getTenantsAiUsageSummary() {
+  await ensureSaasBotTables();
+  const [rows] = await pool.query(`
+    SELECT
+      tenant_id,
+      COUNT(*) AS total_calls,
+      SUM(CASE WHEN source = 'whatsapp' THEN 1 ELSE 0 END) AS whatsapp_calls,
+      SUM(CASE WHEN source = 'simulator' THEN 1 ELSE 0 END) AS simulator_calls,
+      SUM(prompt_tokens) AS prompt_tokens,
+      SUM(cached_tokens) AS cached_tokens,
+      SUM(completion_tokens) AS completion_tokens,
+      SUM(total_tokens) AS total_tokens,
+      SUM(cost_usd) AS cost_usd
+    FROM saas_bot_ai_usage_log
+    GROUP BY tenant_id
+  `);
+  const map = new Map();
+  for (const r of rows) {
+    const costUsd = Number(r.cost_usd || 0);
+    map.set(Number(r.tenant_id), {
+      total_calls: Number(r.total_calls || 0),
+      whatsapp_calls: Number(r.whatsapp_calls || 0),
+      simulator_calls: Number(r.simulator_calls || 0),
+      prompt_tokens: Number(r.prompt_tokens || 0),
+      cached_tokens: Number(r.cached_tokens || 0),
+      completion_tokens: Number(r.completion_tokens || 0),
+      total_tokens: Number(r.total_tokens || 0),
+      cost_usd: Number(costUsd.toFixed(6)),
+      cost_cop: Math.round(costUsd * DEFAULT_USD_TO_COP)
+    });
+  }
+  return map;
+}
+
+async function callLlmCompletion(messages, { temperature = 0.5, maxTokens = 700, jsonMode = false, tenantId = null, source = 'whatsapp' } = {}) {
   const deepseekKey = (process.env.DEEPSEEK_API_KEY || '').trim();
   if (deepseekKey) {
     try {
@@ -983,6 +1064,17 @@ async function callLlmCompletion(messages, { temperature = 0.5, maxTokens = 700,
       });
       if (res.ok) {
         const data = await res.json();
+        if (tenantId && data?.usage) {
+          recordTenantAiUsage({
+            tenantId,
+            source,
+            provider: 'deepseek',
+            model: data.model || 'deepseek-chat',
+            promptTokens: data.usage.prompt_tokens || 0,
+            cachedTokens: data.usage.prompt_cache_hit_tokens || data.usage.prompt_tokens_details?.cached_tokens || 0,
+            completionTokens: data.usage.completion_tokens || 0
+          });
+        }
         const text = data?.choices?.[0]?.message?.content;
         if (text && text.trim()) return text.trim();
       } else {
@@ -1021,6 +1113,17 @@ async function callLlmCompletion(messages, { temperature = 0.5, maxTokens = 700,
         });
         if (res.ok) {
           const data = await res.json();
+          if (tenantId && data?.usageMetadata) {
+            recordTenantAiUsage({
+              tenantId,
+              source,
+              provider: 'gemini',
+              model,
+              promptTokens: data.usageMetadata.promptTokenCount || 0,
+              cachedTokens: data.usageMetadata.cachedContentTokenCount || 0,
+              completionTokens: data.usageMetadata.candidatesTokenCount || 0
+            });
+          }
           const text = data?.candidates?.[0]?.content?.parts?.[0]?.text;
           if (text && text.trim()) return text.trim();
         }
@@ -1113,7 +1216,7 @@ function safeParseLlmJson(raw) {
   }
 }
 
-async function decideTenantReplyWithAudioLibrary(tenant, activeAudios, history, incomingText, liveDataContext = '') {
+async function decideTenantReplyWithAudioLibrary(tenant, activeAudios, history, incomingText, liveDataContext = '', usageSource = 'whatsapp') {
   const audioCatalog = activeAudios.map(a => (
     `- ID ${a.id} | Título: "${a.title}" (${a.duration_sec || 5}s) | Cuándo usarlo: ${a.trigger_description}`
   )).join('\n');
@@ -1150,7 +1253,7 @@ Reglas para decidir:
     { role: 'user', content: incomingText }
   ];
 
-  const raw = await callLlmCompletion(llmMessages, { temperature: 0.2, maxTokens: 1000, jsonMode: true });
+  const raw = await callLlmCompletion(llmMessages, { temperature: 0.2, maxTokens: 1000, jsonMode: true, tenantId: tenant.id, source: usageSource });
   let parsed = safeParseLlmJson(raw);
 
   if (!parsed || typeof parsed !== 'object') {
@@ -1160,7 +1263,7 @@ Reglas para decidir:
         ...llmMessages,
         { role: 'user', content: 'Devuelve únicamente el objeto JSON válido con las claves mode, audio_ids, reply_text y reason, sin texto adicional.' }
       ],
-      { temperature: 0.1, maxTokens: 1000, jsonMode: true }
+      { temperature: 0.1, maxTokens: 1000, jsonMode: true, tenantId: tenant.id, source: usageSource }
     );
     parsed = safeParseLlmJson(retryRaw);
   }
@@ -1591,7 +1694,7 @@ async function processHumanTenantBatch(tenantId, remoteJid, batchItems) {
         { role: 'system', content: systemInstruction },
         ...history.slice(-8),
         { role: 'user', content: aiIncomingText }
-      ], { temperature: 0.5, maxTokens: 550 });
+      ], { temperature: 0.5, maxTokens: 550, tenantId: tenant.id, source: 'whatsapp' });
     } catch (err) {
       console.error(`[SaaS Bot #${tenantId}] Error generando respuesta IA:`, err.message);
       return;
@@ -2450,7 +2553,7 @@ Responde ÚNICAMENTE con un objeto JSON válido con esta estructura exacta:
         { role: 'system', content: systemInstruction },
         { role: 'user', content: prompt }
       ],
-      { temperature: 0.3, maxTokens: 900, jsonMode: true }
+      { temperature: 0.3, maxTokens: 900, jsonMode: true, tenantId: tenant.id, source: 'improvement' }
     );
     const cleaned = rawLlm.replace(/^```json\s*/i, '').replace(/```$/i, '').trim();
     parsed = JSON.parse(cleaned);
@@ -2688,7 +2791,7 @@ async function handleEscalateCoreCommand(improvementIdRaw, client, replyFn) {
 
 /**
  * Simula un turno completo en el Modo Prueba usando el mismo decididor e instrucciones reales
- * sin requerir WhatsApp conectado, sin enviar mensajes reales ni consumir cuota mensual.
+ * sin requerir WhatsApp conectado ni escribir a clientes reales. Descuenta 1 mensaje de la cuota del ciclo por cada llamada IA.
  */
 async function simulateTenantChatTurn(tenantId, { messages = [], history = [], humanPaused = false } = {}) {
   await ensureSaasBotTables();
@@ -2714,8 +2817,14 @@ async function simulateTenantChatTurn(tenantId, { messages = [], history = [], h
       replyText: '',
       reason: `Chat en control manual (${tenant.human_pause_minutes ?? 30} min): el bot permanece en silencio mientras el asesor atiende.`,
       assistantHistorySummary: '',
-      debugTimeContext
+      debugTimeContext,
+      messagesUsedMonth: Number(tenant.messages_used_month || 0),
+      monthlyMessageLimit: Number(tenant.monthly_message_limit || 500)
     };
+  }
+
+  if (tenant.monthly_message_limit > 0 && Number(tenant.messages_used_month || 0) >= Number(tenant.monthly_message_limit)) {
+    throw new Error(`Alcanzaste tu cuota de ${tenant.monthly_message_limit} mensajes de este ciclo de facturación. Renueva o amplía tu plan para seguir usando el bot y el simulador.`);
   }
 
   if (detectExplicitHumanHandoffRequest(incomingText)) {
@@ -2756,7 +2865,7 @@ async function simulateTenantChatTurn(tenantId, { messages = [], history = [], h
   const liveDataContext = await buildLiveDataContextForMessage(tenant, effectiveIncomingText).catch(() => '');
 
   if (activeAudios.length > 0) {
-    const decision = await decideTenantReplyWithAudioLibrary(tenant, activeAudios, effectiveHistory, effectiveIncomingText, liveDataContext);
+    const decision = await decideTenantReplyWithAudioLibrary(tenant, activeAudios, effectiveHistory, effectiveIncomingText, liveDataContext, 'simulator');
     const pickedAudios = decision.pickedAudios.map(a => ({
       id: Number(a.id),
       title: a.title,
@@ -2776,6 +2885,12 @@ async function simulateTenantChatTurn(tenantId, { messages = [], history = [], h
       assistantHistorySummary = buildRichAudioHistorySummary(pickedAudios, decision.mode, cleanReply, decision.reason);
     }
 
+    await pool.query(
+      'UPDATE saas_bot_tenants SET messages_used_month = messages_used_month + 1 WHERE id = ?',
+      [tenant.id]
+    );
+    const updatedUsed = Number(tenant.messages_used_month || 0) + 1;
+
     return {
       pausedByHuman: false,
       silentHandoff,
@@ -2783,9 +2898,11 @@ async function simulateTenantChatTurn(tenantId, { messages = [], history = [], h
       incomingText,
       pickedAudios: pickedAudios.map(({ trigger_description, ...rest }) => rest),
       replyText: cleanReply,
-      reason: decision.reason || (silentHandoff ? 'Consulta reservada para asesor humano (el bot guardó silencio; no cuenta como mensaje enviado).' : ''),
+      reason: decision.reason || (silentHandoff ? 'Consulta reservada para asesor humano (el bot guardó silencio).' : ''),
       assistantHistorySummary,
-      debugTimeContext
+      debugTimeContext,
+      messagesUsedMonth: updatedUsed,
+      monthlyMessageLimit: Number(tenant.monthly_message_limit || 500)
     };
   }
 
@@ -2805,11 +2922,17 @@ async function simulateTenantChatTurn(tenantId, { messages = [], history = [], h
       ...effectiveHistory.slice(-12),
       { role: 'user', content: effectiveIncomingText }
     ],
-    { temperature: 0.5, maxTokens: 550 }
+    { temperature: 0.5, maxTokens: 550, tenantId: tenant.id, source: 'simulator' }
   );
 
   const trimmedReply = String(replyText || '').trim();
   const silentHandoff = !trimmedReply;
+
+  await pool.query(
+    'UPDATE saas_bot_tenants SET messages_used_month = messages_used_month + 1 WHERE id = ?',
+    [tenant.id]
+  );
+  const updatedUsed = Number(tenant.messages_used_month || 0) + 1;
 
   return {
     pausedByHuman: false,
@@ -2819,10 +2942,12 @@ async function simulateTenantChatTurn(tenantId, { messages = [], history = [], h
     pickedAudios: [],
     replyText: trimmedReply,
     reason: silentHandoff
-      ? 'Consulta reservada para asesor humano (el bot guardó silencio; no cuenta como mensaje enviado).'
+      ? 'Consulta reservada para asesor humano (el bot guardó silencio).'
       : 'Respuesta en texto generada con tus instrucciones (sin audios activos).',
     assistantHistorySummary: trimmedReply,
-    debugTimeContext
+    debugTimeContext,
+    messagesUsedMonth: updatedUsed,
+    monthlyMessageLimit: Number(tenant.monthly_message_limit || 500)
   };
 }
 
@@ -3153,5 +3278,6 @@ module.exports = {
   runSaasBillingCheck,
   createSaasBugTicket,
   listSaasBugTickets,
-  updateSaasBugTicketStatus
+  updateSaasBugTicketStatus,
+  getTenantsAiUsageSummary
 };

@@ -1278,12 +1278,21 @@ function registerSaasBotRoutes(app, routeContext = {}) {
       if (pwd !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
       await saasBotManager.ensureSaasBotTables();
       const [rows] = await pool.query('SELECT * FROM saas_bot_tenants ORDER BY id DESC');
+      const aiUsageMap = await saasBotManager.getTenantsAiUsageSummary().catch(() => new Map());
       res.json({
         success: true,
         addonCatalog: Object.values(saasBotManager.SAAS_ADDON_CATALOG),
         tenants: rows.map(r => ({
           ...saasBotManager.sanitizeTenant(r),
-          liveSession: saasBotManager.getTenantSessionState(r.id)
+          liveSession: saasBotManager.getTenantSessionState(r.id),
+          aiUsage: aiUsageMap.get(Number(r.id)) || {
+            total_calls: 0,
+            whatsapp_calls: 0,
+            simulator_calls: 0,
+            total_tokens: 0,
+            cost_usd: 0,
+            cost_cop: 0
+          }
         }))
       });
     } catch (err) {
@@ -1328,10 +1337,12 @@ function registerSaasBotRoutes(app, routeContext = {}) {
       await pool.query(
         `UPDATE saas_bot_tenants
          SET expires_at = DATE_ADD(GREATEST(NOW(), IFNULL(expires_at, NOW())), INTERVAL ? DAY),
+             messages_used_month = 0,
+             usage_reset_month = ?,
              status = 'active',
              is_bot_active = 1
          WHERE id = ?`,
-        [durationDays, tenantId]
+        [durationDays, saasBotManager.getCurrentMonthKey(), tenantId]
       );
 
       let cashFlowLogged = false;
