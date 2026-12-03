@@ -89,14 +89,14 @@ Si el usuario solo está HACIENDO UNA PREGUNTA o CONSULTA (ej. "¿quién renovó
 
 Solo devuelve una acción si el usuario está dando una ORDEN DE EJECUCIÓN o reportando que realizó algo para que el sistema lo REGISTRE ahora mismo:
 
-1. "record_account_renewal": Registrar renovación/compra de una cuenta maestra/proveedor (ej. "renové la de sparrow por 86900", "pagué alzap1479 de netflix 45000 con nequi").
+1. "record_account_renewal": Registrar renovación/compra O actualizar el vencimiento de una cuenta maestra/proveedor (ej. "renové la de sparrow por 86900", "pagué alzap1479 de netflix 45000 con nequi", "actualiza la cuenta de apple de jacksparrow de un mes para adelante", "súmale un mes a la cuenta matriz de sparrow").
    params: {
-     "account_query": "texto o correo clave de la cuenta (ej. sparrow, alzap1479@gmail.com)",
-     "platform": "opcional (NETFLIX, SPOTIFY, DISNEY, CLAUDE, GPT, etc.)",
-     "amount_paid": número en COP (ej. 86900),
+     "account_query": "texto o correo clave de la cuenta (ej. sparrow, jacksparrow, alzap1479@gmail.com)",
+     "platform": "opcional (NETFLIX, SPOTIFY, DISNEY, APPLE, APPLE ONE, CLAUDE, GPT, etc.)",
+     "amount_paid": número en COP (0 si no mencionó monto y solo pidió actualizar vencimiento),
      "provider": "opcional (Directo, Net, Proveedor, etc.)",
      "payment_method": "opcional (Nequi, Bancolombia, Nu, Tarjeta, etc.)",
-     "duration_days": número opcional (default 30),
+     "duration_days": número opcional (default 30; si dice "1 mes" = 30, "3 meses" = 90),
      "expiration_date": "opcional YYYY-MM-DD si la indicó explícitamente",
      "notes": "opcional"
    }
@@ -136,14 +136,14 @@ Solo devuelve una acción si el usuario está dando una ORDEN DE EJECUCIÓN o re
      "target_group": "general | errors | cobros"
    }
 
-6. "prepare_whatsapp_dispatch": Preparar un envío de mensaje de WhatsApp a clientes (SIEMPRE muestra vista previa y pide confirmación antes de enviar). Úsalo cuando pidan escribir a clientes que se quejaron/reportaron fallas, a todos los clientes de una cuenta/correo específico, o a uno o varios teléfonos puntuales.
+6. "prepare_whatsapp_dispatch": Preparar un envío de mensaje de WhatsApp a clientes O listar quiénes se quejaron recientemente para enviarles mensaje (SIEMPRE muestra vista previa y pide confirmación antes de enviar). Úsalo cuando pidan escribir a clientes que se quejaron/reportaron fallas, incluso si aún no definieron el texto del mensaje (ej. "y de enviarle a los que se quejaron?", "envíales a los que se quejaron de Netflix que ya quedó"), a todos los clientes de una cuenta/correo específico, o a uno o varios teléfonos puntuales.
    params: {
      "target_mode": "complaints | account_email | phones",
      "platform": "opcional (NETFLIX, SPOTIFY, DISNEY, CLAUDE, GPT, etc.)",
      "account_email": "opcional si target_mode es account_email (ej. alzap1479@gmail.com)",
      "phones": ["opcional array de teléfonos si target_mode es phones"],
      "hours_back": número opcional de horas hacia atrás para buscar quejas (default 24, máx 168),
-     "message_text": "texto amable y claro del mensaje a enviar al cliente (puede usar {nombre} para personalizar)"
+     "message_text": "texto del mensaje si el usuario lo dio, o cadena vacía '' si solo pidió revisar quiénes se quejaron"
    }`;
 
   const prompt = `${recentHistory ? `Historial reciente:\n${recentHistory}\n\n` : ''}Mensaje actual de ${agentName}: "${query}"\n\nDevuelve únicamente el JSON:`;
@@ -165,17 +165,40 @@ async function executeRecordAccountRenewal(params, { agentName, agentEmail }) {
     };
   }
 
-  const like = `%${accountQuery}%`;
-  const [rows] = await pool.query(
-    `SELECT streaming, correo, MAX(vencimiento) AS vencimiento, MAX(metodo_pago) AS metodo_pago, COUNT(*) AS slots
-     FROM inventory_slots
-     WHERE (LOWER(correo) LIKE LOWER(?) OR LOWER(customer_mail) LIKE LOWER(?) OR LOWER(observaciones) LIKE LOWER(?) OR LOWER(nombre) LIKE LOWER(?))
-       AND correo IS NOT NULL AND TRIM(correo) != ''
-     GROUP BY streaming, correo
-     ORDER BY slots DESC
-     LIMIT 12`,
-    [like, like, like, like]
-  );
+  const buildSearchTerms = (raw) => {
+    const clean = raw.toLowerCase().trim();
+    const terms = [clean];
+    const parts = clean.split(/[\s._-]+/).filter(p => p.length >= 4);
+    parts.forEach(p => { if (!terms.includes(p)) terms.push(p); });
+    // Si es una palabra compuesta tipo "jacksparrow", probar sufijo/prefijo de 5-7 letras (ej. "sparrow")
+    if (clean.length >= 8 && !clean.includes('@')) {
+      for (const len of [7, 6, 5]) {
+        const suffix = clean.slice(-len);
+        if (!terms.includes(suffix)) terms.push(suffix);
+      }
+    }
+    return terms;
+  };
+
+  const searchTerms = buildSearchTerms(accountQuery);
+  let rows = [];
+  for (const term of searchTerms) {
+    const like = `%${term}%`;
+    const [found] = await pool.query(
+      `SELECT streaming, correo, MAX(vencimiento) AS vencimiento, MAX(metodo_pago) AS metodo_pago, COUNT(*) AS slots
+       FROM inventory_slots
+       WHERE (LOWER(correo) LIKE LOWER(?) OR LOWER(customer_mail) LIKE LOWER(?) OR LOWER(observaciones) LIKE LOWER(?) OR LOWER(nombre) LIKE LOWER(?))
+         AND correo IS NOT NULL AND TRIM(correo) != ''
+       GROUP BY streaming, correo
+       ORDER BY slots DESC
+       LIMIT 12`,
+      [like, like, like, like]
+    );
+    if (found.length > 0) {
+      rows = found;
+      break;
+    }
+  }
 
   // También buscar en account_renewals si no apareció en inventory_slots
   let candidates = rows.map(r => ({
@@ -187,26 +210,40 @@ async function executeRecordAccountRenewal(params, { agentName, agentEmail }) {
   }));
 
   if (candidates.length === 0) {
-    const [histRows] = await pool.query(
-      `SELECT platform, account_email AS email, MAX(provider) AS provider, MAX(payment_method) AS payment_method, MAX(profile_slots) AS slots
-       FROM account_renewals
-       WHERE LOWER(account_email) LIKE LOWER(?) OR LOWER(notes) LIKE LOWER(?) OR LOWER(provider) LIKE LOWER(?)
-       GROUP BY platform, account_email
-       LIMIT 8`,
-      [like, like, like]
-    );
-    candidates = histRows.map(r => ({
-      platform: String(r.platform || '').trim().toUpperCase(),
-      email: String(r.email || '').trim(),
-      provider: r.provider || '',
-      payment_method: r.payment_method || '',
-      slots: Number(r.slots || 5)
-    }));
+    for (const term of searchTerms) {
+      const like = `%${term}%`;
+      const [histRows] = await pool.query(
+        `SELECT platform, account_email AS email, MAX(provider) AS provider, MAX(payment_method) AS payment_method, MAX(profile_slots) AS slots
+         FROM account_renewals
+         WHERE LOWER(account_email) LIKE LOWER(?) OR LOWER(notes) LIKE LOWER(?) OR LOWER(provider) LIKE LOWER(?)
+         GROUP BY platform, account_email
+         LIMIT 8`,
+        [like, like, like]
+      );
+      if (histRows.length > 0) {
+        candidates = histRows.map(r => ({
+          platform: String(r.platform || '').trim().toUpperCase(),
+          email: String(r.email || '').trim(),
+          provider: r.provider || '',
+          payment_method: r.payment_method || '',
+          slots: Number(r.slots || 5)
+        }));
+        break;
+      }
+    }
   }
 
   if (platformFilter) {
     const narrowed = candidates.filter(c => c.platform.includes(platformFilter) || platformFilter.includes(c.platform));
     if (narrowed.length > 0) candidates = narrowed;
+  }
+
+  // Si todas las coincidencias comparten el MISMO correo (ej. APPLE ONE + APPLE TV en Estebansparrow3@icloud.com),
+  // elegir la plataforma principal (la de mayor cantidad de cupos, excluyendo compañeras implícitas como APPLE TV)
+  const uniqueEmails = new Set(candidates.map(c => c.email.toLowerCase()));
+  if (candidates.length > 1 && uniqueEmails.size === 1) {
+    const primary = candidates.find(c => !['APPLE TV', 'SPOTIFY OWNER', 'YOUTUBE OWNER'].includes(c.platform)) || candidates[0];
+    candidates = [primary];
   }
 
   if (candidates.length === 0) {
@@ -514,14 +551,6 @@ async function executePrepareWhatsappDispatch(params, { agentName, agentEmail })
   const hoursBack = Math.min(168, Math.max(1, Number(params.hours_back) || 24));
   const rawMessage = String(params.message_text || '').trim();
 
-  if (!rawMessage) {
-    return {
-      executed: false,
-      answer: '⚠️ Dime qué **mensaje** quieres enviarles (ej: *"envíales a los que se quejaron hoy de Netflix que ya quedó solucionado el acceso"*) y te muestro la lista previa para que confirmes.',
-      buttons: [{ label: '🎫 Ir a Tickets', tab: 'tickets' }]
-    };
-  }
-
   const recipientsMap = new Map(); // tail10 -> { name, phone, jid, reason }
 
   if (mode === 'phones' && Array.isArray(params.phones) && params.phones.length > 0) {
@@ -626,6 +655,19 @@ async function executePrepareWhatsappDispatch(params, { agentName, agentEmail })
     };
   }
 
+  const previewList = recipients
+    .map((r, idx) => `${idx + 1}. **${r.name}** (\`${r.phone}\`) — ${r.reason}`)
+    .join('\n');
+
+  if (!rawMessage) {
+    return {
+      executed: false,
+      action: 'list_whatsapp_recipients',
+      answer: `📋 **Encontré ${recipients.length} cliente${recipients.length === 1 ? '' : 's'} con quejas/reportes en las últimas ${hoursBack}h${platformFilter ? ` (${platformFilter})` : ''}:**\n\n${previewList}\n\nDime **qué mensaje quieres enviarles** (por ejemplo: *"envíales que ya quedó solucionado el acceso"*) y te armo la vista previa para confirmar.`,
+      buttons: [{ label: '🎫 Ver Tickets', tab: 'tickets' }]
+    };
+  }
+
   const key = getDispatchKey(agentEmail, agentName);
   pendingWhatsappDispatches.set(key, {
     recipients,
@@ -634,10 +676,6 @@ async function executePrepareWhatsappDispatch(params, { agentName, agentEmail })
     platformFilter,
     createdAt: Date.now()
   });
-
-  const previewList = recipients
-    .map((r, idx) => `${idx + 1}. **${r.name}** (\`${r.phone}\`) — ${r.reason}`)
-    .join('\n');
 
   return {
     executed: false,
