@@ -1272,10 +1272,21 @@ function registerSaasBotRoutes(app, routeContext = {}) {
   });
 
   // Endpoints administrativos para crear/listar clientes SaaS
+  const isSaasAdminAuthorized = (req) => {
+    const pwd = req.headers['x-admin-password'] || req.body?.password || req.query?.password;
+    if (pwd === 'admin123') return true;
+    const authHeader = String(req.headers.authorization || '').trim();
+    if (authHeader.toLowerCase().startsWith('bearer ')) {
+      const token = authHeader.slice(7).trim();
+      const payload = verifySessionToken(token);
+      if (payload && payload.role && payload.role !== 'saas_bot') return true;
+    }
+    return false;
+  };
+
   app.get('/api/admin/saas-bots', async (req, res) => {
     try {
-      const pwd = req.headers['x-admin-password'] || req.query.password;
-      if (pwd !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
+      if (!isSaasAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
       await saasBotManager.ensureSaasBotTables();
       const [rows] = await pool.query('SELECT * FROM saas_bot_tenants ORDER BY id DESC');
       const aiUsageMap = await saasBotManager.getTenantsAiUsageSummary().catch(() => new Map());
@@ -1302,8 +1313,7 @@ function registerSaasBotRoutes(app, routeContext = {}) {
 
   app.put('/api/admin/saas-bots/:id/modules', express.json(), async (req, res) => {
     try {
-      const pwd = req.headers['x-admin-password'] || req.body?.password || req.query.password;
-      if (pwd !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
+      if (!isSaasAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
       const tenantId = Number(req.params.id);
       const modules = Array.isArray(req.body?.modules) ? req.body.modules : [];
       const enabled_modules = await saasBotManager.setTenantEnabledModules(tenantId, modules);
@@ -1321,8 +1331,7 @@ function registerSaasBotRoutes(app, routeContext = {}) {
 
   app.post('/api/admin/saas-bots/:id/renew', express.json(), async (req, res) => {
     try {
-      const pwd = req.headers['x-admin-password'] || req.body?.password || req.query.password;
-      if (pwd !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
+      if (!isSaasAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
       await saasBotManager.ensureSaasBotTables();
 
       const tenantId = Number(req.params.id);
@@ -1365,8 +1374,7 @@ function registerSaasBotRoutes(app, routeContext = {}) {
 
   app.post('/api/admin/saas-bots/:id/send-billing', express.json(), async (req, res) => {
     try {
-      const pwd = req.headers['x-admin-password'] || req.body?.password || req.query.password;
-      if (pwd !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
+      if (!isSaasAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
 
       const tenant = await saasBotManager.getTenantById(Number(req.params.id));
       if (!tenant) return res.status(404).json({ success: false, message: 'Cliente SaaS no encontrado.' });
@@ -1501,8 +1509,7 @@ function registerSaasBotRoutes(app, routeContext = {}) {
 
   const handleImpersonateTenant = async (req, res) => {
     try {
-      const adminPwd = req.body?.password || req.query?.password || req.headers['x-admin-password'];
-      if (adminPwd !== 'admin123') {
+      if (!isSaasAdminAuthorized(req)) {
         return res.status(401).json({ success: false, message: 'Unauthorized' });
       }
       const tenantId = Number(req.params.id);
@@ -1548,8 +1555,7 @@ function registerSaasBotRoutes(app, routeContext = {}) {
 
   app.get('/api/admin/saas-bots/bug-tickets', async (req, res) => {
     try {
-      const pwd = req.headers['x-admin-password'] || req.query.password;
-      if (pwd !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
+      if (!isSaasAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
       const tickets = await saasBotManager.listSaasBugTickets(null);
       res.json({ success: true, tickets });
     } catch (err) {
@@ -1559,8 +1565,7 @@ function registerSaasBotRoutes(app, routeContext = {}) {
 
   app.put('/api/admin/saas-bots/bug-tickets/:id/status', express.json(), async (req, res) => {
     try {
-      const pwd = req.headers['x-admin-password'] || req.body?.password || req.query.password;
-      if (pwd !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
+      if (!isSaasAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
       const ticket = await saasBotManager.updateSaasBugTicketStatus(Number(req.params.id), req.body || {});
       res.json({ success: true, ticket });
     } catch (err) {
