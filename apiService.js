@@ -1166,7 +1166,7 @@ function extractHistoricoFlatRows(matriz2D) {
  * @param {Object} updates - Un objeto con las columnas a actualizar { "columna": "nuevo_valor" }.
  * @returns {Promise<Object>} - La respuesta de la API.
  */
-async function updateExcelData(rowNumber, updates) {
+async function updateExcelData(rowNumber, updates, options = {}) {
   try {
     if (updates && typeof updates === 'object') {
       // Sincronizar automáticamente 'deben' con 'Columna4' (columna de vencimiento del cliente renombrada en Excel)
@@ -1180,6 +1180,59 @@ async function updateExcelData(rowNumber, updates) {
     let dbResult = null;
     if (USE_MARIADB_INVENTORY) {
       dbResult = await updateInventorySlot(rowNumber, updates);
+    }
+
+    // Modo rápido (backgroundGraphSync): actualiza MariaDB + caché local de inmediato (<30ms)
+    // y sincroniza Excel Online en segundo plano con los mismos reintentos y cola de respaldo.
+    if (options && options.backgroundGraphSync) {
+      try {
+        const localCachePath = path.join(__dirname, 'excel_cache.json');
+        if (fs.existsSync(localCachePath)) {
+          const cachedList = JSON.parse(fs.readFileSync(localCachePath, 'utf8'));
+          if (Array.isArray(cachedList)) {
+            const rowIndex = cachedList.findIndex(r => r && (r.rowNumber === rowNumber || r._rowNumber === rowNumber));
+            if (rowIndex !== -1) {
+              cachedList[rowIndex] = { ...cachedList[rowIndex], ...updates };
+            } else if (rowNumber >= 2 && (rowNumber - 2) < cachedList.length) {
+              cachedList[rowNumber - 2] = { ...cachedList[rowNumber - 2], ...updates };
+            }
+            fs.writeFileSync(localCachePath, JSON.stringify(cachedList, null, 2));
+          }
+        }
+      } catch (cacheErr) {
+        console.error(`[API Service] Error actualizando excel_cache.json local (bg):`, cacheErr.message);
+      }
+      rawDataCache = null;
+      rawDataCacheTime = 0;
+
+      const updatesClone = { ...updates };
+      setImmediate(async () => {
+        let synced = false;
+        for (let attempt = 1; attempt <= 3; attempt++) {
+          try {
+            await writeRowToGraphDirect(rowNumber, updatesClone);
+            synced = true;
+            break;
+          } catch (gErr) {
+            if (attempt < 3) await new Promise(r => setTimeout(r, attempt * 2000));
+            else console.warn(`[API Service] ⚠️ Sync BG Graph falló (Fila ${rowNumber}): ${gErr.message}`);
+          }
+        }
+        if (!synced) {
+          try {
+            const pendingPath = path.join(__dirname, 'pending_excel_updates.json');
+            let pendingList = [];
+            if (fs.existsSync(pendingPath)) {
+              try { pendingList = JSON.parse(fs.readFileSync(pendingPath, 'utf8')); } catch {}
+            }
+            pendingList.push({ rowNumber, updates: updatesClone, timestamp: new Date().toISOString() });
+            fs.writeFileSync(pendingPath, JSON.stringify(pendingList, null, 2));
+            console.warn(`[API Service] ⚠️ Sync BG encolada en pending_excel_updates.json (Fila ${rowNumber}).`);
+          } catch {}
+        }
+      });
+
+      return { ...(dbResult || { success: true }), rowNumber, excelSynced: 'queued', updates };
     }
 
     let isWriteSuccess = false;
