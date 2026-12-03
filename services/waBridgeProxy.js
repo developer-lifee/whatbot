@@ -17,6 +17,7 @@ const WORKER_PROXY_PREFIXES = [
   '/api/whatsapp',
   '/api/admin/whatsapp',
   '/api/admin/tickets',
+  '/api/admin/chat-messages',
   '/api/admin/send-message',
   '/api/admin/bulk-send',
   '/api/admin/reminders',

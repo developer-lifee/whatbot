@@ -307,7 +307,7 @@ app.get('/api/admin/stats', async (req, res) => {
     }
 });
 
-// Endpoint: Analítica de Lidia & Soporte por Plataforma (Índice por 100 clientes + causas reales + muestras)
+// Endpoint: Analítica de Lidia Real & Cuentas Problemáticas (excluye pedidos rutinarios de códigos; pondera enojo, esperas largas, reembolsos y caídas)
 app.get('/api/admin/analytics/support-pain', async (req, res) => {
     try {
         const days = Math.min(Math.max(parseInt(req.query.days, 10) || 30, 1), 180);
@@ -323,7 +323,7 @@ app.get('/api/admin/analytics/support-pain', async (req, res) => {
             if (t.includes('prime') || t.includes('amazon')) return 'AMAZON PRIME';
             if (t.includes('hbo') || /\bmax\b/.test(t)) return 'HBO / MAX';
             if (t.includes('apple') || t.includes('icloud')) return 'APPLE';
-            if (t.includes('youtube')) return 'YOUTUBE';
+            if (t.includes('youtube') || t.includes('you tube')) return 'YOUTUBE';
             if (t.includes('spotify')) return 'SPOTIFY';
             if (t.includes('gemini')) return 'GEMINI';
             if (t.includes('paramount')) return 'PARAMOUNT';
@@ -335,29 +335,45 @@ app.get('/api/admin/analytics/support-pain', async (req, res) => {
             return null;
         };
 
-        const SUPPORT_REGEX = /(no funciona|no sirve|error|clave|contrase|c[oó]digo|hogar|sac[oó]|bloque|ca[ií]da|no deja|problema|soporte|ayuda|incorrecta|plan familiar|familia|vencid|suspend|sin servicio|no entra|enlace|link|dispositivo|cerr[oó] sesi[oó]n|pantalla)/i;
+        // Pedidos rutinarios de código/link (se excluyen de la lidia real si no hay enojo o falla grave)
+        const CODE_ONLY_REGEX = /(c[oó]digo|enlace|link|verificaci[oó]n|2fa|token|otp|inicio de sesi[oó]n)/i;
+        // Señales de enojo, frustración, espera larga o reclamo serio
+        const ANGER_REGEX = /(molest|enojad|rabia|p[eé]sim|horrible|estafa|robo|reembolso|devolv|devoluci|cancelar|no me responden|nadie responde|llevo (horas|d[ií]as|esperando|rato|tiempo)|demasiado|otra vez|siempre lo mismo|mal servicio|mala atenci[oó]n|me cans[eé]|perdiendo|harto|terrible|inaceptable|reclamo|queja|urgente|qu[eé] demora|mucho tiempo|sin respuesta|no solucionan|no sirve para nada)/i;
+        // Fallas técnicas reales (caídas, bloqueos, expulsiones, claves inválidas — SIN incluir simples códigos)
+        const REAL_PROBLEM_REGEX = /(no funciona|no sirve|error|clave|contrase|password|hogar|sac[oó]|expuls|bloque|ca[ií]da|no deja|problema|incorrecta|inv[aá]lid|plan familiar|familia|vencid|suspend|sin servicio|no entra|no accede|dispositivo|cerr[oó] sesi[oó]n|pantalla|l[ií]mite)/i;
 
-        const classifyCause = (text) => {
+        const classifyRealCause = (text, isAngry) => {
             const t = String(text || '').toLowerCase();
-            if (/(c[oó]digo|enlace|link|verificaci|2fa|inicio de sesi)/i.test(t)) return 'codigos';
-            if (/(clave|contrase|password|incorrecta|no entra)/i.test(t)) return 'clave_acceso';
-            if (/(hogar|viaje|bloque|sac[oó]|cerr[oó] sesi|dispositivo|pantalla|l[ií]mite)/i.test(t)) return 'hogar_dispositivos';
-            if (/(no funciona|no sirve|error|ca[ií]da|sin servicio|suspend|vencid|plan familiar|familia)/i.test(t)) return 'caida_error';
+            if (isAngry) return 'enojo_queja';
+            if (/(clave|contrase|password|incorrecta|inv[aá]lid|no entra|no accede)/i.test(t)) return 'clave_acceso';
+            if (/(no funciona|no sirve|error|ca[ií]da|sin servicio|suspend|vencid|plan familiar|familia|expuls|sac[oó]|bloque|cerr[oó] sesi|hogar|viaje|dispositivo|pantalla|l[ií]mite|no deja)/i.test(t)) return 'caida_bloqueo';
             return 'otros';
         };
 
-        const [rawRows, [msgRows]] = await Promise.all([
+        const [rawRows, [msgRows], [refundRows], [heavyRows]] = await Promise.all([
             fetchRawData().catch(() => []),
             pool.query(
-                `SELECT chat_id, body, CONVERT_TZ(created_at, '+00:00', '-05:00') AS hora_col
+                `SELECT id, chat_id, body, is_from_me, UNIX_TIMESTAMP(created_at) AS ts_sec,
+                        CONVERT_TZ(created_at, '+00:00', '-05:00') AS hora_col
                  FROM messages
-                 WHERE is_from_me = 0
-                   AND body IS NOT NULL AND body != ''
+                 WHERE body IS NOT NULL AND body != ''
                    AND created_at >= NOW() - INTERVAL ? DAY
-                 ORDER BY id DESC
-                 LIMIT 8000`,
+                 ORDER BY id ASC
+                 LIMIT 14000`,
                 [days]
-            )
+            ),
+            pool.query(
+                `SELECT platform, reason, net_refund_amount, refund_date
+                 FROM refunds_log
+                 WHERE created_at >= NOW() - INTERVAL ? DAY`,
+                [days]
+            ).catch(() => [[]]),
+            pool.query(
+                `SELECT title, description, status, created_at
+                 FROM heavy_tickets
+                 WHERE created_at >= NOW() - INTERVAL ? DAY`,
+                [days]
+            ).catch(() => [[]])
         ]);
 
         const activeCounts = {};
@@ -377,9 +393,16 @@ app.get('/api/admin/analytics/support-pain', async (req, res) => {
                     activeClients: activeCounts[plat] || 0,
                     totalMsgs: 0,
                     supportMsgs: 0,
+                    codeRequests: 0,
+                    angerMsgs: 0,
+                    longWaitCount: 0,
+                    waitTotalMin: 0,
+                    waitSamples: 0,
+                    refundsCount: 0,
+                    heavyTicketsCount: 0,
                     uniqueClientsSet: new Set(),
                     supportClientsSet: new Set(),
-                    causes: { codigos: 0, clave_acceso: 0, hogar_dispositivos: 0, caida_error: 0, otros: 0 },
+                    causes: { enojo_queja: 0, caida_bloqueo: 0, clave_acceso: 0, espera_larga: 0, otros: 0 },
                     samples: []
                 };
             }
@@ -390,54 +413,152 @@ app.get('/api/admin/analytics/support-pain', async (req, res) => {
             ensureEntry(plat);
         }
 
+        // Agrupar mensajes por chat_id (ya vienen en orden cronológico ASC) para medir tiempos de espera reales
+        const msgsByChat = new Map();
         for (const m of (msgRows || [])) {
-            const body = String(m.body || '').trim();
-            if (!body) continue;
-            const plat = detectPlatform(body);
-            if (!plat) continue;
-            const entry = ensureEntry(plat);
-            entry.totalMsgs++;
-            const phone = String(m.chat_id || '').replace(/@.*/, '');
-            if (phone) entry.uniqueClientsSet.add(phone);
+            const cid = String(m.chat_id || '');
+            if (!cid) continue;
+            if (!msgsByChat.has(cid)) msgsByChat.set(cid, []);
+            msgsByChat.get(cid).push(m);
+        }
 
-            if (SUPPORT_REGEX.test(body)) {
+        for (const [cid, chatMsgs] of msgsByChat.entries()) {
+            const phone = cid.replace(/@.*/, '');
+            for (let i = 0; i < chatMsgs.length; i++) {
+                const m = chatMsgs[i];
+                if (Number(m.is_from_me) !== 0) continue;
+                const body = String(m.body || '').trim();
+                if (!body) continue;
+                const plat = detectPlatform(body);
+                if (!plat) continue;
+
+                const entry = ensureEntry(plat);
+                entry.totalMsgs++;
+                if (phone) entry.uniqueClientsSet.add(phone);
+
+                const isAngry = ANGER_REGEX.test(body);
+                const isCodeOnly = CODE_ONLY_REGEX.test(body) && !isAngry && !/(no funciona|no sirve|bloque|expuls|sac[oó]|ca[ií]da|suspend|sin servicio|plan familiar|incorrecta)/i.test(body);
+
+                if (isCodeOnly) {
+                    entry.codeRequests++;
+                    continue;
+                }
+
+                const isRealProblem = isAngry || REAL_PROBLEM_REGEX.test(body);
+                if (!isRealProblem) continue;
+
                 entry.supportMsgs++;
                 if (phone) entry.supportClientsSet.add(phone);
-                const cause = classifyCause(body);
+                if (isAngry) entry.angerMsgs++;
+
+                // Medir tiempo de espera real hasta la primera respuesta saliente (is_from_me = 1)
+                let waitMin = null;
+                for (let j = i + 1; j < chatMsgs.length; j++) {
+                    if (Number(chatMsgs[j].is_from_me) === 1) {
+                        const diffMin = Math.round((Number(chatMsgs[j].ts_sec) - Number(m.ts_sec)) / 60);
+                        if (diffMin >= 0 && diffMin <= 720) {
+                            waitMin = diffMin;
+                        }
+                        break;
+                    }
+                }
+                const isLongWait = waitMin !== null && waitMin >= 30;
+                if (waitMin !== null) {
+                    entry.waitTotalMin += waitMin;
+                    entry.waitSamples++;
+                }
+                if (isLongWait) {
+                    entry.longWaitCount++;
+                    entry.causes.espera_larga++;
+                }
+
+                const cause = classifyRealCause(body, isAngry);
                 entry.causes[cause] = (entry.causes[cause] || 0) + 1;
-                if (entry.samples.length < 8) {
-                    entry.samples.push({
-                        phone,
-                        text: body.slice(0, 180),
-                        cause,
-                        date: m.hora_col ? String(m.hora_col).slice(0, 16).replace('T', ' ') : ''
-                    });
+
+                // Priorizar muestras de enojo o espera larga para que el asesor vea los líos reales primero
+                const sampleObj = {
+                    phone,
+                    text: body.slice(0, 180),
+                    cause,
+                    isAngry,
+                    waitMin,
+                    date: m.hora_col ? String(m.hora_col).slice(0, 16).replace('T', ' ') : ''
+                };
+                if (isAngry || isLongWait) {
+                    entry.samples.unshift(sampleObj);
+                    if (entry.samples.length > 8) entry.samples.pop();
+                } else if (entry.samples.length < 8) {
+                    entry.samples.push(sampleObj);
                 }
             }
         }
 
+        // Sumar reembolsos reales por plataforma
+        for (const rf of (refundRows || [])) {
+            const plat = detectPlatform(rf.platform || rf.reason || '');
+            if (!plat) continue;
+            const entry = ensureEntry(plat);
+            entry.refundsCount++;
+        }
+
+        // Sumar tickets pesados por plataforma
+        for (const ht of (heavyRows || [])) {
+            const plat = detectPlatform(`${ht.title || ''} ${ht.description || ''}`);
+            if (!plat) continue;
+            const entry = ensureEntry(plat);
+            entry.heavyTicketsCount++;
+        }
+
         const platformsList = Object.values(statsMap).map(e => {
-            const painIndex = e.activeClients > 0 ? Math.round((e.supportMsgs / e.activeClients) * 100) : 0;
+            const weightedScore =
+                (e.supportMsgs * 1.0) +
+                (e.angerMsgs * 2.5) +
+                (e.longWaitCount * 2.0) +
+                (e.refundsCount * 4.0) +
+                (e.heavyTicketsCount * 3.0);
+            const painIndex = e.activeClients > 0 ? Math.round((weightedScore / e.activeClients) * 100) : 0;
+            const avgWaitMin = e.waitSamples > 0 ? Math.round(e.waitTotalMin / e.waitSamples) : 0;
             const causeEntries = Object.entries(e.causes).sort((a, b) => b[1] - a[1]);
             const topCause = causeEntries[0] && causeEntries[0][1] > 0 ? causeEntries[0][0] : 'ninguna';
+
+            let promoAdvice = 'segura';
+            if (painIndex >= 35 || e.refundsCount >= 2 || e.angerMsgs >= 4) {
+                promoAdvice = 'evitar';
+            } else if (painIndex >= 15 || e.angerMsgs >= 2 || e.longWaitCount >= 3 || e.refundsCount >= 1) {
+                promoAdvice = 'cuidado';
+            }
+
             return {
                 platform: e.platform,
                 activeClients: e.activeClients,
                 totalMsgs: e.totalMsgs,
                 supportMsgs: e.supportMsgs,
+                codeRequests: e.codeRequests,
+                angerMsgs: e.angerMsgs,
+                longWaitCount: e.longWaitCount,
+                avgWaitMin,
+                refundsCount: e.refundsCount,
+                heavyTicketsCount: e.heavyTicketsCount,
                 uniqueClients: e.uniqueClientsSet.size,
                 supportClients: e.supportClientsSet.size,
                 painIndex,
+                promoAdvice,
                 topCause,
                 causes: e.causes,
                 samples: e.samples
             };
-        }).sort((a, b) => b.painIndex - a.painIndex || b.supportMsgs - a.supportMsgs);
+        }).sort((a, b) => b.painIndex - a.painIndex || b.angerMsgs - a.angerMsgs || b.supportMsgs - a.supportMsgs);
 
         const totalSupportMsgs = platformsList.reduce((acc, p) => acc + p.supportMsgs, 0);
+        const totalCodeRequests = platformsList.reduce((acc, p) => acc + p.codeRequests, 0);
+        const totalAngerMsgs = platformsList.reduce((acc, p) => acc + p.angerMsgs, 0);
+        const totalLongWaits = platformsList.reduce((acc, p) => acc + p.longWaitCount, 0);
+        const totalRefunds = platformsList.reduce((acc, p) => acc + p.refundsCount, 0);
+        const avoidPlatforms = platformsList.filter(p => p.promoAdvice === 'evitar').map(p => p.platform);
+
         const topByPain = platformsList[0] || null;
         const topByVolume = [...platformsList].sort((a, b) => b.supportMsgs - a.supportMsgs)[0] || null;
-        const globalCauses = { codigos: 0, clave_acceso: 0, hogar_dispositivos: 0, caida_error: 0, otros: 0 };
+        const globalCauses = { enojo_queja: 0, caida_bloqueo: 0, clave_acceso: 0, espera_larga: 0, otros: 0 };
         for (const p of platformsList) {
             for (const k of Object.keys(globalCauses)) {
                 globalCauses[k] += p.causes[k] || 0;
@@ -450,7 +571,12 @@ app.get('/api/admin/analytics/support-pain', async (req, res) => {
             days,
             summary: {
                 totalSupportMsgs,
-                topByPain: topByPain ? { platform: topByPain.platform, painIndex: topByPain.painIndex, supportMsgs: topByPain.supportMsgs } : null,
+                totalCodeRequests,
+                totalAngerMsgs,
+                totalLongWaits,
+                totalRefunds,
+                avoidPlatforms,
+                topByPain: topByPain ? { platform: topByPain.platform, painIndex: topByPain.painIndex, supportMsgs: topByPain.supportMsgs, angerMsgs: topByPain.angerMsgs, refundsCount: topByPain.refundsCount } : null,
                 topByVolume: topByVolume ? { platform: topByVolume.platform, supportMsgs: topByVolume.supportMsgs, activeClients: topByVolume.activeClients } : null,
                 topGlobalCause,
                 globalCauses
