@@ -1205,7 +1205,7 @@ app.post('/api/admin/client/cut-service', express.json(), async (req, res) => {
         let recordedDebt = null;
         if (saveOverdueDebt !== false && targetData) {
             try {
-                const rawExp = targetData.deben || targetData.Columna4 || targetData.vencimiento || null;
+                const rawExp = targetData.deben || targetData.Columna4 || null;
                 const expDateObj = rawExp ? getJsDateFromExcel(rawExp) : null;
                 if (expDateObj && !isNaN(expDateObj.getTime())) {
                     const todayMidnight = new Date(today.getFullYear(), today.getMonth(), today.getDate());
@@ -1389,7 +1389,7 @@ app.post('/api/admin/client/cut-services-batch', express.json(), async (req, res
 
                 if (saveOverdueDebt !== false && targetData && prevPhone) {
                     try {
-                        const rawExp = targetData.deben || targetData.Columna4 || targetData.vencimiento || null;
+                        const rawExp = targetData.deben || targetData.Columna4 || null;
                         const expDateObj = rawExp ? getJsDateFromExcel(rawExp) : null;
                         if (expDateObj && !isNaN(expDateObj.getTime())) {
                             const expMidnight = new Date(expDateObj.getFullYear(), expDateObj.getMonth(), expDateObj.getDate());

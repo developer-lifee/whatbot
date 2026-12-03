@@ -131,10 +131,10 @@ function calculateNextPaymentDate(subscriptionType, overrideMonths = null, baseD
         const parsedBase = (baseDate instanceof Date) ? baseDate : getJsDateFromExcel(baseDate);
 
         if (parsedBase && !isNaN(parsedBase.getTime())) {
-            // Regla: Si la fecha base es mayor a 15 días en el pasado, usamos hoy para no "renovar en el pasado"
-            // Pero si es solo un retraso normal (ej: 1-5 días), mantenemos el ciclo original.
+            // Mantener siempre el ciclo original para prorratear/descontar cualquier día de retraso (incluso >= 15 días),
+            // protegiendo solo contra fechas corruptas de años anteriores (> 90 días).
             const diffDays = (new Date() - parsedBase) / (1000 * 60 * 60 * 24);
-            if (diffDays < 15) {
+            if (diffDays < 90) {
                 now = new Date(parsedBase.getTime());
             }
         }
@@ -615,13 +615,32 @@ async function recordNewSale(userId, userState, paymentMethod, overrideMonths = 
                 const manualExpIso = (userState.customExpirationDate && /^\d{4}-\d{2}-\d{2}$/.test(String(userState.customExpirationDate).trim()))
                     ? String(userState.customExpirationDate).trim()
                     : null;
-                const nextPaymentDate = manualExpIso || calculateNextPaymentDate(itemSubscriptionType, itemMonths, baseDate, fixedDay);
+                let nextPaymentDate = manualExpIso || calculateNextPaymentDate(itemSubscriptionType, itemMonths, baseDate, fixedDay);
+
+                // Descontar automáticamente días prorrateados de cualquier mora previa pendiente en client_overdue_debts (también en renovaciones)
+                let renewalDebtAdj = null;
+                if (!manualExpIso) {
+                    try {
+                        const { consumeOverdueDebtForSale } = require('./overdueDebtService');
+                        const { getPlatformPriceFromExcel } = require('./billingService');
+                        const { getPlatformKnowledge } = require('./apiService');
+                        const platsForDebt = await getPlatformKnowledge().catch(() => []);
+                        const renMonthlyPrice = Number(getPlatformPriceFromExcel(excelRow, platsForDebt)) || Number(userState.total) || 0;
+                        renewalDebtAdj = await consumeOverdueDebtForSale(phone, realStreamingName, renMonthlyPrice, nextPaymentDate);
+                        if (renewalDebtAdj && renewalDebtAdj.adjustedDate) {
+                            nextPaymentDate = renewalDebtAdj.adjustedDate;
+                        }
+                    } catch (_) {}
+                }
+                const renDebtTag = renewalDebtAdj
+                    ? ` | -${renewalDebtAdj.daysDeducted}d mora previa ($${renewalDebtAdj.totalDebtAmount})`
+                    : '';
 
                 console.log(`[Sales Registry] RENOVACIÓN detectada para ${realStreamingName} en fila ${targetRow}. Nueva fecha: ${nextPaymentDate}`);
                 const updates = {
                     "deben": nextPaymentDate,
                     "Columna4": nextPaymentDate,
-                    "observaciones": `Renovación Dashboard - ${new Date().toLocaleDateString()}`
+                    "observaciones": `Renovación Dashboard${renDebtTag} - ${new Date().toLocaleDateString()}`
                 };
                 await updateExcelData(targetRow, updates);
                 try {
@@ -889,12 +908,32 @@ async function recordNewSale(userId, userState, paymentMethod, overrideMonths = 
                 const manualExpIsoAuto = (userState.customExpirationDate && /^\d{4}-\d{2}-\d{2}$/.test(String(userState.customExpirationDate).trim()))
                     ? String(userState.customExpirationDate).trim()
                     : null;
-                const nextPaymentDate = manualExpIsoAuto || calculateNextPaymentDate(itemSubscriptionType, itemMonths, baseDate, fixedDayAuto);
+                let nextPaymentDate = manualExpIsoAuto || calculateNextPaymentDate(itemSubscriptionType, itemMonths, baseDate, fixedDayAuto);
+
+                // Descontar automáticamente días prorrateados de mora previa también en renovaciones automáticas
+                let autoRenDebtAdj = null;
+                if (!manualExpIsoAuto) {
+                    try {
+                        const { consumeOverdueDebtForSale } = require('./overdueDebtService');
+                        const { getPlatformPriceFromExcel } = require('./billingService');
+                        const { getPlatformKnowledge } = require('./apiService');
+                        const platsForAutoDebt = await getPlatformKnowledge().catch(() => []);
+                        const autoRenPlat = matchedRow.Streaming || platformName;
+                        const autoRenMonthlyPrice = Number(getPlatformPriceFromExcel(matchedRow, platsForAutoDebt)) || Number(userState.total) || 0;
+                        autoRenDebtAdj = await consumeOverdueDebtForSale(phone, autoRenPlat, autoRenMonthlyPrice, nextPaymentDate);
+                        if (autoRenDebtAdj && autoRenDebtAdj.adjustedDate) {
+                            nextPaymentDate = autoRenDebtAdj.adjustedDate;
+                        }
+                    } catch (_) {}
+                }
+                const autoRenDebtTag = autoRenDebtAdj
+                    ? ` | -${autoRenDebtAdj.daysDeducted}d mora previa ($${autoRenDebtAdj.totalDebtAmount})`
+                    : '';
 
                 const updates = {
                     "deben": nextPaymentDate,
                     "Columna4": nextPaymentDate,
-                    "observaciones": `Renovación Auto - ${new Date().toLocaleDateString()}`
+                    "observaciones": `Renovación Auto${autoRenDebtTag} - ${new Date().toLocaleDateString()}`
                 };
                 await updateExcelData(finalRow, updates);
                 const renewalEmail = matchedRow.correo || matchedRow.Correo || "";
