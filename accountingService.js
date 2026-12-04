@@ -19,7 +19,7 @@ const SEED_STREAMING_COSTS = [
   { platform: 'APPLE ONE', email: '', total_cost: 83900, profile_slots: 5, duration_days: 30, expiration_date: null },
   { platform: 'MICROSOFT', email: '', total_cost: 46000, profile_slots: 5, duration_days: 31, expiration_date: null },
   { platform: 'GEMINI', email: 'discoveryrelesbiana@gmail.com', total_cost: 79900, profile_slots: 5, duration_days: 32, expiration_date: null },
-  { platform: 'PLATZI', email: '', total_cost: 169154, profile_slots: 3, duration_days: 90, expiration_date: null },
+  { platform: 'PLATZI', email: '', total_cost: 1504000, profile_slots: 3, duration_days: 360, expiration_date: null },
   { platform: 'NETFLIX EXTRA', email: '', total_cost: 11900, profile_slots: 1, duration_days: 30, expiration_date: null },
   { platform: 'HBO PLATINO', email: '', total_cost: 40900, profile_slots: 5, duration_days: 30, expiration_date: null },
   { platform: 'APPLE TV', email: '', total_cost: 0, profile_slots: 1, duration_days: 30, expiration_date: null },
@@ -1155,7 +1155,7 @@ async function calculateDailyAccounting() {
   const redFlags = [];
   const todayRedFlagMs = now.getTime();
   Object.values(masterAccountsInventory).forEach(inv => {
-    if (IMPLICIT_COST_PLATFORMS.has(inv.platform) || inv.platform === 'NETFLIX EXTRA' || inv.platform === 'PLATZI') return;
+    if (IMPLICIT_COST_PLATFORMS.has(inv.platform) || inv.platform === 'NETFLIX EXTRA') return;
     if (inv.occupied_slots === 0 && (!inv.has_password || inv.latest_exp_ms < todayRedFlagMs)) return;
     const isAiPlat = inv.platform.includes('CLAUDE') || inv.platform.includes('GPT') || inv.platform.includes('CHATGPT') || (inv.platform === 'GEMINI');
     const costInfo = costMap[inv.platform] || { total_cost: 85000, profile_slots: inv.total_slots || 5, duration_days: 30 };
