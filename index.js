@@ -3632,7 +3632,7 @@ async function getEngineeringActivityMetrics() {
         commits7d,
         commitsMonth,
         byRepo,
-        recentCommits: allCommits.slice(0, 6)
+        recentCommits: allCommits.slice(0, 25)
     };
     engineeringMetricsCache = { expiresAt: Date.now() + 5 * 60 * 1000, data: payload };
     return payload;
@@ -3731,17 +3731,77 @@ app.get('/api/admin/tickets/metrics', async (req, res) => {
             const trimmed = String(raw || '').trim();
             const low = trimmed.toLowerCase();
             if (low === 'esteban' || low === 'esteban (admin)' || low === 'estebanavila182@outlook.com') {
-                return { key: 'esteban', displayName: 'Esteban' };
+                return { key: 'esteban', displayName: 'Esteban', isSystem: false };
             }
-            return { key: low, displayName: trimmed };
+            if (
+                low === 'admin@sheerit.co' ||
+                low === 'admin@sheerit.com' ||
+                low === 'admin' ||
+                low === 'bot / sistema' ||
+                low === 'sistema'
+            ) {
+                return { key: 'system', displayName: 'Bot / Automatización', isSystem: true };
+            }
+            return { key: low, displayName: trimmed, isSystem: false };
         };
+
+        const isTestAgentName = (name) => {
+            const low = String(name || '').trim().toLowerCase();
+            return low === 'test' || low === 'testagent';
+        };
+
+        const summaryMap = new Map();
+        for (const r of summary) {
+            if (isTestAgentName(r.agent)) continue;
+            const bucket = normalizeAgentBucket(r.agent);
+            if (!bucket.key) continue;
+            const cur = summaryMap.get(bucket.key) || { agent: bucket.displayName, count: 0 };
+            cur.count += Number(r.count || 0);
+            summaryMap.set(bucket.key, cur);
+        }
+        const normalizedSummary = Array.from(summaryMap.values()).sort((a, b) => b.count - a.count);
+
+        const weeklyFlowMap = new Map();
+        for (const r of weeklyFlow) {
+            if (isTestAgentName(r.agent)) continue;
+            const bucket = normalizeAgentBucket(r.agent);
+            if (!bucket.key) continue;
+            const mapKey = `${r.day_label}__${bucket.key}`;
+            const cur = weeklyFlowMap.get(mapKey) || { day_label: r.day_label, agent: bucket.displayName, count: 0 };
+            cur.count += Number(r.count || 0);
+            weeklyFlowMap.set(mapKey, cur);
+        }
+        const normalizedWeeklyFlow = Array.from(weeklyFlowMap.values());
+
+        const db7dMap = new Map();
+        for (const r of dbActivity7d) {
+            const bucket = normalizeAgentBucket(r.agent);
+            if (!bucket.key) continue;
+            const cur = db7dMap.get(bucket.key) || {
+                agent: bucket.displayName,
+                isSystem: bucket.isSystem,
+                dbActions: 0,
+                cuts: 0,
+                renewals: 0,
+                edits: 0
+            };
+            cur.dbActions += Number(r.dbActions || 0);
+            cur.cuts += Number(r.cuts || 0);
+            cur.renewals += Number(r.renewals || 0);
+            cur.edits += Number(r.edits || 0);
+            db7dMap.set(bucket.key, cur);
+        }
+        const normalizedDbActivity7d = Array.from(db7dMap.values())
+            .sort((a, b) => Number(a.isSystem) - Number(b.isSystem) || b.dbActions - a.dbActions);
 
         const mergedTodayMap = new Map();
         for (const r of summaryToday) {
-            const { key, displayName } = normalizeAgentBucket(r.agent);
+            if (isTestAgentName(r.agent)) continue;
+            const { key, displayName, isSystem } = normalizeAgentBucket(r.agent);
             if (!key) continue;
             const existing = mergedTodayMap.get(key) || {
                 agent: displayName,
+                isSystem,
                 ticketsResolved: 0,
                 dbActions: 0,
                 cuts: 0,
@@ -3757,10 +3817,11 @@ app.get('/api/admin/tickets/metrics', async (req, res) => {
             mergedTodayMap.set(key, existing);
         }
         for (const r of dbActivityToday) {
-            const { key, displayName } = normalizeAgentBucket(r.agent);
+            const { key, displayName, isSystem } = normalizeAgentBucket(r.agent);
             if (!key) continue;
             const existing = mergedTodayMap.get(key) || {
                 agent: displayName,
+                isSystem,
                 ticketsResolved: 0,
                 dbActions: 0,
                 cuts: 0,
@@ -3784,6 +3845,7 @@ app.get('/api/admin/tickets/metrics', async (req, res) => {
         if (engineeringActivity.commitsToday > 0) {
             const existingEst = mergedTodayMap.get('esteban') || {
                 agent: 'Esteban',
+                isSystem: false,
                 ticketsResolved: 0,
                 dbActions: 0,
                 cuts: 0,
@@ -3799,9 +3861,18 @@ app.get('/api/admin/tickets/metrics', async (req, res) => {
             mergedTodayMap.set('esteban', existingEst);
         }
         const realActivityToday = Array.from(mergedTodayMap.values())
-            .sort((a, b) => b.totalRealActions - a.totalRealActions);
+            .sort((a, b) => Number(Boolean(a.isSystem)) - Number(Boolean(b.isSystem)) || b.totalRealActions - a.totalRealActions);
 
-        res.json({ success: true, summary, summaryToday, recent, weeklyFlow, realActivityToday, dbActivity7d, engineeringActivity });
+        res.json({
+            success: true,
+            summary: normalizedSummary,
+            summaryToday,
+            recent,
+            weeklyFlow: normalizedWeeklyFlow,
+            realActivityToday,
+            dbActivity7d: normalizedDbActivity7d,
+            engineeringActivity
+        });
     } catch (e) {
         res.status(500).json({ error: e.message });
     }
