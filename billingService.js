@@ -53,29 +53,7 @@ async function safeSend(message, text, userId = null, clientInstance = null) {
         }
     }
 
-    // Buscar en userStates si solo tenemos lidJid
-    if (!realPhoneJid && lidJid && typeof userStates !== 'undefined' && userStates) {
-        const st = userStates.get(lidJid);
-        if (st && st.realPhone) {
-            realPhoneJid = st.realPhone.replace(/\D/g, '') + '@c.us';
-        }
-    }
-
-    // Buscar en base de datos si solo tenemos lidJid
-    if (!realPhoneJid && lidJid) {
-        try {
-            const { pool } = require('./database');
-            const [chatRows] = await pool.query('SELECT customer_phone FROM chats WHERE chat_id = ? AND customer_phone IS NOT NULL LIMIT 1', [lidJid]);
-            if (chatRows.length > 0 && chatRows[0].customer_phone) {
-                const dbPhone = chatRows[0].customer_phone.replace(/\D/g, '');
-                if (dbPhone.length >= 7 && dbPhone.length <= 13 && !dbPhone.includes('3118587974')) {
-                    realPhoneJid = dbPhone + '@c.us';
-                }
-            }
-        } catch (e) {}
-    }
-
-    // Buscar en Puppeteer window.Store si aún no tenemos realPhoneJid
+    // 1. Buscar primero en Puppeteer window.Store (fuente autoritativa de WhatsApp Web para @lid -> teléfono real)
     if (!realPhoneJid && lidJid && activeClient && activeClient.pupPage) {
         try {
             const phone = await activeClient.pupPage.evaluate((lid) => {
@@ -88,8 +66,44 @@ async function safeSend(message, text, userId = null, clientInstance = null) {
                 } catch(e) {}
                 return null;
             }, lidJid).catch(() => null);
-            if (phone) realPhoneJid = phone.replace(/\D/g, '') + '@c.us';
+            if (phone) {
+                const storePhone = phone.replace(/\D/g, '');
+                if (storePhone.length >= 7 && storePhone.length <= 13 && !storePhone.includes('3118587974')) {
+                    realPhoneJid = storePhone + '@c.us';
+                }
+            }
         } catch(e) {}
+    }
+
+    // 2. Fallback en userStates si aún no tenemos realPhoneJid
+    if (!realPhoneJid && lidJid && typeof userStates !== 'undefined' && userStates) {
+        const st = userStates.get(lidJid);
+        if (st && st.realPhone) {
+            realPhoneJid = st.realPhone.replace(/\D/g, '') + '@c.us';
+        }
+    }
+
+    // 3. Fallback en base de datos chats SOLO si customer_phone es único entre chats @lid (evita desviar respuestas por mapeos duplicados)
+    if (!realPhoneJid && lidJid) {
+        try {
+            const { pool } = require('./database');
+            const [chatRows] = await pool.query(
+                `SELECT c.customer_phone,
+                        (SELECT COUNT(*) FROM chats c2 WHERE c2.customer_phone = c.customer_phone AND c2.chat_id LIKE '%@lid') AS lid_count
+                 FROM chats c
+                 WHERE c.chat_id = ? AND c.customer_phone IS NOT NULL
+                 LIMIT 1`,
+                [lidJid]
+            );
+            if (chatRows.length > 0 && chatRows[0].customer_phone && Number(chatRows[0].lid_count || 0) <= 1) {
+                const dbPhone = chatRows[0].customer_phone.replace(/\D/g, '');
+                if (dbPhone.length >= 7 && dbPhone.length <= 13 && !dbPhone.includes('3118587974')) {
+                    realPhoneJid = dbPhone + '@c.us';
+                }
+            } else if (chatRows.length > 0 && Number(chatRows[0].lid_count || 0) > 1) {
+                console.warn(`[safeSend] ⚠️ customer_phone "${chatRows[0].customer_phone}" duplicado en ${chatRows[0].lid_count} chats @lid; respondiendo directo a ${lidJid}.`);
+            }
+        } catch (e) {}
     }
 
     // SIEMPRE colocar realPhoneJid (@c.us) PRIMERO para garantizar la entrega a la App del cliente
