@@ -12046,9 +12046,10 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
                         appleGroup = chats.find(c => c.isGroup && c.name.toLowerCase().includes('usuarios apple'));
                     }
 
+                    const clientDisplayId = (realPhone || userId).toString().replace('@c.us', '').replace('@lid', '');
                     if (appleGroup) {
                         const groupMsg = `🚨 *NUEVO REGISTRO APPLE ONE* 🚨\n\n` +
-                            `👤 *Cliente:* @${userId.replace('@c.us', '')}\n` +
+                            `👤 *Cliente:* @${clientDisplayId}\n` +
                             `📱 *Celular:* ${phoneNumber}\n` +
                             `📧 *Apple ID:* ${appleId}\n\n` +
                             freeAccountMsg +
@@ -12059,7 +12060,7 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
                         const adminGroup = await client.getChatById(GROUP_ID);
                         if (adminGroup) {
                             await adminGroup.sendMessage(`🚨 *NUEVO REGISTRO APPLE ONE* (Grupo 'usuarios apple' no encontrado)\n\n` +
-                                `👤 *Cliente:* @${userId.replace('@c.us', '')}\n` +
+                                `👤 *Cliente:* @${clientDisplayId}\n` +
                                 `📱 *Celular:* ${phoneNumber}\n` +
                                 `📧 *Apple ID:* ${appleId}\n\n` +
                                 freeAccountMsg);

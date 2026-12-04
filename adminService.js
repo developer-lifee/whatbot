@@ -728,7 +728,9 @@ async function executePaymentValidation(userId, userState, client, userStates, a
                         syncUserStateAcrossKeys(userStates, userId, targetJid, userState, { state: 'waiting_human', waitingCount: 1, chatJid: targetJid, lastPaymentValidated: Date.now() });
                     }
                     await applyLabelToChat(userId, client, ['pago', 'revisión', 'manual']);
-                    syncUserStateAcrossKeys(userStates, userId, targetJid, userState, null);
+                    if (!hasAppleOne) {
+                        syncUserStateAcrossKeys(userStates, userId, targetJid, userState, null);
+                    }
                     return { success: true };
                 }
             } else {
@@ -1404,6 +1406,7 @@ async function handleAdminPaymentConfirmation(message, command, client, userStat
         }
 
         const hasAnyCredentials = results.some(res => res.status === 'success' && res.correo);
+        let isAwaitingAppleOne = false;
 
         if (hasAnyCredentials) {
             let credentialsMsg = "🤖 ¡Tu pago ha sido verificado! Tus servicios han sido activados. 🎉\n\nAquí tienes tus credenciales:\n\n";
@@ -1451,7 +1454,8 @@ async function handleAdminPaymentConfirmation(message, command, client, userStat
                 const appleMsg = `🤖 Para poder enviarte la invitación familiar de *Apple One*, por favor envíame el *correo electrónico de tu Apple ID* (el que usas en tu iPhone/iPad/iCloud).\n\n` +
                     `*(Ejemplo: miusuario@icloud.com o miusuario@gmail.com)*`;
                 await client.sendMessage(userId, appleMsg);
-                userStates.set(userId, { state: 'awaiting_apple_one_details', chatJid: userId, nombre: (activeStateData && activeStateData.nombre) || "Cliente", lastPaymentValidated: Date.now() });
+                syncUserStateAcrossKeys(userStates, userId, realPhoneJid || userId, activeStateData, { state: 'awaiting_apple_one_details', chatJid: userId, realPhone: realPhoneResolved || (activeStateData && activeStateData.realPhone) || undefined, nombre: (activeStateData && activeStateData.nombre) || "Cliente", lastPaymentValidated: Date.now() });
+                isAwaitingAppleOne = true;
             } else {
                 userStates.set(userId, { state: 'main_menu', nombre: (activeStateData && activeStateData.nombre) || "Cliente", lastPaymentValidated: Date.now() });
             }
@@ -1474,7 +1478,8 @@ async function handleAdminPaymentConfirmation(message, command, client, userStat
                     await client.sendMessage(userId, `🤖 Para tus otros servicios (*${manualPlats}*), estamos preparando una cuenta nueva para ti. *Por favor danos unos 20 minutos*. 😊`);
                 }
 
-                userStates.set(userId, { state: 'awaiting_apple_one_details', chatJid: userId, nombre: (activeStateData && activeStateData.nombre) || "Cliente", lastPaymentValidated: Date.now() });
+                syncUserStateAcrossKeys(userStates, userId, realPhoneJid || userId, activeStateData, { state: 'awaiting_apple_one_details', chatJid: userId, realPhone: realPhoneResolved || (activeStateData && activeStateData.realPhone) || undefined, nombre: (activeStateData && activeStateData.nombre) || "Cliente", lastPaymentValidated: Date.now() });
+                isAwaitingAppleOne = true;
             } else {
                 const manualPlats = manualItems.map(item => (item.name || '').toUpperCase()).filter(Boolean).join(', ') || 'tu servicio';
                 await client.sendMessage(userId, `🤖 ¡Tu pago ha sido verificado! 🎉\n\nSin embargo, para tu servicio de *${manualPlats}* estamos preparando una cuenta nueva para ti. *Por favor danos unos 20 minutos*. 😊`);
@@ -1482,8 +1487,8 @@ async function handleAdminPaymentConfirmation(message, command, client, userStat
             }
         }
 
-        // Limpiar estado
-        if (!(activeStateData && activeStateData.isRenewal && renewalItems.length === 0 && !hasAnyCredentials)) {
+        // Limpiar estado (preservando awaiting_apple_one_details cuando se solicitó el Apple ID)
+        if (!isAwaitingAppleOne && !(activeStateData && activeStateData.isRenewal && renewalItems.length === 0 && !hasAnyCredentials)) {
             userStates.set(userId, { state: 'main_menu', nombre: (activeStateData && activeStateData.nombre) || "Cliente" });
         }
     } catch (error) {
