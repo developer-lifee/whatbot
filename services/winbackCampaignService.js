@@ -468,6 +468,8 @@ async function processNextWinbackItem(client) {
   const normalized = normalizeWaPhone(item.phone);
   const numberId = await client.getNumberId(normalized).catch(() => null);
   if (!numberId || !numberId._serialized) {
+    const { markNumberNoWhatsApp } = require('./contactDeliveryGuardService');
+    markNumberNoWhatsApp(normalized, 'Detectado sin WhatsApp en campaña Win-Back').catch(() => {});
     await pool.query(
       `UPDATE winback_queue SET status = 'skipped_invalid_wa', error_message = 'Sin WhatsApp registrado', processed_at = NOW() WHERE id = ?`,
       [item.id]

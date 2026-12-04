@@ -5722,6 +5722,10 @@ client.on('incoming_call', async (call) => {
 
 client.on('message_ack', (msg, ack) => {
     try {
+        if (Number(ack) >= 2) {
+            const { recordDeliveryAck } = require('./services/contactDeliveryGuardService');
+            recordDeliveryAck(msg, ack).catch(() => {});
+        }
         const waId = msg && msg.id && msg.id._serialized ? msg.id._serialized : null;
         if (waId && Number(ack) >= 3) {
             const { recordWinbackMessageAck } = require('./services/winbackCampaignService');
@@ -13001,6 +13005,11 @@ client.on('message', async (message) => {
     // 0. IGNORAR ABSOLUTAMENTE TODOS LOS ESTADOS / HISTORIAS DE WHATSAPP
     if (!message || !message.from || message.from.includes('status@broadcast') || message.isStatus || message.type === 'status_v3' || message.type === 'status') {
         return;
+    }
+
+    if (!message.fromMe && !message.from.includes('@g.us')) {
+        const { recordInboundFromContact } = require('./services/contactDeliveryGuardService');
+        recordInboundFromContact(message.from).catch(() => {});
     }
 
     // Manejo de mensajes antiguos al iniciar el bot

@@ -68,7 +68,7 @@ async function safeSend(message, text, userId = null, clientInstance = null) {
             }, lidJid).catch(() => null);
             if (phone) {
                 const storePhone = phone.replace(/\D/g, '');
-                if (storePhone.length >= 7 && storePhone.length <= 13 && !storePhone.includes('3118587974')) {
+                if (storePhone.length >= 7 && storePhone.length <= 13 && !storePhone.includes('3118587974') && !storePhone.includes('3107946794')) {
                     realPhoneJid = storePhone + '@c.us';
                 }
             }
@@ -97,7 +97,7 @@ async function safeSend(message, text, userId = null, clientInstance = null) {
             );
             if (chatRows.length > 0 && chatRows[0].customer_phone && Number(chatRows[0].lid_count || 0) <= 1) {
                 const dbPhone = chatRows[0].customer_phone.replace(/\D/g, '');
-                if (dbPhone.length >= 7 && dbPhone.length <= 13 && !dbPhone.includes('3118587974')) {
+                if (dbPhone.length >= 7 && dbPhone.length <= 13 && !dbPhone.includes('3118587974') && !dbPhone.includes('3107946794')) {
                     realPhoneJid = dbPhone + '@c.us';
                 }
             } else if (chatRows.length > 0 && Number(chatRows[0].lid_count || 0) > 1) {
@@ -108,13 +108,13 @@ async function safeSend(message, text, userId = null, clientInstance = null) {
 
     // Si el cliente escribió desde un hilo @lid, responder PRIMERO al mismo @lid (evita hilos fantasma @c.us que no aparecen en el chat del cliente)
     const isIncomingLid = Boolean(message && message.from && String(message.from).includes('@lid'));
-    const botNum = (activeClient && activeClient.info && activeClient.info.wid) ? activeClient.info.wid.user : '3118587974';
+    const botNum = (activeClient && activeClient.info && activeClient.info.wid) ? activeClient.info.wid.user : '3107946794';
     const orderedJids = isIncomingLid
         ? [lidJid, realPhoneJid, (userId && userId.includes('@c.us')) ? userId : null]
         : [realPhoneJid, lidJid, (userId && userId.includes('@c.us')) ? userId : null];
     const jidsToTry = orderedJids
         .filter((j, idx, self) => Boolean(j) && self.indexOf(j) === idx)
-        .filter(j => !j.includes(botNum) && !j.includes('573118587974'));
+        .filter(j => !j.includes(botNum) && !j.includes('573118587974') && !j.includes('573107946794'));
 
     const dedupRecipient = jidsToTry[0] || userId || (message && message.from) || '';
     if (dedupRecipient && !String(dedupRecipient).includes('@g.us')) {
@@ -142,7 +142,13 @@ async function safeSend(message, text, userId = null, clientInstance = null) {
                     console.error(`[safeSend activeClient error] for ${jid}:`, err ? err.message : 'null');
                     return null;
                 });
-                if (res) return res;
+                if (res) {
+                    if (!message && jid && !String(jid).includes('@g.us')) {
+                        const { recordProactiveOutbound } = require('./services/contactDeliveryGuardService');
+                        recordProactiveOutbound(jid, res).catch(() => {});
+                    }
+                    return res;
+                }
 
                 const chat = await activeClient.getChatById(jid).catch((err) => {
                     console.error(`[safeSend getChatById error] for ${jid}:`, err ? err.message : 'null');
@@ -153,7 +159,13 @@ async function safeSend(message, text, userId = null, clientInstance = null) {
                         console.error(`[safeSend chat.sendMessage error] for ${jid}:`, err ? err.message : 'null');
                         return null;
                     });
-                    if (resChat) return resChat;
+                    if (resChat) {
+                        if (!message && jid && !String(jid).includes('@g.us')) {
+                            const { recordProactiveOutbound } = require('./services/contactDeliveryGuardService');
+                            recordProactiveOutbound(jid, resChat).catch(() => {});
+                        }
+                        return resChat;
+                    }
                 }
             } catch (e) {
                 console.warn(`[safeSend] activeClient attempt failed for ${jid}:`, e.message);
@@ -224,7 +236,7 @@ async function resolveRealPhoneFromJid(jid, client = null, knownName = null) {
             const [chatRows] = await pool.query('SELECT customer_phone FROM chats WHERE chat_id = ? AND customer_phone IS NOT NULL LIMIT 1', [jid]);
             if (chatRows.length > 0 && chatRows[0].customer_phone) {
                 const dbPhone = chatRows[0].customer_phone.replace(/\D/g, '');
-                if (dbPhone.length >= 7 && dbPhone.length <= 13 && !dbPhone.includes('3118587974')) {
+                if (dbPhone.length >= 7 && dbPhone.length <= 13 && !dbPhone.includes('3118587974') && !dbPhone.includes('3107946794')) {
                     return dbPhone;
                 }
             }
@@ -1899,6 +1911,12 @@ async function sendBulkCharges(client, records, requesterId = null, userStates =
     }
 
     try {
+        const { checkBeforeProactiveSend } = require('./services/contactDeliveryGuardService');
+        const deliverCheck = await checkBeforeProactiveSend(client, r.phone || dest, { customerName: r.name });
+        if (!deliverCheck.allowed) {
+            console.log(`[Billing Anti-Ban] 🛑 Omitido cobro a ${r.name} (${r.phone}): ${deliverCheck.reason}`);
+            continue;
+        }
         const customMessage = `🤖 *Aviso de Cobro*\nHola ${r.name}, esperamos te encuentres muy bien.\nTe escribimos de Sheerit para recordarte que ${vencimientoTxt}.\n\nServicio(s): ${servicesToPrint}${totalText}\n\nEscribe *3* en este chat para conocer el desglose detallado (precios, combos y correos) o ver otros medios. ¡Gracias por preferirnos!`;
         await safeSend(null, customMessage, dest, client);
         
@@ -2245,9 +2263,16 @@ async function handleAutoCobros(message, userId, userStates, pendingConfirmation
     let exitososCorte = 0;
     for (const r of toSuspend) {
         try {
+            const activeCl = client || (message && message._client);
+            const { checkBeforeProactiveSend } = require('./services/contactDeliveryGuardService');
+            const deliverCheck = await checkBeforeProactiveSend(activeCl, r.phone, { customerName: r.name });
+            if (!deliverCheck.allowed) {
+                console.log(`[Billing Anti-Ban] 🛑 Omitido aviso de corte a ${r.name} (${r.phone}): ${deliverCheck.reason}`);
+                continue;
+            }
             const destId = r.phone + '@c.us';
             const suspendMsg = `⚠️ *AVISO DE CORTE INMINENTE* ⚠️\n\nHola ${r.name}, te informamos que por falta de respuesta, tus cuentas de *${r.services.join(', ')}* serán suspendidas el día de hoy a menos de que envíes el comprobante de pago en el transcurso del día.\n\nPor favor envíanos tu comprobante lo antes posible para evitar la interrupción del servicio.`;
-            await safeSend(null, suspendMsg, destId, client || message._client);
+            await safeSend(null, suspendMsg, destId, activeCl);
             exitososCorte++;
             await new Promise(res => setTimeout(res, 1000));
         } catch (e) {
