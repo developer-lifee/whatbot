@@ -8,7 +8,8 @@ const {
   executeManageWinback,
   executeManageTasks,
   executeManageSaasBots,
-  executeCheckEmailInbox
+  executeCheckEmailInbox,
+  executeSaveAccountFamilyInfo
 } = require('./adminAssistantModuleActions');
 
 const PENDING_DISPATCH_TTL_MS = 10 * 60 * 1000; // 10 minutos
@@ -155,8 +156,8 @@ ACCIONES DISPONIBLES:
      "reason": "motivo opcional en cut_service"
    }
 
-9. "check_stock_availability": Consultar stock/cupos libres en tiempo real de una plataforma o de todo el inventario (ej. "cuántos cupos libres hay de Netflix", "qué plataformas están agotadas", "muéstrame el stock").
-   params: { "platform": "opcional (vacío para resumen general)" }
+9. "check_stock_availability": Consultar stock/cupos libres en tiempo real de una plataforma o de todo el inventario, incluyendo enlaces de invitación familiar y direcciones guardadas (ej. "cuántos cupos libres hay de Netflix", "cuáles son las libres de spotify", "tienes el enlace de alguna de spotify?", "qué plataformas están agotadas", "muéstrame el stock").
+   params: { "platform": "opcional (vacío para resumen general; si preguntan por 'alguna' de Spotify/YouTube/etc., toma la plataforma del historial reciente)" }
 
 10. "save_email_vault": Guardar o actualizar un correo y su contraseña/App Password/notas en la Bóveda Cifrada AES-256 (ej. "guarda en la bóveda nuevo@gmail.com con clave X").
     params: { "email": "correo@...", "email_password": "opcional", "app_password": "opcional", "provider": "opcional", "notes": "opcional" }
@@ -171,7 +172,10 @@ ACCIONES DISPONIBLES:
     params: { "subaction": "status | resolve_ticket", "ticket_id": número opcional, "admin_notes": "opcional" }
 
 14. "check_email_inbox": Leer en vivo la bandeja de entrada de Gmail de una cuenta matriz para ver los últimos correos, códigos OTP/verificación o enlaces de inicio de sesión que llegaron (ej. "código que llegó a sheeritdediagama?", "código que llegó a la bandeja", "últimos correos de alzap1479", "enlace de claude en sheeritdediagama", "a la bandeja de correo"). SIEMPRE usa esta acción (y NO client_slot_operation) cuando pidan un código, link o mensaje que llegó al correo/bandeja. Si el usuario no repite el correo en el mensaje actual ("a la bandeja de correo"), toma el correo del historial reciente.
-    params: { "email_query": "correo o alias de la bandeja (ej. sheeritdediagama, alzap1479@gmail.com)", "platform": "opcional (claude, netflix, disney, gpt, apple, etc.)", "limit": número opcional (default 6) }`;
+    params: { "email_query": "correo o alias de la bandeja (ej. sheeritdediagama, alzap1479@gmail.com)", "platform": "opcional (claude, netflix, disney, gpt, apple, etc.)", "limit": número opcional (default 6) }
+
+15. "save_account_family_info": Guardar o actualizar el enlace de invitación familiar (Spotify/YouTube/Apple/Gemini) y/o la dirección de una cuenta matriz (ej. "guarda el enlace https://spotify.com/... de sheerit6@gmail.com", "guarda la dirección Cl. 85... en celulardiagama").
+    params: { "account_email": "correo de la cuenta matriz", "platform": "opcional (ej. SPOTIFY)", "invite_link": "opcional URL de invitación", "family_address": "opcional dirección familiar" }`;
 
   const prompt = `${recentHistory ? `Historial reciente:\n${recentHistory}\n\n` : ''}Mensaje actual de ${agentName}: "${query}"\n\nDevuelve únicamente el JSON:`;
   const raw = await callGemini(prompt, systemPrompt, true);
@@ -874,6 +878,8 @@ async function tryExecuteAdminAction({ query, history = [], agentName = 'Asesor'
         return await executeManageSaasBots(params, ctx);
       case 'check_email_inbox':
         return await executeCheckEmailInbox(params, ctx);
+      case 'save_account_family_info':
+        return await executeSaveAccountFamilyInfo(params, ctx);
       default:
         return null;
     }

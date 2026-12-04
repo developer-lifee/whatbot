@@ -593,7 +593,11 @@ app.get('/api/admin/analytics/support-pain', async (req, res) => {
 app.get('/api/admin/analytics/free-profiles', async (req, res) => {
     try {
         const { fetchCustomersData } = require('../apiService');
-        const rows = await fetchCustomersData(1, 500, false);
+        const { getAccountFamilyInfoMap } = require('../services/adminAssistantModuleActions');
+        const [rows, familyMap] = await Promise.all([
+            fetchCustomersData(1, 500, false),
+            getAccountFamilyInfoMap().catch(() => null)
+        ]);
 
         const isLibre = (r) => {
             const whatsapp = (r.whatsapp || r.numero || "").toString().trim();
@@ -659,10 +663,18 @@ app.get('/api/admin/analytics/free-profiles', async (req, res) => {
         });
 
         const platformsList = Object.values(platformsMap).map(p => {
-            const accounts = Object.values(p.cuentasMap).map(acc => ({
-                ...acc,
-                occupancyRate: Math.round((acc.ocupados / (acc.total || 1)) * 100)
-            })).sort((a, b) => b.libres - a.libres);
+            const accounts = Object.values(p.cuentasMap).map(acc => {
+                const emailLow = String(acc.email || '').trim().toLowerCase();
+                const fam = familyMap
+                    ? (familyMap.byExact.get(`${p.platform}__${emailLow}`) || familyMap.byEmail.get(emailLow) || null)
+                    : null;
+                return {
+                    ...acc,
+                    inviteLink: fam ? fam.inviteLink : '',
+                    familyAddress: fam ? fam.familyAddress : '',
+                    occupancyRate: Math.round((acc.ocupados / (acc.total || 1)) * 100)
+                };
+            }).sort((a, b) => b.libres - a.libres);
 
             return {
                 platform: p.platform,
@@ -706,7 +718,31 @@ app.get('/api/admin/analytics/free-profiles', async (req, res) => {
     }
 });
 
-// Endpoint to retrieve specific client profile by phone number (including subscriptions, payments, and notes)
+// Endpoint: Guardar enlace de invitación familiar y/o dirección en stream_accounts
+app.post('/api/admin/account-family-info/save', express.json(), async (req, res) => {
+    try {
+        const { email, platform, inviteLink, familyAddress, password } = req.body || {};
+        let authorized = password === 'admin123';
+        if (!authorized) {
+            const authHeader = req.headers.authorization || '';
+            if (authHeader.startsWith('Bearer ')) {
+                try {
+                    const { verifySessionToken } = require('../authService');
+                    if (verifySessionToken(authHeader.slice(7).trim())) authorized = true;
+                } catch (_) {}
+            }
+        }
+        if (!authorized) {
+            return res.status(401).json({ success: false, message: 'Unauthorized' });
+        }
+        const { saveAccountFamilyInfo } = require('../services/adminAssistantModuleActions');
+        const saved = await saveAccountFamilyInfo({ email, platform, inviteLink, familyAddress });
+        res.json({ success: true, ...saved });
+    } catch (e) {
+        console.error('[Save Account Family Info Error]:', e.message);
+        res.status(400).json({ success: false, error: e.message });
+    }
+});
 app.get('/api/admin/client-history', async (req, res) => {
     try {
         const { phone } = req.query;

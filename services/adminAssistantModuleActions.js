@@ -297,17 +297,115 @@ async function executeClientSlotOperation(params, { agentName, agentEmail }) {
   };
 }
 
-// 9. STOCK Y DISPONIBILIDAD
+// 9. STOCK Y DISPONIBILIDAD (+ ENLACES / DIRECCIONES FAMILIARES)
+let accountFamilyColsReady = false;
+
+/**
+ * Asegura que stream_accounts cuente con invite_link y family_address.
+ */
+async function ensureAccountFamilyColumns() {
+  if (accountFamilyColsReady) return;
+  try {
+    await pool.query('ALTER TABLE stream_accounts ADD COLUMN IF NOT EXISTS invite_link TEXT NULL, ADD COLUMN IF NOT EXISTS family_address VARCHAR(255) NULL');
+  } catch (_) {
+    try { await pool.query('ALTER TABLE stream_accounts ADD COLUMN invite_link TEXT NULL'); } catch (__) {}
+    try { await pool.query('ALTER TABLE stream_accounts ADD COLUMN family_address VARCHAR(255) NULL'); } catch (__) {}
+  }
+  accountFamilyColsReady = true;
+}
+
+/**
+ * Devuelve mapas (por plataforma__correo y por correo) con enlace y dirección de stream_accounts.
+ */
+async function getAccountFamilyInfoMap() {
+  await ensureAccountFamilyColumns();
+  const [rows] = await pool.query(
+    `SELECT LOWER(TRIM(account_email)) AS email_low, UPPER(TRIM(streaming_platform)) AS plat_up,
+            invite_link, family_address
+     FROM stream_accounts
+     WHERE (invite_link IS NOT NULL AND TRIM(invite_link) != '')
+        OR (family_address IS NOT NULL AND TRIM(family_address) != '')`
+  );
+  const byExact = new Map();
+  const byEmail = new Map();
+  for (const r of (rows || [])) {
+    if (!r.email_low) continue;
+    const item = {
+      inviteLink: String(r.invite_link || '').trim(),
+      familyAddress: String(r.family_address || '').trim()
+    };
+    if (r.plat_up) byExact.set(`${r.plat_up}__${r.email_low}`, item);
+    if (!byEmail.has(r.email_low)) byEmail.set(r.email_low, item);
+  }
+  return { byExact, byEmail };
+}
+
+/**
+ * Guarda o actualiza el enlace de invitación familiar y/o dirección en stream_accounts.
+ */
+async function saveAccountFamilyInfo({ email, platform = '', inviteLink, familyAddress }) {
+  await ensureAccountFamilyColumns();
+  const cleanEmail = String(email || '').trim();
+  const cleanPlat = String(platform || '').trim().toUpperCase();
+  if (!cleanEmail) throw new Error('El correo de la cuenta es obligatorio.');
+
+  const [existingRows] = await pool.query(
+    `SELECT id, UPPER(TRIM(streaming_platform)) AS plat_up, invite_link, family_address
+     FROM stream_accounts
+     WHERE LOWER(TRIM(account_email)) = LOWER(?)
+     ORDER BY id DESC`,
+    [cleanEmail]
+  );
+
+  const matchRow = cleanPlat
+    ? (existingRows.find(r => r.plat_up === cleanPlat) || existingRows.find(r => !r.plat_up) || existingRows[0])
+    : existingRows[0];
+
+  const nextLink = inviteLink !== undefined ? String(inviteLink || '').trim() : (matchRow ? String(matchRow.invite_link || '').trim() : '');
+  const nextAddress = familyAddress !== undefined ? String(familyAddress || '').trim() : (matchRow ? String(matchRow.family_address || '').trim() : '');
+
+  if (matchRow) {
+    await pool.query(
+      `UPDATE stream_accounts SET invite_link = ?, family_address = ? WHERE id = ?`,
+      [nextLink || null, nextAddress || null, matchRow.id]
+    );
+  } else {
+    let resolvedPlat = cleanPlat;
+    if (!resolvedPlat) {
+      const [slotPlat] = await pool.query(
+        'SELECT UPPER(TRIM(streaming)) AS plat FROM inventory_slots WHERE LOWER(TRIM(correo)) = LOWER(?) LIMIT 1',
+        [cleanEmail]
+      );
+      resolvedPlat = (slotPlat && slotPlat[0] && slotPlat[0].plat) ? slotPlat[0].plat : 'SPOTIFY';
+    }
+    await pool.query(
+      `INSERT INTO stream_accounts (account_email, streaming_platform, invite_link, family_address, status)
+       VALUES (?, ?, ?, ?, 'active')`,
+      [cleanEmail, resolvedPlat, nextLink || null, nextAddress || null]
+    );
+  }
+
+  return {
+    email: cleanEmail,
+    platform: cleanPlat || (matchRow && matchRow.plat_up) || '',
+    inviteLink: nextLink,
+    familyAddress: nextAddress
+  };
+}
+
 async function executeCheckStockAvailability(params) {
   const platformFilter = String(params.platform || '').trim().toUpperCase();
-  const [rows] = await pool.query(
-    `SELECT UPPER(TRIM(streaming)) AS plat, correo,
-            COUNT(*) AS total,
-            SUM(CASE WHEN (nombre IS NULL OR TRIM(nombre) = '') AND (numero IS NULL OR TRIM(numero) = '') THEN 1 ELSE 0 END) AS libres
-     FROM inventory_slots
-     WHERE streaming IS NOT NULL AND TRIM(streaming) != ''
-     GROUP BY UPPER(TRIM(streaming)), correo`
-  );
+  const [familyMap, [rows]] = await Promise.all([
+    getAccountFamilyInfoMap().catch(() => null),
+    pool.query(
+      `SELECT UPPER(TRIM(streaming)) AS plat, correo,
+              COUNT(*) AS total,
+              SUM(CASE WHEN (nombre IS NULL OR TRIM(nombre) = '') AND (numero IS NULL OR TRIM(numero) = '') THEN 1 ELSE 0 END) AS libres
+       FROM inventory_slots
+       WHERE streaming IS NOT NULL AND TRIM(streaming) != ''
+       GROUP BY UPPER(TRIM(streaming)), correo`
+    )
+  ]);
 
   const byPlat = new Map();
   for (const r of rows) {
@@ -318,7 +416,17 @@ async function executeCheckStockAvailability(params) {
     entry.total += total;
     entry.libres += libres;
     if (libres > 0 && r.correo) {
-      entry.accountsWithStock.push({ correo: r.correo, libres, total });
+      const emailLow = String(r.correo).trim().toLowerCase();
+      const fam = familyMap
+        ? (familyMap.byExact.get(`${r.plat}__${emailLow}`) || familyMap.byEmail.get(emailLow) || null)
+        : null;
+      entry.accountsWithStock.push({
+        correo: r.correo,
+        libres,
+        total,
+        inviteLink: fam ? fam.inviteLink : '',
+        familyAddress: fam ? fam.familyAddress : ''
+      });
     }
   }
 
@@ -334,7 +442,12 @@ async function executeCheckStockAvailability(params) {
     }
     const detail = matchedPlats.map(([p, info]) => {
       const accList = info.accountsWithStock.length > 0
-        ? info.accountsWithStock.slice(0, 8).map(a => `  • \`${a.correo}\`: **${a.libres}** libre(s) de ${a.total}`).join('\n')
+        ? info.accountsWithStock.slice(0, 15).map(a => {
+            let line = `  • \`${a.correo}\`: **${a.libres}** libre(s) de ${a.total}`;
+            if (a.inviteLink) line += `\n    🔗 **Enlace:** ${a.inviteLink}`;
+            if (a.familyAddress) line += `\n    📍 **Dirección:** ${a.familyAddress}`;
+            return line;
+          }).join('\n')
         : '  • 🔴 **AGOTADA (0 cupos libres)**';
       return `**${p}** — **${info.libres} libres** de ${info.total} cupos:\n${accList}`;
     }).join('\n\n');
@@ -671,7 +784,53 @@ async function executeCheckEmailInbox(params, { agentName, agentEmail }) {
   };
 }
 
+/**
+ * 15. Guardar enlace de invitación familiar y/o dirección de una cuenta matriz.
+ */
+async function executeSaveAccountFamilyInfo(params, { agentName, agentEmail }) {
+  const emailQuery = String(params.account_email || params.email || '').trim();
+  const platform = String(params.platform || '').trim().toUpperCase();
+  const inviteLink = params.invite_link !== undefined ? params.invite_link : params.inviteLink;
+  const familyAddress = params.family_address !== undefined ? params.family_address : params.familyAddress;
+
+  if (!emailQuery) {
+    return {
+      executed: false,
+      answer: '⚠️ Indícame el correo de la cuenta matriz para guardar el enlace o dirección (ej. *"guarda el enlace https://... y dirección Cl. 85... de sheerit6@gmail.com"*).',
+      buttons: [{ label: '📦 Ir a Disponibilidad Stock', tab: 'availability' }]
+    };
+  }
+
+  const saved = await saveAccountFamilyInfo({
+    email: emailQuery,
+    platform,
+    inviteLink,
+    familyAddress
+  });
+
+  logAdminAction({
+    agentEmail,
+    agentName,
+    action: 'AI_ASSISTANT_SAVE_FAMILY_INFO',
+    target: saved.email,
+    details: { platform: saved.platform, hasLink: Boolean(saved.inviteLink), hasAddress: Boolean(saved.familyAddress) }
+  });
+
+  return {
+    executed: true,
+    action: 'save_account_family_info',
+    answer: `✅ **Información familiar guardada para \`${saved.email}\`**\n` +
+      `${saved.inviteLink ? `• 🔗 **Enlace:** ${saved.inviteLink}\n` : ''}` +
+      `${saved.familyAddress ? `• 📍 **Dirección:** ${saved.familyAddress}\n` : ''}` +
+      `Ya queda visible en **Disponibilidad Stock** y cuando consultes cupos libres aquí.`,
+    buttons: [{ label: '📦 Ver Disponibilidad Stock', tab: 'availability' }]
+  };
+}
+
 module.exports = {
+  ensureAccountFamilyColumns,
+  getAccountFamilyInfoMap,
+  saveAccountFamilyInfo,
   executeManageAiDevices,
   executeClientSlotOperation,
   executeCheckStockAvailability,
@@ -679,5 +838,6 @@ module.exports = {
   executeManageWinback,
   executeManageTasks,
   executeManageSaasBots,
-  executeCheckEmailInbox
+  executeCheckEmailInbox,
+  executeSaveAccountFamilyInfo
 };
