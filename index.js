@@ -9701,8 +9701,21 @@ REGLAS:
                 let previousCheckPaid = (stateData.checkAmount && stateData.checkAmount !== currentCheckAmount) ? stateData.checkAmount : 0;
                 let totalPaidSoFar = previousCheckPaid + currentCheckAmount;
                 let leftoverAmount = 0;
+                let walletCreditAvailable = 0;
+                try {
+                    const { getAvailableCredit } = require('./services/customerCreditsService');
+                    const creditInfo = await getAvailableCredit(realPhone || userId);
+                    walletCreditAvailable = Number(creditInfo?.totalAvailable || 0);
+                } catch (credErr) {
+                    console.warn('[PAYMENT AUTO-VALIDATE] Error consultando customer_credits:', credErr.message);
+                }
                 if (check.amount && check.amount > 0) {
-                    const expectedTotal = Math.max(0, (stateData.total || 0) - (stateData.saldo || 0));
+                    const effectiveSaldo = Math.max(Number(stateData.saldo || 0), walletCreditAvailable);
+                    const rawStateTotal = Number(stateData.total || 0);
+                    const expectedTotal = Math.max(0, rawStateTotal - effectiveSaldo);
+                    if (walletCreditAvailable > 0 && rawStateTotal > totalPaidSoFar) {
+                        stateData.creditToConsume = Math.min(walletCreditAvailable, rawStateTotal - totalPaidSoFar);
+                    }
                     leftoverAmount = (expectedTotal > 0 && totalPaidSoFar > expectedTotal) ? (totalPaidSoFar - expectedTotal) : 0;
                     try {
                         const isShortPayment = expectedTotal > 0 && totalPaidSoFar < expectedTotal;
@@ -9851,9 +9864,13 @@ REGLAS:
                                         }
 
                                         const stateTotal = stateData.total || stateData.checkAmount || 0;
-                                        // Si el monto pagado cubre exactamente el total de todas las cuentas o coincide con stateData.total:
-                                        if (!stateData.forceMultiRenewalSelection && (check.amount === stateTotal || (totalExpectedAll > 0 && Math.abs(check.amount - totalExpectedAll) <= 1000) || (stateTotal > 0 && Math.abs(check.amount - stateTotal) <= 1000))) {
-                                            console.log(`[PAYMENT AUTO-RENEW ALL] ✅ El monto de ${check.amount} coincide con el total de todas las cuentas (${validItems.length} cuentas). Auto-renovando todas sin preguntar.`);
+                                        const effectivePaid = check.amount + walletCreditAvailable;
+                                        // Si el monto pagado (+ saldo a favor) cubre el total de todas las cuentas o coincide con stateData.total:
+                                        if (!stateData.forceMultiRenewalSelection && (check.amount === stateTotal || effectivePaid === stateTotal || (totalExpectedAll > 0 && (Math.abs(check.amount - totalExpectedAll) <= 1000 || (walletCreditAvailable > 0 && Math.abs(effectivePaid - totalExpectedAll) <= 1000))) || (stateTotal > 0 && (Math.abs(check.amount - stateTotal) <= 1000 || (walletCreditAvailable > 0 && Math.abs(effectivePaid - stateTotal) <= 1000))))) {
+                                            if (walletCreditAvailable > 0 && check.amount < (totalExpectedAll || stateTotal)) {
+                                                stateData.creditToConsume = Math.min(walletCreditAvailable, Math.max(0, (totalExpectedAll || stateTotal) - check.amount));
+                                            }
+                                            console.log(`[PAYMENT AUTO-RENEW ALL] ✅ El monto de ${check.amount} (+ saldo ${stateData.creditToConsume || 0}) coincide con el total de todas las cuentas (${validItems.length} cuentas). Auto-renovando todas sin preguntar.`);
                                             stateData.items = validItems;
                                             // Continuar directamente a la validación y entrega automática de todas
                                         } else {
@@ -10095,6 +10112,14 @@ REGLAS:
 
                                     if (validationResult && validationResult.success) {
                                         await markPaymentReferenceUsed(receiptCheck.ref, userId, check.amount);
+                                        if (stateData && stateData.creditToConsume > 0) {
+                                            try {
+                                                const { consumeCustomerCredit } = require('./services/customerCreditsService');
+                                                await consumeCustomerCredit(realPhone || userId, stateData.creditToConsume, 'Aplicado automáticamente en renovación');
+                                            } catch (consErr) {
+                                                console.error('[CustomerCredits] Error al consumir saldo tras validación:', consErr.message);
+                                            }
+                                        }
                                         // Notificar al grupo administrativo del éxito automático
                                         try {
                                             const groupChat = await client.getChatById(GROUP_ID);

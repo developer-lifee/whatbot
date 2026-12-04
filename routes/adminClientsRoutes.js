@@ -863,6 +863,77 @@ app.post('/api/admin/account-family-info/save', express.json(), async (req, res)
         res.status(400).json({ success: false, error: e.message });
     }
 });
+
+// Endpoints: Saldos a Favor de Clientes (Customer Credits Wallet)
+app.get('/api/admin/customer-credits', async (req, res) => {
+    try {
+        const { listCustomerCredits } = require('../services/customerCreditsService');
+        const phone = String(req.query.phone || '').trim();
+        const status = String(req.query.status || '').trim();
+        const result = await listCustomerCredits({ phone, status });
+        res.json({ success: true, ...result });
+    } catch (e) {
+        console.error('[Customer Credits GET Error]:', e.message);
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.post('/api/admin/customer-credits/save', express.json(), async (req, res) => {
+    try {
+        const { phone, clientName, amount, platformHint, reason, createdBy, password } = req.body || {};
+        let authorized = password === 'admin123';
+        if (!authorized) {
+            const authHeader = req.headers.authorization || '';
+            if (authHeader.startsWith('Bearer ')) {
+                try {
+                    const { verifySessionToken } = require('../authService');
+                    if (verifySessionToken(authHeader.slice(7).trim())) authorized = true;
+                } catch (_) {}
+            }
+        }
+        if (!authorized) {
+            return res.status(401).json({ success: false, message: 'Unauthorized' });
+        }
+
+        const { addCustomerCredit } = require('../services/customerCreditsService');
+        const credit = await addCustomerCredit({ phone, clientName, amount, platformHint, reason, createdBy });
+        res.json({ success: true, credit });
+    } catch (e) {
+        console.error('[Customer Credits Save Error]:', e.message);
+        res.status(400).json({ success: false, error: e.message });
+    }
+});
+
+app.post('/api/admin/customer-credits/consume', express.json(), async (req, res) => {
+    try {
+        const { id, cancel, phone, amount, note, password } = req.body || {};
+        let authorized = password === 'admin123';
+        if (!authorized) {
+            const authHeader = req.headers.authorization || '';
+            if (authHeader.startsWith('Bearer ')) {
+                try {
+                    const { verifySessionToken } = require('../authService');
+                    if (verifySessionToken(authHeader.slice(7).trim())) authorized = true;
+                } catch (_) {}
+            }
+        }
+        if (!authorized) {
+            return res.status(401).json({ success: false, message: 'Unauthorized' });
+        }
+
+        const { cancelCustomerCredit, consumeCustomerCredit } = require('../services/customerCreditsService');
+        if (cancel && id) {
+            const result = await cancelCustomerCredit(id);
+            return res.json({ success: true, result });
+        }
+        const result = await consumeCustomerCredit(phone, amount, note);
+        res.json({ success: true, result });
+    } catch (e) {
+        console.error('[Customer Credits Consume Error]:', e.message);
+        res.status(400).json({ success: false, error: e.message });
+    }
+});
+
 app.get('/api/admin/client-history', async (req, res) => {
     try {
         const { phone } = req.query;

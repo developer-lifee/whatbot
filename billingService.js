@@ -1866,7 +1866,28 @@ async function sendBulkCharges(client, records, requesterId = null, userStates =
         }
 
         if (totalSum > 0) {
-          totalText = `\n\n*Total a transferir:* $${totalSum.toLocaleString('es-CO')} COP 💰\n*Medio de Pago:* Llave Bre-V: \`0087387259\` 🔑 (Entrega inmediata ⚡)`;
+          let appliedCredit = 0;
+          let netTotal = totalSum;
+          try {
+              const { getAvailableCredit } = require('./services/customerCreditsService');
+              const creditInfo = await getAvailableCredit(r.phone || dest);
+              if (creditInfo && creditInfo.totalAvailable > 0) {
+                  appliedCredit = Math.min(totalSum, creditInfo.totalAvailable);
+                  netTotal = Math.max(0, totalSum - appliedCredit);
+              }
+          } catch (credErr) {
+              console.warn('[Billing Auto] Error consultando saldo a favor:', credErr.message);
+          }
+
+          if (appliedCredit > 0) {
+              if (netTotal === 0) {
+                  totalText = `\n\n*Subtotal:* $${totalSum.toLocaleString('es-CO')} COP\n*Saldo a favor aplicado:* -$${appliedCredit.toLocaleString('es-CO')} COP 🎁\n*Total neto a transferir:* $0 COP ✅\n\n¡Tu saldo a favor cubre el 100% de esta renovación! Escríbenos aquí para confirmarla sin transferir nada. 🎉`;
+              } else {
+                  totalText = `\n\n*Subtotal:* $${totalSum.toLocaleString('es-CO')} COP\n*Saldo a favor aplicado:* -$${appliedCredit.toLocaleString('es-CO')} COP 🎁\n*Total neto a transferir:* $${netTotal.toLocaleString('es-CO')} COP 💰\n*Medio de Pago:* Llave Bre-V: \`0087387259\` 🔑 (Entrega inmediata ⚡)`;
+              }
+          } else {
+              totalText = `\n\n*Total a transferir:* $${totalSum.toLocaleString('es-CO')} COP 💰\n*Medio de Pago:* Llave Bre-V: \`0087387259\` 🔑 (Entrega inmediata ⚡)`;
+          }
           if (billedServicesList.length > 0) {
               const uniqueBilled = Array.from(new Set(billedServicesList));
               servicesToPrint = uniqueBilled.join(', ');
