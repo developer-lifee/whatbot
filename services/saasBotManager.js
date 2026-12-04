@@ -351,6 +351,29 @@ async function ensureSaasBotTables() {
     "ALTER TABLE saas_bot_improvements MODIFY COLUMN status ENUM('proposed','accepted','applied','reverted','escalated_core','queued_restart','dismissed') DEFAULT 'proposed'"
   ).catch(() => {});
 
+  // Migraciones seguras para Bolsa de Automejoras y Cotizaciones CLI
+  await pool.query('ALTER TABLE saas_bot_tenants ADD COLUMN improvement_credits_cop DECIMAL(12,2) NOT NULL DEFAULT 0').catch(() => {});
+  await pool.query('ALTER TABLE saas_bot_improvements ADD COLUMN quoted_price_cop DECIMAL(12,2) NOT NULL DEFAULT 0').catch(() => {});
+  await pool.query('ALTER TABLE saas_bot_improvements ADD COLUMN quote_tier VARCHAR(16) NULL').catch(() => {});
+  await pool.query('ALTER TABLE saas_bot_improvements ADD COLUMN quote_reason VARCHAR(255) NULL').catch(() => {});
+  await pool.query("ALTER TABLE saas_bot_improvements ADD COLUMN billing_status ENUM('free','quoted','paid','refunded') NOT NULL DEFAULT 'free'").catch(() => {});
+  await pool.query('ALTER TABLE saas_bot_improvements ADD COLUMN paid_at DATETIME NULL').catch(() => {});
+
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS saas_bot_credit_ledger (
+      id INT AUTO_INCREMENT PRIMARY KEY,
+      tenant_id INT NOT NULL,
+      type ENUM('recharge','deduction','refund','bonus') NOT NULL,
+      amount_cop DECIMAL(12,2) NOT NULL,
+      balance_after DECIMAL(12,2) NOT NULL,
+      improvement_id INT NULL,
+      description VARCHAR(255) NOT NULL,
+      created_by VARCHAR(120) DEFAULT 'admin',
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      INDEX idx_scl_tenant (tenant_id, id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+  `);
+
   await pool.query(`
     CREATE TABLE IF NOT EXISTS saas_bot_data_sources (
       id INT AUTO_INCREMENT PRIMARY KEY,
@@ -952,6 +975,7 @@ function sanitizeTenant(tenant) {
   const { password_hash, elevenlabs_api_key, dashboard_prefs, enabled_modules, ...rest } = tenant;
   return {
     ...rest,
+    improvement_credits_cop: Math.round(Number(tenant.improvement_credits_cop || 0)),
     dashboard_prefs: parseDashboardPrefs(dashboard_prefs),
     enabled_modules: parseEnabledModules(enabled_modules),
     billingBreakdown: getTenantBillingBreakdown(tenant),
@@ -2519,6 +2543,11 @@ REGLAS CRÍTICAS DE RESPUESTA:
 3. Si "scope" es "tenant_config" y aplica un ajuste:
    - Pon en "proposed_prompt_addition" una regla breve y clara en español para agregar a las instrucciones de su bot (si es solo una pregunta explicativa sin cambios necesarios, déjalo vacío "").
    - Si conviene ajustar la descripción de cuándo usar uno de sus audios, indica "proposed_audio_id" (número exacto del ID de su lista, o null) y "proposed_audio_trigger" (la nueva descripción clara de cuándo usarlo).
+4. Si "scope" es "core_engine" (automejora de código/motor en el servidor):
+   - TÚ (Antigravity CLI, quien desarrolla estas mejoras con el administrador) debes cotizarla en pesos colombianos (COP) de forma justa y accesible para que el cliente la cubra con su Bolsa de Automejoras prepagada (recarga mínima $50.000 COP; la mejora queda permanente en su bot sin subir su mensualidad):
+     * "quote_tier": "S" ($10.000 - $15.000 COP: ajuste visual, filtro o botón simple), "M" ($20.000 - $25.000 COP: nueva función interna como multi-audio o reglas de UI), "L" ($30.000 - $45.000 COP: integración externa como bot de Telegram, webhooks o flujos complejos).
+     * "quoted_price_cop": entero múltiplo de 5000 entre 10000 y 45000 (pon 0 si scope es "tenant_config").
+     * "quote_reason": 1 frase clara en español sencillo explicando qué se desarrolla y aclarando que queda permanente en su software sin aumentar su plan mensual.
 
 Responde ÚNICAMENTE con un objeto JSON válido con esta estructura exacta:
 {
@@ -2528,6 +2557,9 @@ Responde ÚNICAMENTE con un objeto JSON válido con esta estructura exacta:
   "proposed_prompt_addition": "...",
   "proposed_audio_id": null,
   "proposed_audio_trigger": "",
+  "quote_tier": null,
+  "quoted_price_cop": 0,
+  "quote_reason": "",
   "technical_summary": "Resumen técnico breve para el equipo de Sheerit General."
 }`;
 
@@ -2562,17 +2594,100 @@ Responde ÚNICAMENTE con un objeto JSON válido con esta estructura exacta:
   const validAudioIds = new Set(activeAudios.map(a => Number(a.id)));
   const candidateAudioId = parsed.proposed_audio_id ? Number(parsed.proposed_audio_id) : null;
   const safeAudioId = candidateAudioId && validAudioIds.has(candidateAudioId) ? candidateAudioId : null;
+  const finalScope = parsed.scope === 'core_engine' ? 'core_engine' : 'tenant_config';
+  let quotedPriceCop = finalScope === 'core_engine' ? Math.round(Number(parsed.quoted_price_cop || 0)) : 0;
+  let quoteTier = finalScope === 'core_engine' && parsed.quote_tier ? String(parsed.quote_tier).trim().toUpperCase().slice(0, 16) : null;
+  let quoteReason = finalScope === 'core_engine' ? String(parsed.quote_reason || '').trim().slice(0, 255) : '';
+  if (finalScope === 'core_engine' && quotedPriceCop <= 0) {
+    quotedPriceCop = 20000;
+    quoteTier = quoteTier || 'M';
+    quoteReason = quoteReason || 'Desarrollo de automejora a medida en el motor de tu bot; queda permanente sin subir tu mensualidad.';
+  }
 
   return {
     explanation_plain: String(parsed.explanation_plain || 'Revisamos tu consulta y analizamos cómo respondió tu bot según tus instrucciones actuales.').trim(),
-    scope: parsed.scope === 'core_engine' ? 'core_engine' : 'tenant_config',
+    scope: finalScope,
     practical_proposal: String(parsed.practical_proposal || 'Podemos reforzar esta indicación en la configuración de tu bot para mayor precisión.').trim(),
     proposed_prompt_addition: String(parsed.proposed_prompt_addition || '').trim(),
     proposed_audio_id: safeAudioId,
     proposed_audio_trigger: safeAudioId ? String(parsed.proposed_audio_trigger || '').trim() : '',
+    quoted_price_cop: quotedPriceCop,
+    quote_tier: quoteTier,
+    quote_reason: quoteReason,
     technical_summary: String(parsed.technical_summary || '').trim(),
     agy_conversation_id: agyConvId
   };
+}
+
+const MIN_IMPROVEMENT_RECHARGE_COP = 50000;
+
+async function rechargeTenantImprovementCredits(tenantId, amountCop, description = '', createdBy = 'admin', allowBelowMin = false) {
+  await ensureSaasBotTables();
+  const numAmount = Math.round(Number(amountCop || 0));
+  if (!numAmount || numAmount <= 0) {
+    throw new Error('El monto de recarga debe ser mayor a $0 COP.');
+  }
+  if (!allowBelowMin && numAmount < MIN_IMPROVEMENT_RECHARGE_COP) {
+    throw new Error(`El monto mínimo de recarga para la Bolsa de Automejoras es $${MIN_IMPROVEMENT_RECHARGE_COP.toLocaleString('es-CO')} COP.`);
+  }
+
+  const tenant = await getTenantById(tenantId);
+  if (!tenant) throw new Error('Cuenta SaaS no encontrada.');
+
+  await pool.query(
+    'UPDATE saas_bot_tenants SET improvement_credits_cop = COALESCE(improvement_credits_cop, 0) + ? WHERE id = ?',
+    [numAmount, tenant.id]
+  );
+
+  const updated = await getTenantById(tenant.id);
+  const newBalance = Math.round(Number(updated?.improvement_credits_cop || 0));
+  const ledgerType = allowBelowMin && numAmount < MIN_IMPROVEMENT_RECHARGE_COP ? 'bonus' : 'recharge';
+  const desc = String(description || '').trim() || `Recarga Bolsa de Automejoras (+$${numAmount.toLocaleString('es-CO')} COP)`;
+
+  const [ledIns] = await pool.query(
+    `INSERT INTO saas_bot_credit_ledger (tenant_id, type, amount_cop, balance_after, improvement_id, description, created_by)
+     VALUES (?, ?, ?, ?, NULL, ?, ?)`,
+    [tenant.id, ledgerType, numAmount, newBalance, desc.slice(0, 255), String(createdBy || 'admin').slice(0, 120)]
+  );
+
+  return {
+    tenant: sanitizeTenant(updated),
+    balance: newBalance,
+    amount_cop: numAmount,
+    ledger_id: ledIns.insertId
+  };
+}
+
+async function quoteTenantImprovement(improvementId, { quoted_price_cop, quote_tier = 'M', quote_reason = '' } = {}) {
+  await ensureSaasBotTables();
+  const id = Number(improvementId);
+  const [rows] = await pool.query('SELECT * FROM saas_bot_improvements WHERE id = ? LIMIT 1', [id]);
+  if (rows.length === 0) throw new Error('Ajuste de mejora no encontrado.');
+  const imp = rows[0];
+
+  const price = Math.max(0, Math.round(Number(quoted_price_cop || 0)));
+  const tier = price > 0 ? String(quote_tier || 'M').trim().toUpperCase().slice(0, 16) : null;
+  const reason = String(quote_reason || '').trim().slice(0, 255);
+  const nextBillingStatus = imp.billing_status === 'paid'
+    ? 'paid'
+    : (price > 0 ? 'quoted' : 'free');
+
+  await pool.query(
+    `UPDATE saas_bot_improvements
+     SET quoted_price_cop = ?, quote_tier = ?, quote_reason = ?, billing_status = ?
+     WHERE id = ?`,
+    [price, tier, reason || null, nextBillingStatus, id]
+  );
+
+  const [updatedRows] = await pool.query(
+    `SELECT id, tenant_id, message_log_id, customer_jid, incoming_text, bot_reply, client_question,
+            explanation_plain, scope, practical_proposal, proposed_prompt_addition,
+            proposed_audio_id, proposed_audio_trigger, quoted_price_cop, quote_tier, quote_reason,
+            billing_status, paid_at, status, applied_at, reverted_at, created_at
+     FROM saas_bot_improvements WHERE id = ? LIMIT 1`,
+    [id]
+  );
+  return updatedRows[0];
 }
 
 async function acceptTenantImprovement(tenantId, improvementId) {
@@ -2596,7 +2711,8 @@ async function acceptTenantImprovement(tenantId, improvementId) {
   const [updatedRows] = await pool.query(
     `SELECT id, tenant_id, message_log_id, customer_jid, incoming_text, bot_reply, client_question,
             explanation_plain, scope, practical_proposal, proposed_prompt_addition,
-            proposed_audio_id, proposed_audio_trigger, status, applied_at, reverted_at, created_at
+            proposed_audio_id, proposed_audio_trigger, quoted_price_cop, quote_tier, quote_reason,
+            billing_status, paid_at, status, applied_at, reverted_at, created_at
      FROM saas_bot_improvements WHERE id = ? LIMIT 1`,
     [imp.id]
   );
@@ -2616,29 +2732,84 @@ async function applyTenantImprovement(tenantId, improvementId, { waClient = null
   if (!tenant) throw new Error('Cuenta no encontrada.');
 
   if (imp.scope === 'core_engine' || imp.status === 'escalated_core') {
-    if (imp.status !== 'queued_restart') {
+    const price = Math.round(Number(imp.quoted_price_cop || 0));
+    let paidNow = false;
+    let newCreditBalance = Math.round(Number(tenant.improvement_credits_cop || 0));
+
+    if (price > 0 && imp.billing_status !== 'paid') {
+      if (newCreditBalance < price) {
+        const err = new Error(
+          `Saldo insuficiente en tu Bolsa de Automejoras ($${newCreditBalance.toLocaleString('es-CO')} COP disponibles; esta mejora cuesta $${price.toLocaleString('es-CO')} COP). Recarga desde $${MIN_IMPROVEMENT_RECHARGE_COP.toLocaleString('es-CO')} COP para aprobarla y enviarla a desarrollo.`
+        );
+        err.code = 'INSUFFICIENT_CREDITS';
+        err.availableCredits = newCreditBalance;
+        err.requiredCredits = price;
+        throw err;
+      }
+
+      newCreditBalance -= price;
+      await pool.query(
+        'UPDATE saas_bot_tenants SET improvement_credits_cop = ? WHERE id = ?',
+        [newCreditBalance, tenant.id]
+      );
+      await pool.query(
+        `INSERT INTO saas_bot_credit_ledger (tenant_id, type, amount_cop, balance_after, improvement_id, description, created_by)
+         VALUES (?, 'deduction', ?, ?, ?, ?, ?)`,
+        [
+          tenant.id,
+          -price,
+          newCreditBalance,
+          imp.id,
+          `Automejora #${imp.id} (${imp.quote_tier || 'M'}): ${String(imp.client_question || '').slice(0, 140)}`,
+          tenant.email
+        ]
+      );
+      await pool.query(
+        "UPDATE saas_bot_improvements SET billing_status = 'paid', paid_at = NOW(), status = 'queued_restart', applied_at = NOW() WHERE id = ? AND tenant_id = ?",
+        [imp.id, tenant.id]
+      );
+      paidNow = true;
+    } else if (imp.status !== 'queued_restart') {
       await pool.query(
         "UPDATE saas_bot_improvements SET status = 'queued_restart', applied_at = NOW() WHERE id = ? AND tenant_id = ?",
         [imp.id, tenant.id]
       );
-      if (waClient && typeof waClient.sendMessage === 'function') {
-        const queueMsg =
-          `⏳ *[MEJORA EN FILA PARA REINICIO #${imp.id}]*\n\n` +
+    }
+
+    if (waClient && typeof waClient.sendMessage === 'function' && (paidNow || imp.status !== 'queued_restart')) {
+      const queueMsg = paidNow
+        ? `💰✨ *[AUTOMEJORA PAGADA #${imp.id}]*\n\n` +
+          `🏢 *Negocio:* ${tenant.business_name} (${tenant.owner_name})\n` +
+          `💵 *Pagado de su bolsa:* $${price.toLocaleString('es-CO')} COP (Nivel ${imp.quote_tier || 'M'})\n` +
+          `💼 *Saldo restante:* $${newCreditBalance.toLocaleString('es-CO')} COP\n` +
+          `💬 *Solicitud:* "${String(imp.client_question || '').slice(0, 220)}"\n` +
+          `✅ *Estado:* ¡Pagada y aprobada por el cliente! Lista para desarrollar.\n` +
+          `🔗 *Sesión agy:* ${imp.agy_conversation_id || 'sin sesión'}`
+        : `⏳ *[MEJORA EN FILA PARA REINICIO #${imp.id}]*\n\n` +
           `🏢 *Negocio:* ${tenant.business_name} (${tenant.owner_name})\n` +
           `💬 *Solicitud:* "${String(imp.client_question || '').slice(0, 220)}"\n` +
           `⚙️ *Estado:* Aceptada por el cliente y puesta en fila (NO se reinició el servidor global).\n` +
           `🔗 *Sesión agy:* ${imp.agy_conversation_id || 'sin sesión'}`;
-        waClient.sendMessage('120363102144405222@g.us', queueMsg, { sendSeen: false }).catch(() => {});
-      }
+      waClient.sendMessage('120363102144405222@g.us', queueMsg, { sendSeen: false }).catch(() => {});
     }
+
+    const updatedTenant = await getTenantById(tenant.id);
     const [updatedQueuedRows] = await pool.query(
       `SELECT id, tenant_id, message_log_id, customer_jid, incoming_text, bot_reply, client_question,
               explanation_plain, scope, practical_proposal, proposed_prompt_addition,
-              proposed_audio_id, proposed_audio_trigger, status, applied_at, reverted_at, created_at
+              proposed_audio_id, proposed_audio_trigger, quoted_price_cop, quote_tier, quote_reason,
+              billing_status, paid_at, status, applied_at, reverted_at, created_at
        FROM saas_bot_improvements WHERE id = ? LIMIT 1`,
       [imp.id]
     );
-    return { improvement: updatedQueuedRows[0], tenant, queuedForRestart: true };
+    return {
+      improvement: updatedQueuedRows[0],
+      tenant: updatedTenant,
+      queuedForRestart: true,
+      paidNow,
+      paidPrice: paidNow ? price : 0,
+      newCreditBalance
+    };
   }
 
   if (imp.status === 'applied') {
@@ -2691,7 +2862,8 @@ async function applyTenantImprovement(tenantId, improvementId, { waClient = null
   const [updatedImpRows] = await pool.query(
     `SELECT id, tenant_id, message_log_id, customer_jid, incoming_text, bot_reply, client_question,
             explanation_plain, scope, practical_proposal, proposed_prompt_addition,
-            proposed_audio_id, proposed_audio_trigger, status, applied_at, reverted_at, created_at
+            proposed_audio_id, proposed_audio_trigger, quoted_price_cop, quote_tier, quote_reason,
+            billing_status, paid_at, status, applied_at, reverted_at, created_at
      FROM saas_bot_improvements WHERE id = ? LIMIT 1`,
     [imp.id]
   );
@@ -2740,7 +2912,8 @@ async function revertTenantImprovement(tenantId, improvementId) {
   const [updatedImpRows] = await pool.query(
     `SELECT id, tenant_id, message_log_id, customer_jid, incoming_text, bot_reply, client_question,
             explanation_plain, scope, practical_proposal, proposed_prompt_addition,
-            proposed_audio_id, proposed_audio_trigger, status, applied_at, reverted_at, created_at
+            proposed_audio_id, proposed_audio_trigger, quoted_price_cop, quote_tier, quote_reason,
+            billing_status, paid_at, status, applied_at, reverted_at, created_at
      FROM saas_bot_improvements WHERE id = ? LIMIT 1`,
     [imp.id]
   );
@@ -3269,6 +3442,9 @@ module.exports = {
   acceptTenantImprovement,
   applyTenantImprovement,
   revertTenantImprovement,
+  rechargeTenantImprovementCredits,
+  quoteTenantImprovement,
+  MIN_IMPROVEMENT_RECHARGE_COP,
   handleEscalateCoreCommand,
   calculateTenantMonthlyTotal,
   getTenantBillingBreakdown,
