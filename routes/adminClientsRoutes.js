@@ -307,6 +307,126 @@ app.get('/api/admin/stats', async (req, res) => {
     }
 });
 
+// Endpoint: Volumen de mensajes entrantes de clientes por hora y franja (para planear turnos)
+app.get('/api/admin/analytics/hourly-volume', async (req, res) => {
+    try {
+        const days = Math.min(Math.max(parseInt(req.query.days, 10) || 7, 1), 90);
+        const { pool } = require('../database');
+
+        const [hourlyRows] = await pool.query(
+            `SELECT HOUR(created_at) AS hr,
+                    COUNT(*) AS incoming_msgs,
+                    COUNT(DISTINCT chat_id) AS unique_clients
+             FROM messages
+             WHERE is_from_me = 0
+               AND chat_id NOT LIKE '%@g.us'
+               AND created_at >= DATE_SUB(NOW(), INTERVAL ? DAY)
+             GROUP BY hr
+             ORDER BY hr ASC`,
+            [days]
+        );
+
+        const [blockRows] = await pool.query(
+            `SELECT CASE
+                        WHEN HOUR(created_at) BETWEEN 8 AND 14 THEN 'morning'
+                        WHEN HOUR(created_at) BETWEEN 15 AND 22 THEN 'evening'
+                        ELSE 'night'
+                    END AS block_key,
+                    COUNT(*) AS incoming_msgs,
+                    COUNT(DISTINCT chat_id) AS unique_clients
+             FROM messages
+             WHERE is_from_me = 0
+               AND chat_id NOT LIKE '%@g.us'
+               AND created_at >= DATE_SUB(NOW(), INTERVAL ? DAY)
+             GROUP BY block_key`,
+            [days]
+        );
+
+        const hourMap = new Map();
+        for (const r of hourlyRows) {
+            hourMap.set(Number(r.hr), {
+                incomingMsgs: Number(r.incoming_msgs || 0),
+                uniqueClients: Number(r.unique_clients || 0)
+            });
+        }
+
+        const hours = [];
+        let totalIncoming = 0;
+        let peakHour = null;
+
+        for (let h = 0; h < 24; h++) {
+            const entry = hourMap.get(h) || { incomingMsgs: 0, uniqueClients: 0 };
+            totalIncoming += entry.incomingMsgs;
+            const obj = {
+                hour: h,
+                label: `${String(h).padStart(2, '0')}:00`,
+                incomingMsgs: entry.incomingMsgs,
+                uniqueClients: entry.uniqueClients,
+                avgPerDay: Number((entry.incomingMsgs / days).toFixed(1))
+            };
+            hours.push(obj);
+            if (!peakHour || obj.incomingMsgs > peakHour.incomingMsgs) {
+                peakHour = obj;
+            }
+        }
+
+        const blockDefs = [
+            { key: 'morning', label: 'Mañana (8 AM – 3 PM)' },
+            { key: 'evening', label: 'Tarde / Noche (3 PM – 11 PM)' },
+            { key: 'night', label: 'Madrugada (11 PM – 8 AM)' }
+        ];
+        const blockRawMap = new Map(blockRows.map(r => [r.block_key, r]));
+        const blocks = blockDefs.map(def => {
+            const raw = blockRawMap.get(def.key);
+            const incomingMsgs = Number(raw?.incoming_msgs || 0);
+            const uniqueClients = Number(raw?.unique_clients || 0);
+            return {
+                key: def.key,
+                label: def.label,
+                incomingMsgs,
+                uniqueClients,
+                pct: totalIncoming > 0 ? Math.round((incomingMsgs / totalIncoming) * 100) : 0
+            };
+        });
+
+        let best6hWindow = {
+            startHour: 8,
+            endHour: 14,
+            label: '08:00 – 14:00',
+            incomingMsgs: 0,
+            pct: 0
+        };
+        for (let start = 8; start <= 17; start++) {
+            let sum = 0;
+            for (let h = start; h < start + 6; h++) {
+                sum += hours[h]?.incomingMsgs || 0;
+            }
+            if (sum > best6hWindow.incomingMsgs) {
+                best6hWindow = {
+                    startHour: start,
+                    endHour: start + 6,
+                    label: `${String(start).padStart(2, '0')}:00 – ${String(start + 6).padStart(2, '0')}:00`,
+                    incomingMsgs: sum,
+                    pct: totalIncoming > 0 ? Math.round((sum / totalIncoming) * 100) : 0
+                };
+            }
+        }
+
+        res.json({
+            success: true,
+            days,
+            totalIncoming,
+            hours,
+            blocks,
+            peakHour,
+            best6hWindow
+        });
+    } catch (e) {
+        console.error('[Hourly Volume API] Error:', e.message);
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
 // Endpoint: Analítica de Lidia Real & Cuentas Problemáticas (excluye pedidos rutinarios de códigos; pondera enojo, esperas largas, reembolsos y caídas)
 app.get('/api/admin/analytics/support-pain', async (req, res) => {
     try {

@@ -3554,7 +3554,96 @@ app.get('/api/admin/tickets/metrics', async (req, res) => {
             LIMIT 100
         `);
 
-        res.json({ success: true, summary, summaryToday, recent, weeklyFlow });
+        // Actividad real en Base de Datos (cortes, renovaciones, ediciones) registrada en system_activity_logs
+        let dbActivityToday = [];
+        let dbActivity7d = [];
+        try {
+            const [todayDbRows] = await pool.query(`
+                SELECT
+                    COALESCE(NULLIF(TRIM(agent_name), ''), agent_email) AS agent,
+                    COUNT(*) AS db_actions,
+                    SUM(action_type = 'CLIENT_CUT_SERVICE') AS cuts,
+                    SUM(action_type = 'CLIENT_UPDATE_EXPIRATION') AS renewals,
+                    SUM(action_type = 'CLIENT_UPDATE_FIELDS') AS edits,
+                    MIN(created_at) AS first_at,
+                    MAX(created_at) AS last_at
+                FROM system_activity_logs
+                WHERE DATE(created_at) = CURDATE()
+                  AND COALESCE(NULLIF(TRIM(agent_name), ''), agent_email) IS NOT NULL
+                GROUP BY agent
+                ORDER BY db_actions DESC
+            `);
+            dbActivityToday = todayDbRows || [];
+
+            const [rows7d] = await pool.query(`
+                SELECT
+                    COALESCE(NULLIF(TRIM(agent_name), ''), agent_email) AS agent,
+                    COUNT(*) AS db_actions,
+                    SUM(action_type = 'CLIENT_CUT_SERVICE') AS cuts,
+                    SUM(action_type = 'CLIENT_UPDATE_EXPIRATION') AS renewals,
+                    SUM(action_type = 'CLIENT_UPDATE_FIELDS') AS edits
+                FROM system_activity_logs
+                WHERE created_at >= DATE_SUB(NOW(), INTERVAL 7 DAY)
+                  AND COALESCE(NULLIF(TRIM(agent_name), ''), agent_email) IS NOT NULL
+                GROUP BY agent
+                ORDER BY db_actions DESC
+            `);
+            dbActivity7d = (rows7d || []).map(r => ({
+                agent: r.agent,
+                dbActions: Number(r.db_actions || 0),
+                cuts: Number(r.cuts || 0),
+                renewals: Number(r.renewals || 0),
+                edits: Number(r.edits || 0)
+            }));
+        } catch (dbActErr) {
+            console.warn('[Tickets Metrics] No se pudo consultar system_activity_logs:', dbActErr.message);
+        }
+
+        const mergedTodayMap = new Map();
+        for (const r of summaryToday) {
+            const key = String(r.agent || '').trim().toLowerCase();
+            if (!key) continue;
+            mergedTodayMap.set(key, {
+                agent: String(r.agent).trim(),
+                ticketsResolved: Number(r.count || 0),
+                dbActions: 0,
+                cuts: 0,
+                renewals: 0,
+                edits: 0,
+                totalRealActions: Number(r.count || 0),
+                firstActionAt: null,
+                lastActionAt: null
+            });
+        }
+        for (const r of dbActivityToday) {
+            const rawName = String(r.agent || '').trim();
+            const key = rawName.toLowerCase();
+            if (!key) continue;
+            const existing = mergedTodayMap.get(key) || {
+                agent: rawName,
+                ticketsResolved: 0,
+                dbActions: 0,
+                cuts: 0,
+                renewals: 0,
+                edits: 0,
+                totalRealActions: 0,
+                firstActionAt: null,
+                lastActionAt: null
+            };
+            const dbActions = Number(r.db_actions || 0);
+            existing.dbActions += dbActions;
+            existing.cuts += Number(r.cuts || 0);
+            existing.renewals += Number(r.renewals || 0);
+            existing.edits += Number(r.edits || 0);
+            existing.totalRealActions = existing.ticketsResolved + existing.dbActions;
+            existing.firstActionAt = r.first_at || existing.firstActionAt;
+            existing.lastActionAt = r.last_at || existing.lastActionAt;
+            mergedTodayMap.set(key, existing);
+        }
+        const realActivityToday = Array.from(mergedTodayMap.values())
+            .sort((a, b) => b.totalRealActions - a.totalRealActions);
+
+        res.json({ success: true, summary, summaryToday, recent, weeklyFlow, realActivityToday, dbActivity7d });
     } catch (e) {
         res.status(500).json({ error: e.message });
     }
