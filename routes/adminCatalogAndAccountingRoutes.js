@@ -304,7 +304,7 @@ app.get('/api/public/support-config', async (req, res) => {
         const config = getSupportScheduleConfig();
         const supportStatus = await isSupportOpen();
         res.json({
-            whatsapp_contact_number: config.whatsapp_contact_number || "573118587974",
+            whatsapp_contact_number: config.whatsapp_contact_number || "573107946794",
             is_open: supportStatus.open,
             reason: supportStatus.reason,
             weekday_start: config.weekday_start,
@@ -313,7 +313,7 @@ app.get('/api/public/support-config', async (req, res) => {
             weekend_end: config.weekend_end
         });
     } catch (e) {
-        res.status(500).json({ whatsapp_contact_number: "573118587974", is_open: true, error: e.message });
+        res.status(500).json({ whatsapp_contact_number: "573107946794", is_open: true, error: e.message });
     }
 });
 

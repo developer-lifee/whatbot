@@ -19,7 +19,7 @@ const DEFAULT_CONFIG = {
   max_group_hours_limit: 10,
   shift_start_limit: "10:00",
   shift_end_limit: "22:00",
-  whatsapp_contact_number: "573118587974"
+  whatsapp_contact_number: "573107946794"
 };
 
 function getNowInBogota() {

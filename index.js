@@ -4607,6 +4607,54 @@ app.post('/api/whatsapp/restart', express.json(), async (req, res) => {
     }
 });
 
+app.post('/api/whatsapp/reset-session', express.json(), async (req, res) => {
+    try {
+        const { password } = req.body || {};
+        if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Contraseña incorrecta' });
+
+        console.log('🔄 [WhatsApp Reset] Desvinculando y respaldando sesión anterior...');
+        if (client) {
+            await Promise.race([
+                client.logout().catch(() => {}),
+                new Promise(resolve => setTimeout(resolve, 2500))
+            ]);
+            await Promise.race([
+                client.destroy().catch(() => {}),
+                new Promise(resolve => setTimeout(resolve, 2000))
+            ]);
+        }
+
+        const authDir = path.join(__dirname, 'wwebjs_auth');
+        if (fs.existsSync(authDir)) {
+            const backupDir = path.join(__dirname, `wwebjs_auth_backup_${Date.now()}`);
+            try {
+                fs.renameSync(authDir, backupDir);
+                console.log(`✅ [WhatsApp Reset] Sesión anterior respaldada en ${backupDir}`);
+            } catch (mvErr) {
+                console.warn('⚠️ [WhatsApp Reset] No se pudo renombrar wwebjs_auth:', mvErr.message);
+                fs.rmSync(authDir, { recursive: true, force: true });
+            }
+        }
+
+        currentWhatsappStatus = 'DISCONNECTED';
+        latestQrCode = null;
+        latestPairingCode = null;
+        broadcastSseEvent('status', { status: 'DISCONNECTED', qr: null, pairingCode: null });
+
+        res.json({
+            success: true,
+            message: 'Sesión anterior respaldada y desvinculada. Reiniciando para generar un nuevo QR / código de vinculación...'
+        });
+
+        setTimeout(() => {
+            process.exit(1);
+        }, 1000);
+    } catch (e) {
+        console.error('Error al resetear sesión de WhatsApp:', e.message);
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
 // Inicialización de la base de datos para SaaS
 (async () => {
     try {
