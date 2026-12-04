@@ -358,12 +358,14 @@ async function ensureSaasBotTables() {
   await pool.query('ALTER TABLE saas_bot_improvements ADD COLUMN quote_reason VARCHAR(255) NULL').catch(() => {});
   await pool.query("ALTER TABLE saas_bot_improvements ADD COLUMN billing_status ENUM('free','quoted','paid','refunded') NOT NULL DEFAULT 'free'").catch(() => {});
   await pool.query('ALTER TABLE saas_bot_improvements ADD COLUMN paid_at DATETIME NULL').catch(() => {});
+  await pool.query('ALTER TABLE saas_bot_improvements ADD COLUMN quote_visible_at DATETIME NULL').catch(() => {});
+  await pool.query('ALTER TABLE saas_bot_improvements ADD COLUMN estimated_delivery_at DATETIME NULL').catch(() => {});
 
   await pool.query(`
     CREATE TABLE IF NOT EXISTS saas_bot_credit_ledger (
       id INT AUTO_INCREMENT PRIMARY KEY,
       tenant_id INT NOT NULL,
-      type ENUM('recharge','deduction','refund','bonus') NOT NULL,
+      type ENUM('recharge','deduction','refund','bonus','direct_payment') NOT NULL,
       amount_cop DECIMAL(12,2) NOT NULL,
       balance_after DECIMAL(12,2) NOT NULL,
       improvement_id INT NULL,
@@ -373,6 +375,7 @@ async function ensureSaasBotTables() {
       INDEX idx_scl_tenant (tenant_id, id)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
   `);
+  await pool.query("ALTER TABLE saas_bot_credit_ledger MODIFY COLUMN type ENUM('recharge','deduction','refund','bonus','direct_payment') NOT NULL").catch(() => {});
 
   await pool.query(`
     CREATE TABLE IF NOT EXISTS saas_bot_data_sources (
@@ -2619,16 +2622,133 @@ Responde ÚNICAMENTE con un objeto JSON válido con esta estructura exacta:
   };
 }
 
-const MIN_IMPROVEMENT_RECHARGE_COP = 50000;
+const MIN_IMPROVEMENT_RECHARGE_COP = 0;
+const COT_OFFSET_MS = 5 * 60 * 60 * 1000;
 
-async function rechargeTenantImprovementCredits(tenantId, amountCop, description = '', createdBy = 'admin', allowBelowMin = false) {
+function toBogotaClock(date = new Date()) {
+  const shifted = new Date(date.getTime() - COT_OFFSET_MS);
+  return {
+    year: shifted.getUTCFullYear(),
+    month: shifted.getUTCMonth(),
+    dayOfMonth: shifted.getUTCDate(),
+    dayOfWeek: shifted.getUTCDay(),
+    hour: shifted.getUTCHours(),
+    minute: shifted.getUTCMinutes()
+  };
+}
+
+function fromBogotaClock({ year, month, dayOfMonth, hour, minute }) {
+  return new Date(Date.UTC(year, month, dayOfMonth, hour, minute, 0, 0) + COT_OFFSET_MS);
+}
+
+function computeHumanQuoteVisibleAt(now = new Date()) {
+  const bog = toBogotaClock(now);
+  const totalMin = bog.hour * 60 + bog.minute;
+  const isWorkDay = bog.dayOfWeek >= 1 && bog.dayOfWeek <= 6; // Lun-Sáb
+
+  // En horario hábil (08:00 a 18:35 COT): demora natural de 15 a 28 min
+  if (isWorkDay && totalMin >= 8 * 60 && totalMin <= 18 * 60 + 35) {
+    const delayMin = 15 + Math.floor(Math.random() * 14);
+    return new Date(now.getTime() + delayMin * 60 * 1000);
+  }
+
+  // Fuera de horario hábil: revelar el siguiente bloque hábil (08:25 a 09:05 COT)
+  let cursor = new Date(Date.UTC(bog.year, bog.month, bog.dayOfMonth, 0, 0, 0, 0));
+  if (!(isWorkDay && totalMin < 8 * 60)) {
+    cursor = new Date(cursor.getTime() + 24 * 60 * 60 * 1000);
+  }
+  while (cursor.getUTCDay() === 0) {
+    cursor = new Date(cursor.getTime() + 24 * 60 * 60 * 1000);
+  }
+  const extraMin = Math.floor(Math.random() * 41);
+  return fromBogotaClock({
+    year: cursor.getUTCFullYear(),
+    month: cursor.getUTCMonth(),
+    dayOfMonth: cursor.getUTCDate(),
+    hour: 8,
+    minute: 25 + extraMin
+  });
+}
+
+function computeHumanEstimatedDeliveryAt(tier = 'M', now = new Date()) {
+  const normTier = String(tier || 'M').trim().toUpperCase();
+  const workHours = normTier === 'S' ? 3 : normTier === 'L' ? 14 : 6;
+  let remainingMinutes = workHours * 60;
+
+  let cursor = new Date(now.getTime());
+  let guard = 0;
+  while (remainingMinutes > 0 && guard < 2000) {
+    guard++;
+    const c = toBogotaClock(cursor);
+    const mins = c.hour * 60 + c.minute;
+    const isWorkDay = c.dayOfWeek >= 1 && c.dayOfWeek <= 6;
+
+    if (!isWorkDay || mins >= 19 * 60) {
+      const nextDay = new Date(Date.UTC(c.year, c.month, c.dayOfMonth, 0, 0, 0, 0) + 24 * 60 * 60 * 1000);
+      cursor = fromBogotaClock({
+        year: nextDay.getUTCFullYear(),
+        month: nextDay.getUTCMonth(),
+        dayOfMonth: nextDay.getUTCDate(),
+        hour: 8,
+        minute: 0
+      });
+      continue;
+    }
+
+    if (mins < 8 * 60) {
+      cursor = fromBogotaClock({
+        year: c.year,
+        month: c.month,
+        dayOfMonth: c.dayOfMonth,
+        hour: 8,
+        minute: 0
+      });
+      continue;
+    }
+
+    const step = Math.min(15, remainingMinutes, 19 * 60 - mins);
+    cursor = new Date(cursor.getTime() + step * 60 * 1000);
+    remainingMinutes -= step;
+  }
+
+  return cursor;
+}
+
+function sanitizeImprovementForTenant(imp) {
+  if (!imp) return imp;
+  const visibleAtMs = imp.quote_visible_at ? new Date(imp.quote_visible_at).getTime() : 0;
+  const isHiddenPendingQuote =
+    (imp.scope === 'core_engine' || imp.status === 'escalated_core') &&
+    imp.status === 'proposed' &&
+    imp.billing_status !== 'paid' &&
+    visibleAtMs > Date.now();
+
+  if (isHiddenPendingQuote) {
+    return {
+      ...imp,
+      quote_pending_review: true,
+      quoted_price_cop: 0,
+      quote_tier: null,
+      quote_reason: null,
+      practical_proposal: null,
+      explanation_plain:
+        'Hemos recibido tu solicitud en el equipo de ingeniería de Sheerit. Estamos revisando la viabilidad técnica y preparando tu cotización.'
+    };
+  }
+  return {
+    ...imp,
+    quote_pending_review: false
+  };
+}
+
+async function rechargeTenantImprovementCredits(tenantId, amountCop, description = '', createdBy = 'admin', allowBelowMin = true) {
   await ensureSaasBotTables();
   const numAmount = Math.round(Number(amountCop || 0));
   if (!numAmount || numAmount <= 0) {
     throw new Error('El monto de recarga debe ser mayor a $0 COP.');
   }
-  if (!allowBelowMin && numAmount < MIN_IMPROVEMENT_RECHARGE_COP) {
-    throw new Error(`El monto mínimo de recarga para la Bolsa de Automejoras es $${MIN_IMPROVEMENT_RECHARGE_COP.toLocaleString('es-CO')} COP.`);
+  if (!allowBelowMin && MIN_IMPROVEMENT_RECHARGE_COP > 0 && numAmount < MIN_IMPROVEMENT_RECHARGE_COP) {
+    throw new Error(`El monto mínimo de recarga es $${MIN_IMPROVEMENT_RECHARGE_COP.toLocaleString('es-CO')} COP.`);
   }
 
   const tenant = await getTenantById(tenantId);
@@ -2641,8 +2761,8 @@ async function rechargeTenantImprovementCredits(tenantId, amountCop, description
 
   const updated = await getTenantById(tenant.id);
   const newBalance = Math.round(Number(updated?.improvement_credits_cop || 0));
-  const ledgerType = allowBelowMin && numAmount < MIN_IMPROVEMENT_RECHARGE_COP ? 'bonus' : 'recharge';
-  const desc = String(description || '').trim() || `Recarga Bolsa de Automejoras (+$${numAmount.toLocaleString('es-CO')} COP)`;
+  const ledgerType = 'recharge';
+  const desc = String(description || '').trim() || `Saldo opcional para mejoras (+$${numAmount.toLocaleString('es-CO')} COP)`;
 
   const [ledIns] = await pool.query(
     `INSERT INTO saas_bot_credit_ledger (tenant_id, type, amount_cop, balance_after, improvement_id, description, created_by)
@@ -2683,7 +2803,7 @@ async function quoteTenantImprovement(improvementId, { quoted_price_cop, quote_t
     `SELECT id, tenant_id, message_log_id, customer_jid, incoming_text, bot_reply, client_question,
             explanation_plain, scope, practical_proposal, proposed_prompt_addition,
             proposed_audio_id, proposed_audio_trigger, quoted_price_cop, quote_tier, quote_reason,
-            billing_status, paid_at, status, applied_at, reverted_at, created_at
+            billing_status, paid_at, quote_visible_at, estimated_delivery_at, status, applied_at, reverted_at, created_at
      FROM saas_bot_improvements WHERE id = ? LIMIT 1`,
     [id]
   );
@@ -2712,11 +2832,11 @@ async function acceptTenantImprovement(tenantId, improvementId) {
     `SELECT id, tenant_id, message_log_id, customer_jid, incoming_text, bot_reply, client_question,
             explanation_plain, scope, practical_proposal, proposed_prompt_addition,
             proposed_audio_id, proposed_audio_trigger, quoted_price_cop, quote_tier, quote_reason,
-            billing_status, paid_at, status, applied_at, reverted_at, created_at
+            billing_status, paid_at, quote_visible_at, estimated_delivery_at, status, applied_at, reverted_at, created_at
      FROM saas_bot_improvements WHERE id = ? LIMIT 1`,
     [imp.id]
   );
-  return { improvement: updatedRows[0] };
+  return { improvement: sanitizeImprovementForTenant(updatedRows[0]) };
 }
 
 async function applyTenantImprovement(tenantId, improvementId, { waClient = null } = {}) {
@@ -2735,11 +2855,12 @@ async function applyTenantImprovement(tenantId, improvementId, { waClient = null
     const price = Math.round(Number(imp.quoted_price_cop || 0));
     let paidNow = false;
     let newCreditBalance = Math.round(Number(tenant.improvement_credits_cop || 0));
+    const estDelivery = computeHumanEstimatedDeliveryAt(imp.quote_tier || 'M');
 
     if (price > 0 && imp.billing_status !== 'paid') {
       if (newCreditBalance < price) {
         const err = new Error(
-          `Saldo insuficiente en tu Bolsa de Automejoras ($${newCreditBalance.toLocaleString('es-CO')} COP disponibles; esta mejora cuesta $${price.toLocaleString('es-CO')} COP). Recarga desde $${MIN_IMPROVEMENT_RECHARGE_COP.toLocaleString('es-CO')} COP para aprobarla y enviarla a desarrollo.`
+          `Tu saldo opcional actual es de $${newCreditBalance.toLocaleString('es-CO')} COP y esta mejora cuesta $${price.toLocaleString('es-CO')} COP. Puedes pagar directamente el valor exacto de esta mejora o cargar saldo opcional del monto que prefieras.`
         );
         err.code = 'INSUFFICIENT_CREDITS';
         err.availableCredits = newCreditBalance;
@@ -2765,28 +2886,31 @@ async function applyTenantImprovement(tenantId, improvementId, { waClient = null
         ]
       );
       await pool.query(
-        "UPDATE saas_bot_improvements SET billing_status = 'paid', paid_at = NOW(), status = 'queued_restart', applied_at = NOW() WHERE id = ? AND tenant_id = ?",
-        [imp.id, tenant.id]
+        "UPDATE saas_bot_improvements SET billing_status = 'paid', paid_at = NOW(), status = 'queued_restart', applied_at = NOW(), estimated_delivery_at = ? WHERE id = ? AND tenant_id = ?",
+        [estDelivery, imp.id, tenant.id]
       );
       paidNow = true;
     } else if (imp.status !== 'queued_restart') {
       await pool.query(
-        "UPDATE saas_bot_improvements SET status = 'queued_restart', applied_at = NOW() WHERE id = ? AND tenant_id = ?",
-        [imp.id, tenant.id]
+        "UPDATE saas_bot_improvements SET status = 'queued_restart', applied_at = NOW(), estimated_delivery_at = COALESCE(estimated_delivery_at, ?) WHERE id = ? AND tenant_id = ?",
+        [estDelivery, imp.id, tenant.id]
       );
     }
 
     if (waClient && typeof waClient.sendMessage === 'function' && (paidNow || imp.status !== 'queued_restart')) {
+      const estStr = estDelivery.toLocaleString('es-CO', { timeZone: 'America/Bogota', dateStyle: 'short', timeStyle: 'short' });
       const queueMsg = paidNow
-        ? `💰✨ *[AUTOMEJORA PAGADA #${imp.id}]*\n\n` +
+        ? `💰✨ *[AUTOMEJORA PAGADA CON SALDO #${imp.id}]*\n\n` +
           `🏢 *Negocio:* ${tenant.business_name} (${tenant.owner_name})\n` +
-          `💵 *Pagado de su bolsa:* $${price.toLocaleString('es-CO')} COP (Nivel ${imp.quote_tier || 'M'})\n` +
+          `💵 *Descontado de su saldo:* $${price.toLocaleString('es-CO')} COP (Nivel ${imp.quote_tier || 'M'})\n` +
           `💼 *Saldo restante:* $${newCreditBalance.toLocaleString('es-CO')} COP\n` +
+          `🕒 *Entrega estimada cliente:* ${estStr}\n` +
           `💬 *Solicitud:* "${String(imp.client_question || '').slice(0, 220)}"\n` +
-          `✅ *Estado:* ¡Pagada y aprobada por el cliente! Lista para desarrollar.\n` +
+          `✅ *Estado:* ¡Pagada y aprobada por el cliente! En desarrollo.\n` +
           `🔗 *Sesión agy:* ${imp.agy_conversation_id || 'sin sesión'}`
-        : `⏳ *[MEJORA EN FILA PARA REINICIO #${imp.id}]*\n\n` +
+        : `⏳ *[MEJORA EN FILA PARA DESARROLLO #${imp.id}]*\n\n` +
           `🏢 *Negocio:* ${tenant.business_name} (${tenant.owner_name})\n` +
+          `🕒 *Entrega estimada:* ${estStr}\n` +
           `💬 *Solicitud:* "${String(imp.client_question || '').slice(0, 220)}"\n` +
           `⚙️ *Estado:* Aceptada por el cliente y puesta en fila (NO se reinició el servidor global).\n` +
           `🔗 *Sesión agy:* ${imp.agy_conversation_id || 'sin sesión'}`;
@@ -2798,12 +2922,12 @@ async function applyTenantImprovement(tenantId, improvementId, { waClient = null
       `SELECT id, tenant_id, message_log_id, customer_jid, incoming_text, bot_reply, client_question,
               explanation_plain, scope, practical_proposal, proposed_prompt_addition,
               proposed_audio_id, proposed_audio_trigger, quoted_price_cop, quote_tier, quote_reason,
-              billing_status, paid_at, status, applied_at, reverted_at, created_at
+              billing_status, paid_at, quote_visible_at, estimated_delivery_at, status, applied_at, reverted_at, created_at
        FROM saas_bot_improvements WHERE id = ? LIMIT 1`,
       [imp.id]
     );
     return {
-      improvement: updatedQueuedRows[0],
+      improvement: sanitizeImprovementForTenant(updatedQueuedRows[0]),
       tenant: updatedTenant,
       queuedForRestart: true,
       paidNow,
@@ -2863,12 +2987,90 @@ async function applyTenantImprovement(tenantId, improvementId, { waClient = null
     `SELECT id, tenant_id, message_log_id, customer_jid, incoming_text, bot_reply, client_question,
             explanation_plain, scope, practical_proposal, proposed_prompt_addition,
             proposed_audio_id, proposed_audio_trigger, quoted_price_cop, quote_tier, quote_reason,
-            billing_status, paid_at, status, applied_at, reverted_at, created_at
+            billing_status, paid_at, quote_visible_at, estimated_delivery_at, status, applied_at, reverted_at, created_at
      FROM saas_bot_improvements WHERE id = ? LIMIT 1`,
     [imp.id]
   );
   const updatedTenant = await getTenantById(tenant.id);
-  return { improvement: updatedImpRows[0], tenant: updatedTenant, queuedForRestart: false };
+  return { improvement: sanitizeImprovementForTenant(updatedImpRows[0]), tenant: updatedTenant, queuedForRestart: false };
+}
+
+async function markImprovementDirectPaid(improvementId, { amountCop, description = '', createdBy = 'admin', waClient = null } = {}) {
+  await ensureSaasBotTables();
+  const id = Number(improvementId);
+  const [rows] = await pool.query('SELECT * FROM saas_bot_improvements WHERE id = ? LIMIT 1', [id]);
+  if (rows.length === 0) throw new Error('Ajuste de mejora no encontrado.');
+  const imp = rows[0];
+
+  const tenant = await getTenantById(imp.tenant_id);
+  if (!tenant) throw new Error('Cuenta SaaS no encontrada.');
+
+  const price = Math.max(0, Math.round(Number(amountCop || imp.quoted_price_cop || 0)));
+  const estDelivery = computeHumanEstimatedDeliveryAt(imp.quote_tier || 'M');
+  const currentBalance = Math.round(Number(tenant.improvement_credits_cop || 0));
+
+  await pool.query(
+    `UPDATE saas_bot_improvements
+     SET billing_status = 'paid',
+         paid_at = NOW(),
+         status = 'queued_restart',
+         applied_at = NOW(),
+         quote_visible_at = COALESCE(quote_visible_at, NOW()),
+         estimated_delivery_at = ?
+     WHERE id = ?`,
+    [estDelivery, imp.id]
+  );
+
+  const desc = String(description || '').trim() || `Pago directo Automejora #${imp.id} (${imp.quote_tier || 'M'})`;
+  await pool.query(
+    `INSERT INTO saas_bot_credit_ledger (tenant_id, type, amount_cop, balance_after, improvement_id, description, created_by)
+     VALUES (?, 'direct_payment', ?, ?, ?, ?, ?)`,
+    [tenant.id, price, currentBalance, imp.id, desc.slice(0, 255), String(createdBy || 'admin').slice(0, 120)]
+  );
+
+  if (waClient && typeof waClient.sendMessage === 'function') {
+    const estStr = estDelivery.toLocaleString('es-CO', { timeZone: 'America/Bogota', dateStyle: 'short', timeStyle: 'short' });
+    const msg =
+      `💳✅ *[PAGO DIRECTO AUTOMEJORA #${imp.id}]*\n\n` +
+      `🏢 *Negocio:* ${tenant.business_name} (${tenant.owner_name})\n` +
+      `💵 *Monto pagado:* $${price.toLocaleString('es-CO')} COP (Nivel ${imp.quote_tier || 'M'})\n` +
+      `🕒 *Entrega estimada:* ${estStr} (Lun–Sáb 8 AM–7 PM)\n` +
+      `💬 *Solicitud:* "${String(imp.client_question || '').slice(0, 220)}"\n` +
+      `🔗 *Sesión agy:* ${imp.agy_conversation_id || 'sin sesión'}`;
+    waClient.sendMessage('120363102144405222@g.us', msg, { sendSeen: false }).catch(() => {});
+  }
+
+  const [updatedRows] = await pool.query(
+    `SELECT id, tenant_id, message_log_id, customer_jid, incoming_text, bot_reply, client_question,
+            explanation_plain, scope, practical_proposal, proposed_prompt_addition,
+            proposed_audio_id, proposed_audio_trigger, quoted_price_cop, quote_tier, quote_reason,
+            billing_status, paid_at, quote_visible_at, estimated_delivery_at, status, applied_at, reverted_at, created_at
+     FROM saas_bot_improvements WHERE id = ? LIMIT 1`,
+    [imp.id]
+  );
+  return {
+    improvement: updatedRows[0],
+    tenant: sanitizeTenant(tenant),
+    amount_cop: price,
+    estimated_delivery_at: estDelivery
+  };
+}
+
+async function publishImprovementQuoteNow(improvementId) {
+  await ensureSaasBotTables();
+  const id = Number(improvementId);
+  const [rows] = await pool.query('SELECT * FROM saas_bot_improvements WHERE id = ? LIMIT 1', [id]);
+  if (rows.length === 0) throw new Error('Ajuste de mejora no encontrado.');
+  await pool.query('UPDATE saas_bot_improvements SET quote_visible_at = NOW() WHERE id = ?', [id]);
+  const [updatedRows] = await pool.query(
+    `SELECT id, tenant_id, message_log_id, customer_jid, incoming_text, bot_reply, client_question,
+            explanation_plain, scope, practical_proposal, proposed_prompt_addition,
+            proposed_audio_id, proposed_audio_trigger, quoted_price_cop, quote_tier, quote_reason,
+            billing_status, paid_at, quote_visible_at, estimated_delivery_at, status, applied_at, reverted_at, created_at
+     FROM saas_bot_improvements WHERE id = ? LIMIT 1`,
+    [id]
+  );
+  return updatedRows[0];
 }
 
 async function revertTenantImprovement(tenantId, improvementId) {
@@ -2913,12 +3115,12 @@ async function revertTenantImprovement(tenantId, improvementId) {
     `SELECT id, tenant_id, message_log_id, customer_jid, incoming_text, bot_reply, client_question,
             explanation_plain, scope, practical_proposal, proposed_prompt_addition,
             proposed_audio_id, proposed_audio_trigger, quoted_price_cop, quote_tier, quote_reason,
-            billing_status, paid_at, status, applied_at, reverted_at, created_at
+            billing_status, paid_at, quote_visible_at, estimated_delivery_at, status, applied_at, reverted_at, created_at
      FROM saas_bot_improvements WHERE id = ? LIMIT 1`,
     [imp.id]
   );
   const updatedTenant = await getTenantById(tenantId);
-  return { improvement: updatedImpRows[0], tenant: updatedTenant };
+  return { improvement: sanitizeImprovementForTenant(updatedImpRows[0]), tenant: updatedTenant };
 }
 
 async function handleEscalateCoreCommand(improvementIdRaw, client, replyFn) {
@@ -3444,6 +3646,11 @@ module.exports = {
   revertTenantImprovement,
   rechargeTenantImprovementCredits,
   quoteTenantImprovement,
+  markImprovementDirectPaid,
+  publishImprovementQuoteNow,
+  computeHumanQuoteVisibleAt,
+  computeHumanEstimatedDeliveryAt,
+  sanitizeImprovementForTenant,
   MIN_IMPROVEMENT_RECHARGE_COP,
   handleEscalateCoreCommand,
   calculateTenantMonthlyTotal,

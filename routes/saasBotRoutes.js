@@ -211,17 +211,18 @@ function registerSaasBotRoutes(app, routeContext = {}) {
         ...l,
         decision_meta: saasBotManager.parseDecisionMeta(l.decision_meta)
       }));
-      const [improvements] = await pool.query(
+      const [rawImprovements] = await pool.query(
         `SELECT id, tenant_id, message_log_id, customer_jid, incoming_text, bot_reply, client_question,
                 explanation_plain, scope, practical_proposal, proposed_prompt_addition,
                 proposed_audio_id, proposed_audio_trigger, quoted_price_cop, quote_tier, quote_reason,
-                billing_status, paid_at, status, applied_at, reverted_at, created_at
+                billing_status, paid_at, quote_visible_at, estimated_delivery_at, status, applied_at, reverted_at, created_at
          FROM saas_bot_improvements
          WHERE tenant_id = ?
          ORDER BY id DESC
          LIMIT 40`,
         [tenant.id]
       );
+      const improvements = rawImprovements.map(saasBotManager.sanitizeImprovementForTenant);
       const linkedStore = await saasBotManager.getLinkedStoreForTenant(tenant.id).catch(() => null);
       res.json({
         success: true,
@@ -430,18 +431,18 @@ function registerSaasBotRoutes(app, routeContext = {}) {
   app.get('/api/saas-bot/improvements', requireSaasTenant, async (req, res) => {
     try {
       await saasBotManager.ensureSaasBotTables();
-      const [improvements] = await pool.query(
+      const [rawImprovements] = await pool.query(
         `SELECT id, tenant_id, message_log_id, customer_jid, incoming_text, bot_reply, client_question,
                 explanation_plain, scope, practical_proposal, proposed_prompt_addition,
                 proposed_audio_id, proposed_audio_trigger, quoted_price_cop, quote_tier, quote_reason,
-                billing_status, paid_at, status, applied_at, reverted_at, created_at
+                billing_status, paid_at, quote_visible_at, estimated_delivery_at, status, applied_at, reverted_at, created_at
          FROM saas_bot_improvements
          WHERE tenant_id = ?
          ORDER BY id DESC
          LIMIT 50`,
         [req.tenantId]
       );
-      res.json({ success: true, improvements });
+      res.json({ success: true, improvements: rawImprovements.map(saasBotManager.sanitizeImprovementForTenant) });
     } catch (err) {
       res.status(500).json({ success: false, message: err.message });
     }
@@ -496,14 +497,18 @@ function registerSaasBotRoutes(app, routeContext = {}) {
         clientQuestion
       });
 
-      const initialBillingStatus = (analysis.scope === 'core_engine' && analysis.quoted_price_cop > 0) ? 'quoted' : 'free';
+      const isCorePaidQuote = analysis.scope === 'core_engine' && analysis.quoted_price_cop > 0;
+      const initialBillingStatus = isCorePaidQuote ? 'quoted' : 'free';
+      const quoteVisibleAt = isCorePaidQuote ? saasBotManager.computeHumanQuoteVisibleAt() : null;
+      const estDeliveryAt = isCorePaidQuote ? saasBotManager.computeHumanEstimatedDeliveryAt(analysis.quote_tier || 'M') : null;
       const [ins] = await pool.query(
         `INSERT INTO saas_bot_improvements
          (tenant_id, message_log_id, customer_jid, incoming_text, bot_reply, client_question,
           explanation_plain, scope, practical_proposal, proposed_prompt_addition,
           proposed_audio_id, proposed_audio_trigger, quoted_price_cop, quote_tier, quote_reason, billing_status,
+          quote_visible_at, estimated_delivery_at,
           technical_summary, agy_conversation_id, status)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'proposed')`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'proposed')`,
         [
           tenant.id,
           messageLog ? messageLog.id : null,
@@ -521,6 +526,8 @@ function registerSaasBotRoutes(app, routeContext = {}) {
           analysis.quote_tier || null,
           analysis.quote_reason || null,
           initialBillingStatus,
+          quoteVisibleAt,
+          estDeliveryAt,
           analysis.technical_summary || null,
           analysis.agy_conversation_id || null
         ]
@@ -530,7 +537,7 @@ function registerSaasBotRoutes(app, routeContext = {}) {
         `SELECT id, tenant_id, message_log_id, customer_jid, incoming_text, bot_reply, client_question,
                 explanation_plain, scope, practical_proposal, proposed_prompt_addition,
                 proposed_audio_id, proposed_audio_trigger, quoted_price_cop, quote_tier, quote_reason,
-                billing_status, paid_at, status, applied_at, reverted_at, created_at
+                billing_status, paid_at, quote_visible_at, estimated_delivery_at, status, applied_at, reverted_at, created_at
          FROM saas_bot_improvements WHERE id = ? LIMIT 1`,
         [ins.insertId]
       );
@@ -542,8 +549,12 @@ function registerSaasBotRoutes(app, routeContext = {}) {
         const scopeLabel = analysis.scope === 'core_engine'
           ? '🔴 CLASE MADRE (motor global)'
           : '🟡 CAPA CLIENTE (solo su bot)';
+        const visibleStr = quoteVisibleAt
+          ? quoteVisibleAt.toLocaleString('es-CO', { timeZone: 'America/Bogota', dateStyle: 'short', timeStyle: 'short' })
+          : '';
         const quoteLine = analysis.quoted_price_cop > 0
-          ? `\n💰 *Cotización automática CLI:* $${Number(analysis.quoted_price_cop).toLocaleString('es-CO')} COP (Nivel ${analysis.quote_tier || 'M'}) — ${analysis.quote_reason}`
+          ? `\n💰 *Cotización automática CLI:* $${Number(analysis.quoted_price_cop).toLocaleString('es-CO')} COP (Nivel ${analysis.quote_tier || 'M'}) — ${analysis.quote_reason}` +
+            (visibleStr ? `\n🕒 *Se revelará al cliente:* ${visibleStr} (horario hábil)` : '')
           : '';
         const reportMsg =
           `✨ *[AJUSTE DE MEJORA BOT SAAS #${improvement.id}]*\n\n` +
@@ -560,7 +571,7 @@ function registerSaasBotRoutes(app, routeContext = {}) {
         });
       }
 
-      res.json({ success: true, improvement });
+      res.json({ success: true, improvement: saasBotManager.sanitizeImprovementForTenant(improvement) });
     } catch (err) {
       console.error('[SaaS Improvement Create Error]:', err.message);
       res.status(500).json({ success: false, message: err.message || 'No se pudo analizar el ajuste.' });
@@ -1627,7 +1638,7 @@ function registerSaasBotRoutes(app, routeContext = {}) {
     try {
       if (!isSaasAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
       const tenantId = Number(req.params.id);
-      const { amountCop, description = '', createdBy = 'admin', allowBelowMin = false, syncToCashFlow = true } = req.body || {};
+      const { amountCop, description = '', createdBy = 'admin', allowBelowMin = true, syncToCashFlow = true } = req.body || {};
       const result = await saasBotManager.rechargeTenantImprovementCredits(
         tenantId,
         amountCop,
@@ -1641,7 +1652,7 @@ function registerSaasBotRoutes(app, routeContext = {}) {
           const todayBogota = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Bogota' }).format(new Date());
           await pool.query(
             'INSERT INTO cash_flow_entries (type, platform, amount, description, entry_date, is_automated) VALUES (?, ?, ?, ?, ?, ?)',
-            ['income', 'BOT SAAS', result.amount_cop, `Recarga Bolsa Automejoras - ${result.tenant?.business_name || `Tenant #${tenantId}`}`, todayBogota, 1]
+            ['income', 'BOT SAAS', result.amount_cop, `Saldo Opcional Automejoras - ${result.tenant?.business_name || `Tenant #${tenantId}`}`, todayBogota, 1]
           );
         } catch (cfErr) {
           console.warn('[SaaS Credits] No se pudo registrar en cash_flow_entries:', cfErr.message);
@@ -1658,6 +1669,47 @@ function registerSaasBotRoutes(app, routeContext = {}) {
     try {
       if (!isSaasAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
       const improvement = await saasBotManager.quoteTenantImprovement(Number(req.params.id), req.body || {});
+      res.json({ success: true, improvement });
+    } catch (err) {
+      res.status(400).json({ success: false, message: err.message });
+    }
+  });
+
+  app.post('/api/admin/saas-bots/improvements/:id/mark-paid', express.json(), async (req, res) => {
+    try {
+      if (!isSaasAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
+      const improvementId = Number(req.params.id);
+      const { amountCop, description = '', createdBy = 'admin', syncToCashFlow = true } = req.body || {};
+      const waClient = typeof routeContext?.getClient === 'function' ? routeContext.getClient() : null;
+      const result = await saasBotManager.markImprovementDirectPaid(improvementId, {
+        amountCop,
+        description,
+        createdBy,
+        waClient
+      });
+
+      if (syncToCashFlow !== false && result.amount_cop > 0) {
+        try {
+          const todayBogota = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Bogota' }).format(new Date());
+          await pool.query(
+            'INSERT INTO cash_flow_entries (type, platform, amount, description, entry_date, is_automated) VALUES (?, ?, ?, ?, ?, ?)',
+            ['income', 'BOT SAAS', result.amount_cop, `Pago directo Automejora #${improvementId} - ${result.tenant?.business_name || `Tenant #${result.tenant?.id}`}`, todayBogota, 1]
+          );
+        } catch (cfErr) {
+          console.warn('[SaaS Direct Payment] No se pudo registrar en cash_flow_entries:', cfErr.message);
+        }
+      }
+
+      res.json({ success: true, ...result });
+    } catch (err) {
+      res.status(400).json({ success: false, message: err.message });
+    }
+  });
+
+  app.post('/api/admin/saas-bots/improvements/:id/publish-quote', express.json(), async (req, res) => {
+    try {
+      if (!isSaasAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
+      const improvement = await saasBotManager.publishImprovementQuoteNow(Number(req.params.id));
       res.json({ success: true, improvement });
     } catch (err) {
       res.status(400).json({ success: false, message: err.message });
