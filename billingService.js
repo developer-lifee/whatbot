@@ -2124,12 +2124,19 @@ async function handleAutoCobros(message, userId, userStates, pendingConfirmation
             'cortado', 'cancelado', 'no renovo', 'no renovó', 'retirado', 'baja', 'casilla virgen', 'libre'
         ].some(keyword => observacion.toLowerCase().includes(keyword));
 
+        const obsWithoutSystemDates = observacion
+            .toLowerCase()
+            .replace(/\b\d{4}[\/-]\d{1,2}[\/-]\d{1,2}\b/g, ' ')
+            .replace(/\b\d{1,2}[\/-]\d{1,2}[\/-]\d{2,4}\b/g, ' ')
+            .replace(/\$\s*\d[\d.,]*/g, ' ');
+
         const isPaymentPromise = [
             'paga el', 'pagara el', 'pagará el', 'cancela el', 'cancelará el',
             'esperar', 'acuerdo', 'promesa', 'convenio', 'hasta el', 'hablar con',
             'lunes', 'martes', 'miercoles', 'miércoles', 'jueves', 'viernes', 'sabado', 'sábado', 'domingo',
             'quincena', 'fin de mes'
-        ].some(keyword => observacion.toLowerCase().includes(keyword)) || /\b(30|31|01|02|03|04|05|15)\b/.test(observacion);
+        ].some(keyword => obsWithoutSystemDates.includes(keyword)) ||
+            /\b(?:paga|pagar[aá]|cancela|cancelar[aá]|consigna|transfiere|abona|hasta\s+el|para\s+el|el\s+d[ií]a)\s+(?:el\s+)?(?:0?[1-9]|[12]\d|3[01])\b/i.test(obsWithoutSystemDates);
 
         if (diffDays >= 3 && diffDays <= 15 && !observacion.toLowerCase().includes('cortar') && !isAlreadyHandled && !isPaymentPromise) {
             observacion = observacion ? observacion + " - cortar" : "cortar";
