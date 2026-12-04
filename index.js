@@ -3730,16 +3730,17 @@ app.get('/api/admin/tickets/metrics', async (req, res) => {
         const normalizeAgentBucket = (raw) => {
             const trimmed = String(raw || '').trim();
             const low = trimmed.toLowerCase();
-            if (low === 'esteban' || low === 'esteban (admin)' || low === 'estebanavila182@outlook.com') {
-                return { key: 'esteban', displayName: 'Esteban', isSystem: false };
-            }
             if (
+                low === 'esteban' ||
+                low === 'esteban (admin)' ||
+                low === 'estebanavila182@outlook.com' ||
                 low === 'admin@sheerit.co' ||
                 low === 'admin@sheerit.com' ||
-                low === 'admin' ||
-                low === 'bot / sistema' ||
-                low === 'sistema'
+                low === 'admin'
             ) {
+                return { key: 'esteban', displayName: 'Esteban', isSystem: false };
+            }
+            if (low === 'bot / sistema' || low === 'sistema') {
                 return { key: 'system', displayName: 'Bot / Automatización', isSystem: true };
             }
             return { key: low, displayName: trimmed, isSystem: false };

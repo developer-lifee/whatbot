@@ -1241,8 +1241,8 @@ app.post('/api/admin/client-history/save-notes', express.json(), async (req, res
 const { recordActivityLog, queryActivityLogs } = require('../services/auditLogService');
 
 function extractActor(req) {
-    const email = req.body?.agentEmail || req.headers['x-agent-email'] || 'admin@sheerit.co';
-    const name = req.body?.agentName || req.headers['x-agent-name'] || email || 'Admin';
+    const email = req.body?.agentEmail || req.headers['x-agent-email'] || 'estebanavila182@outlook.com';
+    const name = req.body?.agentName || req.headers['x-agent-name'] || (email === 'estebanavila182@outlook.com' ? 'Esteban' : email);
     return {
         agentEmail: String(email).trim(),
         agentName: String(name).trim()
