@@ -1551,20 +1551,52 @@ async function notifyProviderExpiringAccounts(client) {
         // 3. Process each provider phone number
         for (const [providerJid, providerNamesSet] of groupedProviders.entries()) {
             const providerNames = Array.from(providerNamesSet);
-            console.log(`[Automation] Generando reporte de vencimientos para proveedores: [${providerNames.join(', ')}] -> ${providerJid}`);
+            const normalizedAliases = new Set(providerNames.map(n => String(n || '').toLowerCase().trim()).filter(Boolean));
+            const isNetOrSpotinet = providerNames.some(n => /net|spotinet/i.test(String(n || '')));
+            if (isNetOrSpotinet) {
+                normalizedAliases.add('net');
+                normalizedAliases.add('spotinet');
+                normalizedAliases.add('spotinet shop');
+            }
+            const aliasList = Array.from(normalizedAliases);
+            console.log(`[Automation] Generando reporte de vencimientos para proveedores: [${aliasList.join(', ')}] -> ${providerJid}`);
 
             // Fetch all account emails assigned to these provider names
             const [accounts] = await pool.query(
-                "SELECT account_email FROM stream_accounts WHERE provider_name IN (?)",
-                [providerNames]
+                "SELECT DISTINCT LOWER(TRIM(account_email)) AS account_email FROM stream_accounts WHERE LOWER(TRIM(provider_name)) IN (?)",
+                [aliasList]
             );
 
-            if (!accounts || accounts.length === 0) {
-                console.log(`[Automation] Proveedores [${providerNames.join(', ')}] no tienen cuentas asociadas activas.`);
+            const targetEmailSet = new Set(
+                (accounts || [])
+                    .map(a => String(a.account_email || '').toLowerCase().trim())
+                    .filter(Boolean)
+            );
+
+            // Incluir cuentas de inventory_slots cuyo metodo_pago mencione net o spotinet (evitando netflix/internet)
+            if (isNetOrSpotinet) {
+                try {
+                    const [slotRows] = await pool.query(
+                        `SELECT DISTINCT LOWER(TRIM(correo)) AS account_email
+                         FROM inventory_slots
+                         WHERE correo IS NOT NULL AND TRIM(correo) != ''
+                           AND LOWER(metodo_pago) REGEXP '(^|[^a-z])(net|spotinet)([^a-z]|$)'`
+                    );
+                    (slotRows || []).forEach(r => {
+                        const em = String(r.account_email || '').toLowerCase().trim();
+                        if (em) targetEmailSet.add(em);
+                    });
+                } catch (slotErr) {
+                    console.warn('[Automation] No se pudo consultar inventory_slots para Spotinet/Net:', slotErr.message);
+                }
+            }
+
+            if (targetEmailSet.size === 0) {
+                console.log(`[Automation] Proveedores [${aliasList.join(', ')}] no tienen cuentas asociadas activas.`);
                 continue;
             }
 
-            const targetEmails = accounts.map(a => a.account_email.toLowerCase().trim());
+            const targetEmails = Array.from(targetEmailSet);
 
             // Generate targeted report containing only this provider's emails
             const report = await getUpcomingExpirationsReport(targetEmails);
@@ -1576,7 +1608,7 @@ async function notifyProviderExpiringAccounts(client) {
             const msg = `🤖 *AVISO DE RENOVACIONES PRÓXIMAS*\n\nHola, te paso el reporte de las cuentas que vencen pronto para gestionar las renovaciones:\n\n${report}`;
 
             await client.sendMessage(providerJid, msg);
-            console.log(`[Automation] Reporte de vencimientos enviado con éxito a ${providerJid} (${providerNames.join(', ')}).`);
+            console.log(`[Automation] Reporte de vencimientos enviado con éxito a ${providerJid} (${aliasList.join(', ')}).`);
         }
     } catch (error) {
         console.error("Error en notifyProviderExpiringAccounts:", error);
