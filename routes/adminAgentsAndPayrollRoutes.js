@@ -1635,6 +1635,25 @@ app.get('/api/admin/logs', async (req, res) => {
     }
 });
 
+let agentNotificationsTableReady = false;
+async function ensureAgentNotificationsTable(dbPool) {
+    if (agentNotificationsTableReady) return;
+    await dbPool.query(`
+        CREATE TABLE IF NOT EXISTS agent_notifications (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            agent_email VARCHAR(150) NOT NULL,
+            type VARCHAR(40) NOT NULL DEFAULT 'info',
+            title VARCHAR(180) NOT NULL,
+            message TEXT NOT NULL,
+            metadata JSON NULL,
+            is_read TINYINT(1) NOT NULL DEFAULT 0,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            INDEX idx_agent_notif_email_read (agent_email, is_read)
+        )
+    `);
+    agentNotificationsTableReady = true;
+}
+
 // POST Add or Update Bonus / Advance (Only Esteban / Admin can edit)
 app.post('/api/admin/bonuses/save', express.json(), async (req, res) => {
     try {
@@ -1650,7 +1669,8 @@ app.post('/api/admin/bonuses/save', express.json(), async (req, res) => {
         }
 
         const { pool } = require('../database');
-        const [agentRows] = await pool.query('SELECT id, fullname FROM agents WHERE email = ?', [email.trim().toLowerCase()]);
+        const targetEmail = email.trim().toLowerCase();
+        const [agentRows] = await pool.query('SELECT id, fullname FROM agents WHERE email = ?', [targetEmail]);
         if (!agentRows || agentRows.length === 0) {
             return res.status(404).json({ success: false, message: 'Asesor no encontrado' });
         }
@@ -1720,6 +1740,24 @@ app.post('/api/admin/bonuses/save', express.json(), async (req, res) => {
                 }
             }
 
+            // Notificación interna en panel para el asesor (sin WhatsApp)
+            try {
+                await ensureAgentNotificationsTable(pool);
+                const absFmt = Math.round(Math.abs(numAmount)).toLocaleString('es-CO');
+                const oldFmt = Math.round(Math.abs(oldAmount)).toLocaleString('es-CO');
+                const notifType = numAmount >= 0 ? 'bonus' : 'advance';
+                const notifTitle = numAmount >= 0
+                    ? `🎁 Bono actualizado: +$${absFmt} COP`
+                    : `💸 Adelanto actualizado: -$${absFmt} COP`;
+                const notifMessage = `Motivo: ${reason} · Mes: ${bonus_month} (antes: $${oldFmt} COP).`;
+                await pool.query(
+                    'INSERT INTO agent_notifications (agent_email, type, title, message, metadata) VALUES (?, ?, ?, ?, ?)',
+                    [targetEmail, notifType, notifTitle, notifMessage, JSON.stringify({ bonus_id: id, amount: numAmount, old_amount: oldAmount, bonus_month, reason })]
+                );
+            } catch (notifErr) {
+                console.error('[AgentNotifications] Error al registrar notificación de edición:', notifErr.message);
+            }
+
             return res.json({ success: true, message: 'Ajuste de nómina actualizado correctamente y registrado en historial' });
         } else {
             const [insertRes] = await pool.query(
@@ -1765,6 +1803,25 @@ app.post('/api/admin/bonuses/save', express.json(), async (req, res) => {
                 } catch (accErr) {
                     console.error('[Accounting Sync] Error registrando adelanto en contabilidad:', accErr.message);
                 }
+            }
+
+            // Notificación interna en panel para el asesor (sin WhatsApp)
+            try {
+                await ensureAgentNotificationsTable(pool);
+                const absFmt = Math.round(Math.abs(numAmount)).toLocaleString('es-CO');
+                const notifType = numAmount >= 0 ? 'bonus' : 'advance';
+                const notifTitle = numAmount >= 0
+                    ? `🎁 ¡Recibiste un bono de +$${absFmt} COP!`
+                    : `💸 Adelanto registrado: -$${absFmt} COP`;
+                const notifMessage = numAmount >= 0
+                    ? `Motivo: ${reason} · Mes: ${bonus_month} (ya sumado a tu nómina).`
+                    : `Motivo: ${reason} · Mes: ${bonus_month}.`;
+                await pool.query(
+                    'INSERT INTO agent_notifications (agent_email, type, title, message, metadata) VALUES (?, ?, ?, ?, ?)',
+                    [targetEmail, notifType, notifTitle, notifMessage, JSON.stringify({ bonus_id: newId, amount: numAmount, bonus_month, reason })]
+                );
+            } catch (notifErr) {
+                console.error('[AgentNotifications] Error al registrar notificación:', notifErr.message);
             }
 
             return res.json({ success: true, message: 'Ajuste registrado correctamente y sincronizado con contabilidad' });
@@ -1824,6 +1881,124 @@ app.post('/api/admin/bonuses/delete', express.json(), async (req, res) => {
 
         await pool.query('DELETE FROM agent_bonuses WHERE id = ?', [id]);
         res.json({ success: true, message: 'Ajuste eliminado correctamente y archivado en auditoría' });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+// GET Agent In-App Notifications
+app.get('/api/admin/agent-notifications', async (req, res) => {
+    try {
+        const email = String(req.query.email || '').trim().toLowerCase();
+        if (!email) {
+            return res.json({ success: true, notifications: [], unreadCount: 0 });
+        }
+
+        const { pool } = require('../database');
+        await ensureAgentNotificationsTable(pool);
+
+        const [rows] = await pool.query(
+            'SELECT id, agent_email, type, title, message, metadata, is_read, created_at FROM agent_notifications WHERE agent_email = ? ORDER BY id DESC LIMIT 25',
+            [email]
+        );
+        const [countRows] = await pool.query(
+            'SELECT COUNT(*) AS cnt FROM agent_notifications WHERE agent_email = ? AND is_read = 0',
+            [email]
+        );
+
+        res.json({
+            success: true,
+            notifications: rows,
+            unreadCount: Number(countRows[0]?.cnt || 0)
+        });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+// POST Mark Agent In-App Notifications as Read
+app.post('/api/admin/agent-notifications/mark-read', express.json(), async (req, res) => {
+    try {
+        const { email, id } = req.body || {};
+        const targetEmail = String(email || '').trim().toLowerCase();
+        if (!targetEmail) {
+            return res.status(400).json({ success: false, message: 'Email requerido' });
+        }
+
+        const { pool } = require('../database');
+        await ensureAgentNotificationsTable(pool);
+
+        if (id) {
+            await pool.query(
+                'UPDATE agent_notifications SET is_read = 1 WHERE id = ? AND agent_email = ?',
+                [id, targetEmail]
+            );
+        } else {
+            await pool.query(
+                'UPDATE agent_notifications SET is_read = 1 WHERE agent_email = ? AND is_read = 0',
+                [targetEmail]
+            );
+        }
+
+        res.json({ success: true });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+// GET Bonuses & Advances Visible Directly for an Agent
+app.get('/api/admin/my-bonuses', async (req, res) => {
+    try {
+        const email = String(req.query.email || '').trim().toLowerCase();
+        const monthParam = String(req.query.month || '').trim();
+        if (!email) {
+            return res.status(400).json({ success: false, message: 'Email requerido' });
+        }
+
+        const currentMonth = monthParam || new Date().toISOString().slice(0, 7);
+        const { pool } = require('../database');
+        const [agentRows] = await pool.query('SELECT id, fullname FROM agents WHERE email = ?', [email]);
+
+        if (!agentRows || agentRows.length === 0) {
+            return res.json({
+                success: true,
+                agentName: '',
+                currentMonth,
+                bonuses: [],
+                totalCurrentMonth: 0,
+                totalBonusesCurrentMonth: 0,
+                totalAdvancesCurrentMonth: 0
+            });
+        }
+
+        const agentId = agentRows[0].id;
+        const [bonuses] = await pool.query(
+            'SELECT id, bonus_month, amount, reason, created_at FROM agent_bonuses WHERE agent_id = ? ORDER BY bonus_month DESC, id DESC',
+            [agentId]
+        );
+
+        let totalCurrentMonth = 0;
+        let totalBonusesCurrentMonth = 0;
+        let totalAdvancesCurrentMonth = 0;
+
+        for (const b of bonuses) {
+            if (b.bonus_month === currentMonth) {
+                const amt = parseFloat(b.amount) || 0;
+                totalCurrentMonth += amt;
+                if (amt > 0) totalBonusesCurrentMonth += amt;
+                if (amt < 0) totalAdvancesCurrentMonth += Math.abs(amt);
+            }
+        }
+
+        res.json({
+            success: true,
+            agentName: agentRows[0].fullname,
+            currentMonth,
+            bonuses,
+            totalCurrentMonth,
+            totalBonusesCurrentMonth,
+            totalAdvancesCurrentMonth
+        });
     } catch (e) {
         res.status(500).json({ success: false, error: e.message });
     }
