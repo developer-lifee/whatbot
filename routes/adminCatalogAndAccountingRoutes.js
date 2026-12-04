@@ -1188,6 +1188,110 @@ app.post('/api/admin/accounting/refunds/delete', async (req, res) => {
     }
 });
 
+// Sub-API privada para gastos personales de administración (protegida por clave admin / token de Esteban)
+let personalExpensesTableReady = false;
+async function ensurePersonalExpensesTable(dbPool) {
+    if (personalExpensesTableReady) return;
+    await dbPool.query(`
+        CREATE TABLE IF NOT EXISTS personal_expenses (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            category VARCHAR(80) NOT NULL DEFAULT 'general',
+            description VARCHAR(255) NOT NULL,
+            amount DECIMAL(12,2) NOT NULL,
+            expense_date DATE NOT NULL,
+            is_recurring TINYINT(1) NOT NULL DEFAULT 0,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            INDEX idx_pe_date (expense_date)
+        )
+    `);
+    personalExpensesTableReady = true;
+}
+
+function isEstebanAuthorized(req) {
+    const pwd = (req.body && req.body.password) || (req.query && req.query.password);
+    if (pwd === 'admin123') return true;
+    const authHeader = (req.headers && req.headers.authorization) || '';
+    if (authHeader.startsWith('Bearer ')) {
+        try {
+            const { verifySessionToken } = require('../authService');
+            const decoded = verifySessionToken(authHeader.slice(7).trim());
+            if (decoded && String(decoded.email || '').trim().toLowerCase() === 'estebanavila182@outlook.com') {
+                return true;
+            }
+        } catch (_) {}
+    }
+    return false;
+}
+
+app.get('/api/admin/personal-expenses', async (req, res) => {
+    try {
+        if (!isEstebanAuthorized(req)) {
+            return res.status(401).json({ success: false, message: 'Unauthorized' });
+        }
+        const { pool } = require('../database');
+        await ensurePersonalExpensesTable(pool);
+
+        const rawMonth = String(req.query.month || '').trim();
+        const currentMonth = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Bogota' }).format(new Date()).slice(0, 7);
+        const monthFilter = rawMonth || currentMonth;
+
+        let rows;
+        if (monthFilter === 'all') {
+            [rows] = await pool.query('SELECT * FROM personal_expenses ORDER BY expense_date DESC, id DESC LIMIT 200');
+        } else {
+            [rows] = await pool.query(
+                'SELECT * FROM personal_expenses WHERE DATE_FORMAT(expense_date, "%Y-%m") = ? ORDER BY expense_date DESC, id DESC',
+                [monthFilter]
+            );
+        }
+
+        const totalMonth = rows.reduce((sum, r) => sum + Number(r.amount || 0), 0);
+        res.json({ success: true, month: monthFilter, items: rows, totalMonth });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.post('/api/admin/personal-expenses/save', express.json(), async (req, res) => {
+    try {
+        if (!isEstebanAuthorized(req)) {
+            return res.status(401).json({ success: false, message: 'Unauthorized' });
+        }
+        const { category, description, amount, expense_date, is_recurring } = req.body || {};
+        const numAmount = Number(amount || 0);
+        if (!description || !numAmount || numAmount <= 0) {
+            return res.status(400).json({ success: false, message: 'Descripción y monto válido (> 0) son requeridos' });
+        }
+        const dateStr = expense_date || new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Bogota' }).format(new Date());
+        const { pool } = require('../database');
+        await ensurePersonalExpensesTable(pool);
+
+        const [ins] = await pool.query(
+            'INSERT INTO personal_expenses (category, description, amount, expense_date, is_recurring) VALUES (?, ?, ?, ?, ?)',
+            [String(category || 'general').trim(), String(description).trim(), numAmount, dateStr, is_recurring ? 1 : 0]
+        );
+        res.json({ success: true, id: ins.insertId });
+    } catch (e) {
+        res.status(400).json({ success: false, error: e.message });
+    }
+});
+
+app.post('/api/admin/personal-expenses/delete', express.json(), async (req, res) => {
+    try {
+        if (!isEstebanAuthorized(req)) {
+            return res.status(401).json({ success: false, message: 'Unauthorized' });
+        }
+        const id = parseInt(req.body?.id, 10);
+        if (!id) return res.status(400).json({ success: false, message: 'ID requerido' });
+        const { pool } = require('../database');
+        await ensurePersonalExpensesTable(pool);
+        await pool.query('DELETE FROM personal_expenses WHERE id = ?', [id]);
+        res.json({ success: true, id });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
 
 // Endpoint to write human support schedule configuration
 app.post('/api/admin/support-schedule/save', (req, res) => {

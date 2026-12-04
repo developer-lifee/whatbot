@@ -1320,7 +1320,21 @@ async function calculateDailyAccounting() {
   }
 
   const projectedSalariesAmount = salariesProjection ? salariesProjection.projected_monthly : 2600000;
-  const fixedInfraMonthly = 46000; // VPS Hostinger anual ($20.000/mes) + DeepSeek API (~$26.000/mes)
+  const fixedInfraBreakdown = {
+    deudas_proyectos: 1500000,         // Amortización deudas por proyectos grandes Sheerit
+    manejo_empresarial_ccb: 465000,    // Manejo empresarial y CCB (cotización independiente sobre $4.000.000 -> IBC $1.600.000)
+    arriendo_oficina: 400000,          // Arriendo oficina / operación
+    vps: 20000,                        // VPS Hostinger anual ($20.000/mes)
+    deepseek: 26000                    // DeepSeek API (~$26.000/mes)
+  };
+  const fixedInfraItems = [
+    { key: 'deudas_proyectos', label: 'Amortización Deudas / Proyectos Sheerit', amount: 1500000 },
+    { key: 'manejo_empresarial_ccb', label: 'Manejo Empresarial y CCB', amount: 465000 },
+    { key: 'arriendo_oficina', label: 'Arriendo Oficina / Operación', amount: 400000 },
+    { key: 'vps', label: 'Infraestructura VPS', amount: 20000 },
+    { key: 'deepseek', label: 'API Inteligencia Artificial', amount: 26000 }
+  ];
+  const fixedInfraMonthly = Object.values(fixedInfraBreakdown).reduce((sum, val) => sum + val, 0);
   const monthlyProfitPostSalaries = globalMonthlyProfit - projectedSalariesAmount - fixedInfraMonthly - monthlyRefunds;
   const dailyProfitPostSalaries = monthlyProfitPostSalaries / 30;
 
@@ -1403,7 +1417,8 @@ async function calculateDailyAccounting() {
       mensual_egreso: globalMonthlyCost,
       mensual_utilidad: globalMonthlyProfit,
       fixed_infra_monthly: fixedInfraMonthly,
-      fixed_infra_breakdown: { vps: 20000, deepseek: 26000 },
+      fixed_infra_breakdown: fixedInfraBreakdown,
+      fixed_infra_items: fixedInfraItems,
       monthly_refunds: monthlyRefunds,
       monthly_refunds_count: monthlyRefundsCount,
       salaries_projection: salariesProjection,
