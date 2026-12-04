@@ -3519,6 +3519,125 @@ app.post('/api/admin/tickets/create', express.json(), async (req, res) => {
     }
 });
 
+let engineeringMetricsCache = { expiresAt: 0, data: null };
+
+async function getEngineeringActivityMetrics() {
+    if (engineeringMetricsCache.data && Date.now() < engineeringMetricsCache.expiresAt) {
+        return engineeringMetricsCache.data;
+    }
+    const { execFileSync } = require('child_process');
+    const colDateFmt = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Bogota' });
+    const todayStr = colDateFmt.format(new Date());
+    const monthPrefix = todayStr.slice(0, 7);
+    const monthStartStr = `${monthPrefix}-01`;
+    const since35dDate = colDateFmt.format(new Date(Date.now() - 35 * 86400000));
+    const sevenDaysAgoMs = Date.now() - 7 * 86400000;
+
+    const readLocalRepoCommits = (repoDir, repoName, sinceDateStr) => {
+        try {
+            if (!fs.existsSync(path.join(repoDir, '.git'))) return [];
+            const raw = execFileSync(
+                'git',
+                ['-C', repoDir, 'log', `--since=${sinceDateStr} 00:00:00 -0500`, '--pretty=format:%h|%aI|%s'],
+                { encoding: 'utf8', timeout: 4000 }
+            );
+            return String(raw || '')
+                .split('\n')
+                .map(line => line.trim())
+                .filter(Boolean)
+                .map(line => {
+                    const firstSep = line.indexOf('|');
+                    const secondSep = line.indexOf('|', firstSep + 1);
+                    if (firstSep === -1 || secondSep === -1) return null;
+                    return {
+                        repo: repoName,
+                        hash: line.slice(0, firstSep),
+                        dateIso: line.slice(firstSep + 1, secondSep),
+                        subject: line.slice(secondSep + 1)
+                    };
+                })
+                .filter(Boolean);
+        } catch (err) {
+            console.warn(`[Engineering Metrics] No se pudo leer git log de ${repoName}:`, err.message);
+            return [];
+        }
+    };
+
+    const whatbotCommits = readLocalRepoCommits(__dirname, 'whatbot', since35dDate);
+    let sheeritpageCommits = readLocalRepoCommits(path.resolve(__dirname, '../sheeritpage'), 'sheeritpage', since35dDate);
+
+    if (sheeritpageCommits.length === 0) {
+        try {
+            const headers = { 'Accept': 'application/vnd.github+json', 'User-Agent': 'whatbot-metrics' };
+            if (process.env.GITHUB_TOKEN) {
+                headers['Authorization'] = `Bearer ${process.env.GITHUB_TOKEN}`;
+            }
+            const ghRes = await fetch(
+                `https://api.github.com/repos/developer-lifee/sheeritpage/commits?per_page=100&since=${encodeURIComponent(monthStartStr + 'T00:00:00-05:00')}`,
+                { headers, signal: AbortSignal.timeout(4000) }
+            );
+            if (ghRes.ok) {
+                const ghData = await ghRes.json();
+                if (Array.isArray(ghData)) {
+                    sheeritpageCommits = ghData.map(item => ({
+                        repo: 'sheeritpage',
+                        hash: String(item.sha || '').slice(0, 7),
+                        dateIso: item.commit?.author?.date || item.commit?.committer?.date || '',
+                        subject: String(item.commit?.message || '').split('\n')[0]
+                    })).filter(c => c.dateIso);
+                }
+            }
+        } catch (ghErr) {
+            console.warn('[Engineering Metrics] Fallback GitHub API sheeritpage omitido:', ghErr.message);
+        }
+    }
+
+    const allCommits = [...whatbotCommits, ...sheeritpageCommits].sort(
+        (a, b) => new Date(b.dateIso).getTime() - new Date(a.dateIso).getTime()
+    );
+
+    const byRepo = {
+        whatbotToday: 0, sheeritpageToday: 0,
+        whatbot7d: 0, sheeritpage7d: 0,
+        whatbotMonth: 0, sheeritpageMonth: 0
+    };
+    let commitsToday = 0;
+    let commits7d = 0;
+    let commitsMonth = 0;
+
+    for (const c of allCommits) {
+        const dt = new Date(c.dateIso);
+        if (isNaN(dt.getTime())) continue;
+        const cDay = colDateFmt.format(dt);
+        const cMonth = cDay.slice(0, 7);
+        const isWhatbot = c.repo === 'whatbot';
+
+        if (cDay === todayStr) {
+            commitsToday++;
+            if (isWhatbot) byRepo.whatbotToday++; else byRepo.sheeritpageToday++;
+        }
+        if (dt.getTime() >= sevenDaysAgoMs) {
+            commits7d++;
+            if (isWhatbot) byRepo.whatbot7d++; else byRepo.sheeritpage7d++;
+        }
+        if (cMonth === monthPrefix) {
+            commitsMonth++;
+            if (isWhatbot) byRepo.whatbotMonth++; else byRepo.sheeritpageMonth++;
+        }
+    }
+
+    const payload = {
+        owner: 'Esteban',
+        commitsToday,
+        commits7d,
+        commitsMonth,
+        byRepo,
+        recentCommits: allCommits.slice(0, 6)
+    };
+    engineeringMetricsCache = { expiresAt: Date.now() + 5 * 60 * 1000, data: payload };
+    return payload;
+}
+
 app.get('/api/admin/tickets/metrics', async (req, res) => {
     try {
         const [summary] = await pool.query(`
@@ -3599,33 +3718,55 @@ app.get('/api/admin/tickets/metrics', async (req, res) => {
             console.warn('[Tickets Metrics] No se pudo consultar system_activity_logs:', dbActErr.message);
         }
 
+        const engineeringActivity = await getEngineeringActivityMetrics().catch(() => ({
+            owner: 'Esteban',
+            commitsToday: 0,
+            commits7d: 0,
+            commitsMonth: 0,
+            byRepo: { whatbotToday: 0, sheeritpageToday: 0, whatbot7d: 0, sheeritpage7d: 0, whatbotMonth: 0, sheeritpageMonth: 0 },
+            recentCommits: []
+        }));
+
+        const normalizeAgentBucket = (raw) => {
+            const trimmed = String(raw || '').trim();
+            const low = trimmed.toLowerCase();
+            if (low === 'esteban' || low === 'esteban (admin)' || low === 'estebanavila182@outlook.com') {
+                return { key: 'esteban', displayName: 'Esteban' };
+            }
+            return { key: low, displayName: trimmed };
+        };
+
         const mergedTodayMap = new Map();
         for (const r of summaryToday) {
-            const key = String(r.agent || '').trim().toLowerCase();
-            if (!key) continue;
-            mergedTodayMap.set(key, {
-                agent: String(r.agent).trim(),
-                ticketsResolved: Number(r.count || 0),
-                dbActions: 0,
-                cuts: 0,
-                renewals: 0,
-                edits: 0,
-                totalRealActions: Number(r.count || 0),
-                firstActionAt: null,
-                lastActionAt: null
-            });
-        }
-        for (const r of dbActivityToday) {
-            const rawName = String(r.agent || '').trim();
-            const key = rawName.toLowerCase();
+            const { key, displayName } = normalizeAgentBucket(r.agent);
             if (!key) continue;
             const existing = mergedTodayMap.get(key) || {
-                agent: rawName,
+                agent: displayName,
                 ticketsResolved: 0,
                 dbActions: 0,
                 cuts: 0,
                 renewals: 0,
                 edits: 0,
+                commits: 0,
+                totalRealActions: 0,
+                firstActionAt: null,
+                lastActionAt: null
+            };
+            existing.ticketsResolved += Number(r.count || 0);
+            existing.totalRealActions = existing.ticketsResolved + existing.dbActions + existing.commits;
+            mergedTodayMap.set(key, existing);
+        }
+        for (const r of dbActivityToday) {
+            const { key, displayName } = normalizeAgentBucket(r.agent);
+            if (!key) continue;
+            const existing = mergedTodayMap.get(key) || {
+                agent: displayName,
+                ticketsResolved: 0,
+                dbActions: 0,
+                cuts: 0,
+                renewals: 0,
+                edits: 0,
+                commits: 0,
                 totalRealActions: 0,
                 firstActionAt: null,
                 lastActionAt: null
@@ -3635,15 +3776,32 @@ app.get('/api/admin/tickets/metrics', async (req, res) => {
             existing.cuts += Number(r.cuts || 0);
             existing.renewals += Number(r.renewals || 0);
             existing.edits += Number(r.edits || 0);
-            existing.totalRealActions = existing.ticketsResolved + existing.dbActions;
-            existing.firstActionAt = r.first_at || existing.firstActionAt;
-            existing.lastActionAt = r.last_at || existing.lastActionAt;
+            existing.totalRealActions = existing.ticketsResolved + existing.dbActions + existing.commits;
+            existing.firstActionAt = !existing.firstActionAt || (r.first_at && new Date(r.first_at) < new Date(existing.firstActionAt)) ? r.first_at : existing.firstActionAt;
+            existing.lastActionAt = !existing.lastActionAt || (r.last_at && new Date(r.last_at) > new Date(existing.lastActionAt)) ? r.last_at : existing.lastActionAt;
             mergedTodayMap.set(key, existing);
+        }
+        if (engineeringActivity.commitsToday > 0) {
+            const existingEst = mergedTodayMap.get('esteban') || {
+                agent: 'Esteban',
+                ticketsResolved: 0,
+                dbActions: 0,
+                cuts: 0,
+                renewals: 0,
+                edits: 0,
+                commits: 0,
+                totalRealActions: 0,
+                firstActionAt: null,
+                lastActionAt: null
+            };
+            existingEst.commits = engineeringActivity.commitsToday;
+            existingEst.totalRealActions = existingEst.ticketsResolved + existingEst.dbActions + existingEst.commits;
+            mergedTodayMap.set('esteban', existingEst);
         }
         const realActivityToday = Array.from(mergedTodayMap.values())
             .sort((a, b) => b.totalRealActions - a.totalRealActions);
 
-        res.json({ success: true, summary, summaryToday, recent, weeklyFlow, realActivityToday, dbActivity7d });
+        res.json({ success: true, summary, summaryToday, recent, weeklyFlow, realActivityToday, dbActivity7d, engineeringActivity });
     } catch (e) {
         res.status(500).json({ error: e.message });
     }
