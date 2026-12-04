@@ -3727,6 +3727,16 @@ app.get('/api/admin/tickets/metrics', async (req, res) => {
             recentCommits: []
         }));
 
+        const { getContentActivityMetrics } = require('./services/contentTrackingService');
+        const contentActivity = await getContentActivityMetrics().catch(() => ({
+            owner: 'Carol Cubillos',
+            contentToday: 0,
+            content7d: 0,
+            contentMonth: 0,
+            byAgentToday: [],
+            recentItems: []
+        }));
+
         const normalizeAgentBucket = (raw) => {
             const trimmed = String(raw || '').trim();
             const low = trimmed.toLowerCase();
@@ -3809,12 +3819,13 @@ app.get('/api/admin/tickets/metrics', async (req, res) => {
                 renewals: 0,
                 edits: 0,
                 commits: 0,
+                contentCount: 0,
                 totalRealActions: 0,
                 firstActionAt: null,
                 lastActionAt: null
             };
             existing.ticketsResolved += Number(r.count || 0);
-            existing.totalRealActions = existing.ticketsResolved + existing.dbActions + existing.commits;
+            existing.totalRealActions = existing.ticketsResolved + existing.dbActions + existing.commits + (existing.contentCount || 0);
             mergedTodayMap.set(key, existing);
         }
         for (const r of dbActivityToday) {
@@ -3829,6 +3840,7 @@ app.get('/api/admin/tickets/metrics', async (req, res) => {
                 renewals: 0,
                 edits: 0,
                 commits: 0,
+                contentCount: 0,
                 totalRealActions: 0,
                 firstActionAt: null,
                 lastActionAt: null
@@ -3838,7 +3850,30 @@ app.get('/api/admin/tickets/metrics', async (req, res) => {
             existing.cuts += Number(r.cuts || 0);
             existing.renewals += Number(r.renewals || 0);
             existing.edits += Number(r.edits || 0);
-            existing.totalRealActions = existing.ticketsResolved + existing.dbActions + existing.commits;
+            existing.totalRealActions = existing.ticketsResolved + existing.dbActions + existing.commits + (existing.contentCount || 0);
+            existing.firstActionAt = !existing.firstActionAt || (r.first_at && new Date(r.first_at) < new Date(existing.firstActionAt)) ? r.first_at : existing.firstActionAt;
+            existing.lastActionAt = !existing.lastActionAt || (r.last_at && new Date(r.last_at) > new Date(existing.lastActionAt)) ? r.last_at : existing.lastActionAt;
+            mergedTodayMap.set(key, existing);
+        }
+        for (const r of (contentActivity.byAgentToday || [])) {
+            const { key, displayName, isSystem } = normalizeAgentBucket(r.agent_name);
+            if (!key) continue;
+            const existing = mergedTodayMap.get(key) || {
+                agent: displayName,
+                isSystem,
+                ticketsResolved: 0,
+                dbActions: 0,
+                cuts: 0,
+                renewals: 0,
+                edits: 0,
+                commits: 0,
+                contentCount: 0,
+                totalRealActions: 0,
+                firstActionAt: null,
+                lastActionAt: null
+            };
+            existing.contentCount = (existing.contentCount || 0) + Number(r.count || 0);
+            existing.totalRealActions = existing.ticketsResolved + existing.dbActions + existing.commits + existing.contentCount;
             existing.firstActionAt = !existing.firstActionAt || (r.first_at && new Date(r.first_at) < new Date(existing.firstActionAt)) ? r.first_at : existing.firstActionAt;
             existing.lastActionAt = !existing.lastActionAt || (r.last_at && new Date(r.last_at) > new Date(existing.lastActionAt)) ? r.last_at : existing.lastActionAt;
             mergedTodayMap.set(key, existing);
@@ -3853,12 +3888,13 @@ app.get('/api/admin/tickets/metrics', async (req, res) => {
                 renewals: 0,
                 edits: 0,
                 commits: 0,
+                contentCount: 0,
                 totalRealActions: 0,
                 firstActionAt: null,
                 lastActionAt: null
             };
             existingEst.commits = engineeringActivity.commitsToday;
-            existingEst.totalRealActions = existingEst.ticketsResolved + existingEst.dbActions + existingEst.commits;
+            existingEst.totalRealActions = existingEst.ticketsResolved + existingEst.dbActions + existingEst.commits + (existingEst.contentCount || 0);
             mergedTodayMap.set('esteban', existingEst);
         }
         const realActivityToday = Array.from(mergedTodayMap.values())
@@ -3872,7 +3908,8 @@ app.get('/api/admin/tickets/metrics', async (req, res) => {
             weeklyFlow: normalizedWeeklyFlow,
             realActivityToday,
             dbActivity7d: normalizedDbActivity7d,
-            engineeringActivity
+            engineeringActivity,
+            contentActivity
         });
     } catch (e) {
         res.status(500).json({ error: e.message });
@@ -5738,6 +5775,13 @@ client.on('message_create', async (msg) => {
         }
 
         if (groupJid) {
+            if (groupJid === GROUP_ID) {
+                const { isContentTagText, handleContentTagMessage } = require('./services/contentTrackingService');
+                if (isContentTagText(effectiveMsgText)) {
+                    handleContentTagMessage(msg, effectiveMsgText).catch(err => console.error('[ContentTracking fromMe] Error:', err.message));
+                    return;
+                }
+            }
             const escalateMatch = effectiveMsgText.match(/^@escalar-madre\s+#?(\d+)/i);
             if (escalateMatch) {
                 const { handleEscalateCoreCommand } = require('./services/saasBotManager');
@@ -7018,6 +7062,15 @@ async function baseProcessIncomingMessage(messages) {
             });
         }, 1000);
         return;
+    }
+
+    if (message.from === GROUP_ID) {
+        const { isContentTagText, handleContentTagMessage } = require('./services/contentTrackingService');
+        const contentCandidateText = message.caption || (message._data && message._data.caption) || combinedBody || message.body || '';
+        if (isContentTagText(contentCandidateText)) {
+            await handleContentTagMessage(message, contentCandidateText).catch(err => console.error('[ContentTracking] Error:', err.message));
+            return;
+        }
     }
 
     // --- INTERCEPTOR ESPECIAL ADMINISTRADOR ---
