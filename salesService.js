@@ -93,9 +93,23 @@ async function getPlatforms() {
   const localPath = path.join(__dirname, 'platforms.json');
   try {
     let platforms = [];
-    const response = await fetch(PLATFORMS_URL);
-    if (!response.ok) throw new Error('Failed to fetch platforms');
-    platforms = await response.json();
+    // 1. Priorizar catálogo vivo en MariaDB (incluye planes nuevos como Gemini Ultra $88.000)
+    try {
+      const { getPlatformsFromDb } = require('./platformsDbService');
+      const dbPlatforms = await getPlatformsFromDb();
+      if (Array.isArray(dbPlatforms) && dbPlatforms.length > 0) {
+        platforms = dbPlatforms;
+      }
+    } catch (dbErr) {
+      console.warn('[Sales Service] Error leyendo plataformas desde MariaDB, usando URL/local:', dbErr.message);
+    }
+
+    // 2. Fallback a URL pública solo si MariaDB devolvió vacío o falló
+    if (!platforms || platforms.length === 0) {
+      const response = await fetch(PLATFORMS_URL);
+      if (!response.ok) throw new Error('Failed to fetch platforms');
+      platforms = await response.json();
+    }
 
     // Guardar copia local de respaldo actualizada asíncronamente
     fs.writeFile(localPath, JSON.stringify(platforms, null, 2), (err) => {
