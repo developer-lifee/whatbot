@@ -4,14 +4,36 @@ const sharp = require('sharp');
 const { pool } = require('./database');
 const { downloadMediaDirect } = require('./mediaDecryptService');
 
+const NON_CONVERSATIONAL_TYPES = new Set([
+    'e2e_notification',
+    'notification_template',
+    'ciphertext',
+    'protocol',
+    'revoked',
+    'reaction',
+    'call_log',
+    'gp2'
+]);
+
 async function saveMessage(message, botIntent = null) {
+    if (!message) return;
+
+    const msgType = typeof message.type === 'string' ? message.type.toLowerCase() : '';
+    const body = message.body || "";
+
+    if (NON_CONVERSATIONAL_TYPES.has(msgType) || message.isStatus) {
+        return;
+    }
+    if (body.trim() === '' && !message.hasMedia) {
+        return;
+    }
+
     const messageId = message.id 
         ? (message.id._serialized || `${message.id.fromMe ? 'true' : 'false'}_${(typeof message.id.remote === 'object' && message.id.remote) ? message.id.remote._serialized : message.id.remote}_${message.id.id}`) 
         : null;
     const chatId = message.fromMe ? message.to : message.from;
     const senderId = message.fromMe ? (message.from || 'me') : (message.author || message.from);
     const isFromMe = message.fromMe ? 1 : 0;
-    const body = message.body || "";
     
     let mediaPath = null;
     let mediaMime = null;

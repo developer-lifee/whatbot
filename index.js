@@ -4041,11 +4041,12 @@ app.get('/api/admin/chat-messages', async (req, res) => {
         // 1. Obtener el historial de la base de datos buscando por todos los posibles identificadores del chat
         let [rows] = await pool.query(
             `SELECT * FROM messages 
-             WHERE chat_id = ? 
+             WHERE (chat_id = ? 
                 OR chat_id = ? 
                 OR chat_id = ? 
                 OR chat_id = ?
-                OR (LENGTH(?) >= 10 AND (chat_id LIKE ? OR sender_id LIKE ?))
+                OR (LENGTH(?) >= 10 AND (chat_id LIKE ? OR sender_id LIKE ?)))
+                AND ((body IS NOT NULL AND TRIM(body) <> '') OR media_path IS NOT NULL)
              ORDER BY created_at DESC LIMIT 60`,
             [
                 rawPhone,
@@ -4096,10 +4097,11 @@ app.get('/api/admin/chat-messages', async (req, res) => {
                     // Re-consultar la base de datos recién actualizada
                     [rows] = await pool.query(
                         `SELECT * FROM messages 
-                         WHERE chat_id = ? 
+                         WHERE (chat_id = ? 
                             OR chat_id = ? 
                             OR chat_id = ? 
-                            OR (LENGTH(?) >= 10 AND chat_id LIKE ?) 
+                            OR (LENGTH(?) >= 10 AND chat_id LIKE ?))
+                            AND ((body IS NOT NULL AND TRIM(body) <> '') OR media_path IS NOT NULL)
                          ORDER BY created_at DESC LIMIT 60`,
                         [rawPhone, targetChatId, liveChat.id._serialized, clean10, `%${clean10}%`]
                     );
@@ -4109,7 +4111,7 @@ app.get('/api/admin/chat-messages', async (req, res) => {
             }
         }
 
-        const formatted = (rows || []).map(m => ({
+        const formatted = (rows || []).filter(m => (m.body && m.body.trim() !== '') || !!m.media_path).map(m => ({
             id: m.message_id || `msg_${m.id}`,
             body: m.body || (m.media_path ? '📷 Foto / Archivo' : ''),
             fromMe: m.is_from_me === 1 || m.direction === 'outbound',
@@ -4153,11 +4155,11 @@ app.post('/api/admin/chat-messages/sync', async (req, res) => {
 
         // Recuperar historial actualizado desde la base de datos usando el ID resuelto
         const [rows] = await pool.query(
-            `SELECT * FROM messages WHERE chat_id = ? ORDER BY created_at DESC LIMIT 40`,
+            `SELECT * FROM messages WHERE chat_id = ? AND ((body IS NOT NULL AND TRIM(body) <> '') OR media_path IS NOT NULL) ORDER BY created_at DESC LIMIT 40`,
             [targetChatId]
         );
 
-        const formatted = rows.map(m => ({
+        const formatted = rows.filter(m => (m.body && m.body.trim() !== '') || !!m.media_path).map(m => ({
             id: m.message_id,
             body: m.body || "",
             fromMe: m.direction ? (m.direction === 'outbound') : (m.is_from_me === 1 || m.isFromMe === 1),
@@ -5794,7 +5796,12 @@ client.on('message_create', async (msg) => {
     const targetChatId = msg.fromMe ? msg.to : msg.from;
     if (targetChatId && (targetChatId.includes('3118587974') || targetChatId.includes('573118587974'))) return;
     if (targetChatId && !targetChatId.includes('@g.us') && !targetChatId.includes('status@broadcast')) {
-        saveMessage(msg).catch(err => console.error("[DB Save Error] message_create:", err.message));
+        const msgType = typeof msg.type === 'string' ? msg.type.toLowerCase() : '';
+        const ignoredTypes = new Set(['e2e_notification', 'notification_template', 'ciphertext', 'protocol', 'revoked', 'reaction', 'call_log', 'gp2']);
+        const hasContent = (typeof msg.body === 'string' && msg.body.trim() !== '') || !!msg.hasMedia;
+        if (!ignoredTypes.has(msgType) && !msg.isStatus && hasContent) {
+            saveMessage(msg).catch(err => console.error("[DB Save Error] message_create:", err.message));
+        }
     }
 
     // Si el mensaje lo envío yo mismo (fromMe) a un grupo con comando @bot, @restart o reporte en grupo de errores
