@@ -27,7 +27,7 @@ const DEFAULT_CONFIG = {
         "id": "llave_esteban",
         "label": "Llave Esteban",
         "value": "1032936324",
-        "enabled": true,
+        "enabled": false,
         "automatic": false
       }
     ]
@@ -45,10 +45,10 @@ const DEFAULT_CONFIG = {
     "description": "🤖 *Daviplata*\n\nNúmero de celular: `3107946794`\nCC: 1032936324\n\n💡 *Nota:* Ten en cuenta que el registro de este pago será **manual** y un asesor tendrá que verificar tu comprobante cuando esté disponible. 😊"
   },
   "bancolombia": {
-    "enabled": true,
-    "automatic": true,
+    "enabled": false,
+    "automatic": false,
     "label": "Bancolombia",
-    "description": "🤖 *Bancolombia (Abono Directo - VALIDACIÓN AUTOMÁTICA ⚡)*\n\nNúmero de cuenta: 46772753713\nTipo: Ahorros\nCC: 1032936324\n\n💡 *Tip:* Si pagas a esta cuenta, el bot valida tu transferencia automáticamente en segundos. ⚡"
+    "description": "🤖 *Bancolombia (Verificación Manual ⏳)*\n\nNúmero de cuenta: 46772753713\nTipo: Ahorros\nCC: 1032936324\n\n💡 *Nota:* Este medio requiere verificación manual de un asesor (no es inmediato). Para activación automática en segundos usa nuestra *Llave Bre-V* `0087387259`. ⚡"
   }
 };
 

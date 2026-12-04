@@ -7277,8 +7277,7 @@ REGLAS:
     async function sendPaymentMethodDetails(msgObj, targetUserId, preferredMethod = null) {
         const text =
             `🤖 *Medios de Pago Oficiales Sheerit*\n\n` +
-            `🔑 *Llave Bre-V (Nequi / Daviplata / Bancos - Entrega inmediata ⚡):* \`0087387259\`\n` +
-            `🏦 *Bancolombia Ahorros:* \`46772753713\` (CC: \`1032936324\`)\n\n` +
+            `🔑 *Llave Bre-V (Nequi / Daviplata / Bancos - Entrega inmediata ⚡):* \`0087387259\`\n\n` +
             `Una vez realices la transferencia, envíame la captura del comprobante por este mismo chat para validar tu pago de inmediato. 🙌`;
         await msgObj.reply(text);
     }
@@ -12981,9 +12980,8 @@ async function handleRenewalModification(message, userId, textToUse, stateData) 
             }
 
             newMsg += `💰 *NUEVO TOTAL A PAGAR: $${total}*\n\n` +
-                `Puedes transferir por:\n` +
-                `🔑 *Llave Bre-V:* \`0087387259\` (AUTOMÁTICA ⚡)\n` +
-                `⭐ *Bancolombia Ahorros:* \`46772753713\` (CC: 1032936324)\n\n` +
+                `Puedes transferir por nuestro medio automático:\n` +
+                `🔑 *Llave Bre-V:* \`0087387259\` (AUTOMÁTICA ⚡)\n\n` +
                 `Una vez realizado el pago, envíame la captura del comprobante por aquí. 🤖`;
             await message.reply(newMsg);
             return true;
@@ -13085,8 +13083,8 @@ async function processPaymentSelection(message, userId, text, isMedia = false, s
     let paymentDetails = {
         'nequi': "🤖 *Nequi (AUTOMÁTICA ⚡)*\n\nPor favor realiza tu transferencia usando nuestra *Llave Bre-V* o *QR de Negocios* para recibir entrega inmediata. ⚡\n\n🔑 *Llave Bre-V:* `0087387259` (AUTOMÁTICA ⚡)",
         'daviplata': "🤖 *Daviplata (AUTOMÁTICA ⚡)*\n\nPor favor realiza tu transferencia usando nuestra *Llave Bre-V* o *QR de Negocios* para recibir entrega inmediata. ⚡\n\n🔑 *Llave Bre-V:* `0087387259` (AUTOMÁTICA ⚡)",
-        'bancolombia': "🤖 *Bancolombia (Abono Directo - VALIDACIÓN AUTOMÁTICA ⚡)*\n\nNúmero de cuenta: 46772753713\nTipo: Ahorros\nCC: 1032936324\n\n💡 *Tip:* La validación es automática (sujeta a que Bancolombia envíe la notificación a tiempo; de lo contrario, un asesor validará manualmente).",
-        'llave': "🤖 *LLAVE Bre-V (ENTREGA INMEDIATA ⚡)*\n\n🔑 *Llave Bre-V:* `0087387259` o `1032936324` (AUTOMÁTICA ⚡)",
+        'bancolombia': "🤖 *Bancolombia (Verificación Manual ⏳)*\n\nSi deseas entrega **automática inmediata**, te recomendamos transferir desde tu app Bancolombia por Bre-B usando nuestra *Llave Bre-V*: `0087387259` ⚡.\n\nSi transfieres directo a Bancolombia Ahorros (`46772753713`), ten en cuenta que la validación queda sujeta a revisión manual por un asesor en horario de atención.",
+        'llave': "🤖 *LLAVE Bre-V (ENTREGA INMEDIATA ⚡)*\n\n🔑 *Llave Bre-V:* `0087387259` (AUTOMÁTICA ⚡)",
         'qr negocios': "🤖 *QR Negocios (RECOMENDADO - ENTREGA INMEDIATA ⚡)*\n\nPor favor, escanea el código que te envío a continuación para la **activación automática** inmediata. ⚡"
     };
 
@@ -13391,11 +13389,10 @@ async function handleAwaitingPaymentConfirmation(message, userId, isMedia = fals
                         // Llave detectada pero NO es la nuestra y no es QR del negocio → decirle al cliente directamente
                         console.log(`[AUTO-VALIDATE] ❌ Llave destino inválida: ${rawKey}`);
                         await message.reply(
-                            `🤖 Revisé tu comprobante y encontré que el pago fue enviado a la llave *${check.destinationKey}*, que no corresponde a ninguna de nuestras cuentas de cobro.\n\n` +
-                            `✅ *Nuestras cuentas oficiales son:*\n` +
-                            `⭐ *Llave Bre-V (NEQUI/Daviplata/Cualquier banco):* \`0087387259\`\n` +
-                            `⭐ *Bancolombia Ahorros:* \`46772753713\`\n\n` +
-                            `Por favor realiza la transferencia a una de estas cuentas y envía nuevamente el comprobante. 😊`
+                            `🤖 Revisé tu comprobante y encontré que el pago fue enviado a la llave *${check.destinationKey}*, que no corresponde a nuestra cuenta oficial de cobro.\n\n` +
+                            `✅ *Nuestro medio oficial automático es:*\n` +
+                            `⭐ *Llave Bre-V (Nequi / Daviplata / Bancolombia / Cualquier banco):* \`0087387259\`\n\n` +
+                            `Por favor realiza la transferencia a esa llave y envía nuevamente el comprobante. 😊`
                         );
                         userStates.set(userId, { ...stateData, state: 'awaiting_payment_confirmation' });
                         return;
