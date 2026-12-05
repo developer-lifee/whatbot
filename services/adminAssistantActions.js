@@ -218,7 +218,10 @@ ACCIONES DISPONIBLES:
     params: { "account_email": "correo de la cuenta matriz", "platform": "opcional (ej. SPOTIFY)", "invite_link": "opcional URL de invitación", "family_address": "opcional dirección familiar" }
 
 16. "list_overdue_clients": Listar clientes vencidos, en mora o pendientes de corte en Base de Datos (ej. "qn hay pa cortar?", "quién hay para cortar", "cuáles de apple one están vencidas?", "clientes vencidos hoy", "quién está vencido de netflix"). NUNCA uses client_slot_operation para preguntas generales de quién está vencido o para cortar.
-    params: { "platform": "opcional (ej. APPLE ONE, NETFLIX, SPOTIFY, GPT — vacío para todas)", "days_overdue_min": número opcional (default 0 para incluir vencidos hoy y días anteriores; usa 3 si piden explícitamente >3 días o corte estricto), "limit": número opcional (default 35) }`;
+    params: { "platform": "opcional (ej. APPLE ONE, NETFLIX, SPOTIFY, GPT — vacío para todas)", "days_overdue_min": número opcional (default 0 para incluir vencidos hoy y días anteriores; usa 3 si piden explícitamente >3 días o corte estricto), "limit": número opcional (default 35) }
+
+17. "create_and_deliver_sale": Crear y asignar una cuenta nueva de streaming a un cliente (tomando un cupo libre del inventario en MariaDB/Excel) y enviarle sus credenciales por WhatsApp (ej. "enviale una de disney a 57 314 3974813 se llama luisa y haz la cuenta", "creale una cuenta de netflix a Juan 3101234567 y enviasela"). Si en el historial pidieron crear/enviar una cuenta y en el mensaje actual dan el número y nombre, usa esta acción. NUNCA uses prepare_whatsapp_dispatch para crear y entregar cuentas nuevas.
+    params: { "phone": "teléfono del cliente (solo dígitos)", "name": "nombre del cliente", "platform": "plataforma (DISNEY, NETFLIX, SPOTIFY, AMAZON, HBO, etc.)", "duration_months": número opcional (default 1), "total": número opcional (default 0), "payment_method": "opcional (default Asistente IA)", "send_whatsapp": boolean opcional (default true) }`;
 
   const prompt = `${recentHistory ? `Historial reciente:\n${recentHistory}\n\n` : ''}Mensaje actual de ${agentName}: "${query}"\n\nDevuelve únicamente el JSON:`;
   return await callPanelCliWithFallback(prompt, systemPrompt, { expectJson: true, timeoutMs: 45000 });
@@ -535,6 +538,115 @@ async function executeListOverdueClients(params) {
     executed: true,
     action: 'list_overdue_clients',
     answer: `⏰ **Clientes vencidos / pendientes de corte${platformFilter ? ` (${platformFilter})` : ''} (${matched.length})**\n*Corte calculado a hoy \`${todayIso}\`*\n\n${lines.join('\n')}${extraNote}`,
+    buttons: [{ label: '🗂️ Ir a Base de Datos', tab: 'db' }]
+  };
+}
+
+async function executeCreateAndDeliverSale(params, { agentName, agentEmail, waClient }) {
+  const phone = normalizeWaPhone(params.phone);
+  const clientName = String(params.name || '').trim() || 'Cliente';
+  const platform = String(params.platform || '').trim().toUpperCase();
+  const durationMonths = Number(params.duration_months || 1) || 1;
+  const total = Number(params.total || 0) || 0;
+  const paymentMethod = String(params.payment_method || 'Asistente IA').trim();
+  const shouldSendWhatsapp = params.send_whatsapp !== false;
+
+  if (!phone || !platform) {
+    return {
+      executed: false,
+      answer: `⚠️ Para crear y entregar la cuenta necesito **teléfono válido** y **plataforma** (por ejemplo: *"creale una de Disney a Luisa 573143974813"*).`,
+      buttons: [{ label: '🗂️ Ir a Base de Datos', tab: 'db' }]
+    };
+  }
+
+  let subscriptionType = 'mensual';
+  if (durationMonths === 3) subscriptionType = 'trimestral';
+  else if (durationMonths === 6) subscriptionType = 'semestral';
+  else if (durationMonths === 12) subscriptionType = 'anual';
+
+  const { recordNewSale } = require('../salesRegistryService');
+  const userState = {
+    isRenewal: false,
+    items: [{
+      platform: { name: platform },
+      platformName: platform
+    }],
+    subscriptionType,
+    nombre: clientName,
+    total
+  };
+
+  const results = await recordNewSale(`${phone}@c.us`, userState, paymentMethod, durationMonths);
+  const assigned = Array.isArray(results) ? results[0] : null;
+  const passwordVal = assigned?.contraseña || assigned?.contrasena || assigned?.password || '';
+  const expirationVal = assigned?.vencimiento || assigned?.newExpiration || assigned?.deben || getBogotaDateIso(30 * durationMonths);
+
+  if (!assigned || !assigned.correo || assigned.status === 'failed') {
+    return {
+      executed: false,
+      action: 'create_and_deliver_sale',
+      answer: `❌ No pude asignar un cupo libre de **${platform}** para **${clientName}** (\`${phone}\`). Es posible que no haya stock libre disponible en este momento.`,
+      buttons: [{ label: '📦 Ver Stock Libre', tab: 'analytics' }]
+    };
+  }
+
+  let waSent = false;
+  let waError = '';
+  if (shouldSendWhatsapp) {
+    if (!waClient) {
+      waError = 'Cliente de WhatsApp no inicializado en el servidor';
+    } else {
+      try {
+        const numId = await waClient.getNumberId(phone);
+        if (!numId) {
+          waError = `El número \`${phone}\` no tiene WhatsApp activo`;
+        } else {
+          const pinLine = assigned.pin ? `\n🔐 *PIN:* ${assigned.pin}` : '';
+          const waMsg = `¡Hola ${clientName}! 🎉 Aquí tienes los accesos de tu cuenta de *${platform}*:\n\n` +
+            `📧 *Correo:* ${assigned.correo}\n` +
+            `🔑 *Contraseña:* ${passwordVal || 'Consultar con soporte'}${pinLine}\n` +
+            `📅 *Vencimiento:* ${expirationVal}\n\n` +
+            `Cualquier duda o si necesitas código de inicio de sesión, escríbenos por aquí. ¡Que la disfrutes! ✨`;
+          await waClient.sendMessage(numId._serialized, waMsg);
+          waSent = true;
+        }
+      } catch (e) {
+        waError = e.message;
+      }
+    }
+  }
+
+  logAdminAction({
+    agentEmail,
+    agentName,
+    action: 'AI_ASSISTANT_CREATE_AND_DELIVER_SALE',
+    target: phone,
+    details: {
+      clientName,
+      platform,
+      correo: assigned.correo,
+      rowNumber: assigned.rowNumber,
+      vencimiento: expirationVal,
+      waSent,
+      waError: waError || null
+    }
+  });
+
+  const waStatusLine = shouldSendWhatsapp
+    ? (waSent ? '✅ **WhatsApp:** Credenciales enviadas al cliente' : `⚠️ **WhatsApp no enviado:** ${waError}`)
+    : 'ℹ️ **WhatsApp:** No solicitado (solo registrada en BD)';
+
+  return {
+    executed: true,
+    action: 'create_and_deliver_sale',
+    answer: `✅ **Cuenta creada y asignada exitosamente**\n\n` +
+      `• **Cliente:** ${clientName} (\`${phone}\`)\n` +
+      `• **Plataforma:** **${platform}** (Fila #${assigned.rowNumber || 'N/A'})\n` +
+      `• **Correo:** \`${assigned.correo}\`\n` +
+      `• **Contraseña:** \`${passwordVal || 'N/A'}\`${assigned.pin ? `\n• **PIN:** \`${assigned.pin}\`` : ''}\n` +
+      `• **Vencimiento:** **${expirationVal}**\n` +
+      `• ${waStatusLine}\n` +
+      `• **Autorizado por:** ${agentName}`,
     buttons: [{ label: '🗂️ Ir a Base de Datos', tab: 'db' }]
   };
 }
@@ -1050,6 +1162,8 @@ async function tryExecuteAdminAction({ query, history = [], agentName = 'Asesor'
         return await executeSaveAccountFamilyInfo(params, ctx);
       case 'list_overdue_clients':
         return await executeListOverdueClients(params);
+      case 'create_and_deliver_sale':
+        return await executeCreateAndDeliverSale(params, ctx);
       default:
         return null;
     }
