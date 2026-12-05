@@ -14067,6 +14067,19 @@ async function handleAwaitingPaymentConfirmation(message, userId, isMedia = fals
 
                         await adjustDurationToMatchAmount(stateData, check.amount, userId);
 
+                        if ((!stateData.saldo || Number(stateData.saldo) <= 0) && stateData.isRenewal) {
+                            try {
+                                const { getAvailableCredit } = require('./services/customerCreditsService');
+                                const creditInfo = await getAvailableCredit(stateData.realPhone || userId);
+                                if (creditInfo && creditInfo.totalAvailable > 0 && Number(stateData.total) > 0) {
+                                    stateData.saldo = Math.min(Number(stateData.total), Number(creditInfo.totalAvailable));
+                                    console.log(`[AUTO-VALIDATE] 🎁 Saldo a favor recuperado como respaldo para ${userId}: ${stateData.saldo}`);
+                                }
+                            } catch (credErr) {
+                                console.warn('[AUTO-VALIDATE] Advertencia consultando saldo a favor de respaldo:', credErr.message);
+                            }
+                        }
+
                         const expectedTotal = Math.max(0, (stateData.total || 0) - (stateData.saldo || 0));
                         if (expectedTotal <= 0 && (!isAutoValidate || currentAmount <= 0)) {
                             console.warn(`[AUTO-VALIDATE] ⚠️ No se pudo determinar el precio esperado (expectedTotal=${expectedTotal}) para ${userId}. Escalando a revisión manual.`);
