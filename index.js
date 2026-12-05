@@ -5822,7 +5822,7 @@ client.on('message_create', async (msg) => {
                 }
             }
             setTimeout(() => {
-                exec('pm2 restart whatbot', (err) => {
+                exec('pm2 restart sheerit-api whatbot', (err) => {
                     if (err) console.error('[RESTART fromMe] Error:', err);
                 });
             }, 1000);
