@@ -248,7 +248,7 @@ async function callOpenAIFallback(prompt, systemInstruction, isJson, mediaData) 
       "Authorization": `Bearer ${apiKey}`
     },
     body: JSON.stringify(payload),
-    signal: AbortSignal.timeout(15000)
+    signal: AbortSignal.timeout(25000)
   });
 
   if (!response.ok) {
@@ -306,7 +306,7 @@ async function callDeepSeekFallback(prompt, systemInstruction, isJson, mediaData
       "Authorization": `Bearer ${apiKey}`
     },
     body: JSON.stringify(payload),
-    signal: AbortSignal.timeout(20000)
+    signal: AbortSignal.timeout(30000)
   });
 
   if (!response.ok) {
@@ -563,8 +563,8 @@ async function callGemini(prompt, systemInstruction = "Eres un asistente de sopo
 
       try {
         const API_URL = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent`;
-        // Timeout adaptativo: 12s para imágenes/OCR multimodal, 10s para texto
-        const geminiTimeoutMs = mediaData ? 12000 : 10000;
+        // Timeout adaptativo: 25s para imágenes/OCR multimodal, 20s para texto
+        const geminiTimeoutMs = mediaData ? 25000 : 20000;
         const response = await fetch(`${API_URL}?key=${activeKey}`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },

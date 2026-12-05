@@ -416,13 +416,17 @@ async function processAdminAssistantQuery({ query, activeTab = 'home', agentName
 
     const { recentAudit, twoFaSummary, stockOverrides, renewalsSummary, emailVaultSummary, scheduleSummary, adminDocs } = await getLiveAdminContext({ query, agentName, agentEmail, isAuthenticatedTeam, history });
 
+    const safeAdminDocs = String(adminDocs || '').length > 42000
+        ? `${String(adminDocs).slice(0, 42000)}\n...[Wiki resumida para CLI]`
+        : adminDocs;
+
     const systemPrompt = `Eres el Asistente Ejecutivo de Inteligencia Artificial del Panel Administrativo de Sheerit.
 Tu objetivo es responder con precisión milimétrica a las consultas de los administradores y asesores de la plataforma.
 
 Tienes acceso en tiempo real a los siguientes datos del sistema:
 
 --- 📚 CONOCIMIENTO ADMINISTRATIVO & PROTOCOLOS ---
-${adminDocs}
+${safeAdminDocs}
 
 --- 🔍 REGISTRO DE AUDITORÍA RECIENTE (QUIÉN HIZO QUÉ Y CUÁNDO) ---
 ${recentAudit}
@@ -465,14 +469,14 @@ REGLAS DE RESPUESTA:
 7. Tienes capacidad real de EJECUCIÓN DIRECTA sobre TODOS los módulos del panel cuando el equipo te lo pide: (a) Contabilidad y Renovaciones maestras (guardar en account_renewals, caja y Excel), (b) Labores/Tareas (crear, asignar a asesores, listar pendientes y completar), (c) Flujo de Caja (registrar ingresos/gastos manuales), (d) Base de Datos de clientes (consultar servicios/claves, cambiar vencimientos, editar campos/contraseñas y cortar servicios dejando casilla virgen), (e) Stock y Disponibilidad en tiempo real, (f) Dispositivos IA de Claude/GPT (consultar sesiones y resetear a 0/3), (g) Bóveda Cifrada de Correos AES-256 (consultar y guardar claves), (h) Recordatorios automáticos de WhatsApp, (i) Campaña Win-Back (estado, pausar, reanudar, ajustar ritmo/plantilla), (j) Bots SaaS /mi-bot (estado de Kromex y resolver tickets), y (k) Envío de WhatsApp a clientes (quejas recientes, cuentas afectadas o números puntuales con vista previa y confirmación obligatoria "sí, enviar").`;
 
     try {
-        const { callGemini } = require('./aiService');
+        const { callPanelCliWithFallback } = require('./services/adminAssistantActions');
         const historyContext = Array.isArray(history) && history.length > 0
             ? 'Historial reciente de la conversación:\n' +
               history.slice(-6).map(m => `${(m.role === 'user' || m.sender === 'user') ? 'Asesor' : 'Asistente'}: ${String(m.text || m.content || '').trim()}`).join('\n') +
               '\n\n'
             : '';
         const prompt = `${historyContext}Pregunta actual del Asesor: "${query}"\n\nResponde ahora de forma directa y ejecutiva con base en la información suministrada:`;
-        const responseText = await callGemini(prompt, systemPrompt, false);
+        const responseText = await callPanelCliWithFallback(prompt, systemPrompt, { expectJson: false, timeoutMs: 60000 });
 
         if (responseText && responseText.trim()) {
             // Determine relevant interactive buttons based on query context

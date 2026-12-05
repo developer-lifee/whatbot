@@ -60,13 +60,52 @@ function parseJsonSafe(raw) {
   }
 }
 
+/**
+ * Invoca Antigravity CLI (callAgyCli) como motor principal del Asistente del Panel,
+ * con protección de tamaño para argv y fallback automático a Gemini HTTP.
+ */
+async function callPanelCliWithFallback(prompt, systemInstruction, { expectJson = false, timeoutMs = 45000 } = {}) {
+  const { callAgyCli, extractJsonFromAgyOutput } = require('../cliAgentService');
+  const { callGemini } = require('../aiService');
+  const totalLen = String(prompt || '').length + String(systemInstruction || '').length;
+
+  if (totalLen < 85000) {
+    try {
+      const cliRaw = await callAgyCli(prompt, systemInstruction, null, { timeoutMs });
+      if (cliRaw && cliRaw.trim()) {
+        if (expectJson) {
+          const parsed = extractJsonFromAgyOutput(cliRaw) || parseJsonSafe(cliRaw);
+          if (parsed) return parsed;
+        } else {
+          try {
+            const outer = JSON.parse(cliRaw);
+            if (outer && typeof outer.response === 'string' && outer.response.trim()) {
+              return outer.response.trim();
+            }
+          } catch (_) {}
+          return cliRaw.trim();
+        }
+      }
+    } catch (cliErr) {
+      console.warn('[AdminAssistant] callAgyCli falló, usando fallback a Gemini:', cliErr.message);
+    }
+  } else {
+    console.warn(`[AdminAssistant] Prompt excede límite seguro para CLI (${totalLen} chars), usando fallback a Gemini.`);
+  }
+
+  const raw = await callGemini(prompt, systemInstruction, expectJson);
+  if (expectJson) {
+    return parseJsonSafe(raw);
+  }
+  return raw;
+}
+
 function looksLikeActionIntent(query) {
   const text = String(query || '').trim();
   return text.length >= 3;
 }
 
 async function classifyAdminAction({ query, history = [], agentName = 'Asesor' }) {
-  const { callGemini } = require('../aiService');
   const todayIso = getBogotaDateIso(0);
   const recentHistory = (Array.isArray(history) ? history : [])
     .slice(-4)
@@ -84,13 +123,14 @@ REGLAS CLAVE:
 
 ACCIONES DISPONIBLES:
 
-1. "record_account_renewal": Registrar renovación/compra O actualizar el vencimiento de una cuenta maestra/proveedor (ej. "renové la de sparrow por 86900", "pagué alzap1479 de netflix 45000 con nequi", "actualiza la cuenta de apple de jacksparrow de un mes para adelante", "súmale un mes a la cuenta matriz de sparrow").
+1. "record_account_renewal": Registrar renovación/compra O actualizar el vencimiento de una o varias cuentas maestras/proveedor (ej. "renové la de sparrow por 86900", "pagué alzap1479 de netflix 45000 con nequi", "pagué netflix con 9368 la de correo1@gmail.com correo2@gmail.com", "actualiza la cuenta de apple de jacksparrow de un mes para adelante").
    params: {
      "account_query": "texto o correo clave de la cuenta (ej. sparrow, jacksparrow, alzap1479@gmail.com)",
+     "account_queries": ["opcional array de correos o cuentas si el usuario mencionó 2 o más cuentas en el mismo mensaje"],
      "platform": "opcional (NETFLIX, SPOTIFY, DISNEY, APPLE, APPLE ONE, CLAUDE, GPT, etc.)",
-     "amount_paid": número en COP (0 si no mencionó monto y solo pidió actualizar vencimiento),
+     "amount_paid": número en COP (0 si no mencionó monto),
      "provider": "opcional (Directo, Net, Proveedor, etc.)",
-     "payment_method": "opcional (Nequi, Bancolombia, Nu, Tarjeta, etc.)",
+     "payment_method": "opcional (Nequi, Bancolombia, Nu, Tarjeta, Credito Facil Codensa, etc.)",
      "duration_days": número opcional (default 30; si dice "1 mes" = 30, "3 meses" = 90),
      "expiration_date": "opcional YYYY-MM-DD si la indicó explícitamente",
      "notes": "opcional"
@@ -175,18 +215,83 @@ ACCIONES DISPONIBLES:
     params: { "email_query": "correo o alias de la bandeja (ej. sheeritdediagama, alzap1479@gmail.com)", "platform": "opcional (claude, netflix, disney, gpt, apple, etc.)", "limit": número opcional (default 6) }
 
 15. "save_account_family_info": Guardar o actualizar el enlace de invitación familiar (Spotify/YouTube/Apple/Gemini) y/o la dirección de una cuenta matriz (ej. "guarda el enlace https://spotify.com/... de sheerit6@gmail.com", "guarda la dirección Cl. 85... en celulardiagama").
-    params: { "account_email": "correo de la cuenta matriz", "platform": "opcional (ej. SPOTIFY)", "invite_link": "opcional URL de invitación", "family_address": "opcional dirección familiar" }`;
+    params: { "account_email": "correo de la cuenta matriz", "platform": "opcional (ej. SPOTIFY)", "invite_link": "opcional URL de invitación", "family_address": "opcional dirección familiar" }
+
+16. "list_overdue_clients": Listar clientes vencidos, en mora o pendientes de corte en Base de Datos (ej. "qn hay pa cortar?", "quién hay para cortar", "cuáles de apple one están vencidas?", "clientes vencidos hoy", "quién está vencido de netflix"). NUNCA uses client_slot_operation para preguntas generales de quién está vencido o para cortar.
+    params: { "platform": "opcional (ej. APPLE ONE, NETFLIX, SPOTIFY, GPT — vacío para todas)", "days_overdue_min": número opcional (default 0 para incluir vencidos hoy y días anteriores; usa 3 si piden explícitamente >3 días o corte estricto), "limit": número opcional (default 35) }`;
 
   const prompt = `${recentHistory ? `Historial reciente:\n${recentHistory}\n\n` : ''}Mensaje actual de ${agentName}: "${query}"\n\nDevuelve únicamente el JSON:`;
-  const raw = await callGemini(prompt, systemPrompt, true);
-  return parseJsonSafe(raw);
+  return await callPanelCliWithFallback(prompt, systemPrompt, { expectJson: true, timeoutMs: 45000 });
 }
 
-async function executeRecordAccountRenewal(params, { agentName, agentEmail }) {
+async function resolveDefaultPlatformCost(email, platform) {
+  try {
+    if (email) {
+      const [histRows] = await pool.query(
+        `SELECT amount_paid FROM account_renewals WHERE LOWER(account_email) = LOWER(?) AND amount_paid > 0 ORDER BY id DESC LIMIT 1`,
+        [email]
+      );
+      if (histRows.length > 0 && Number(histRows[0].amount_paid) > 0) {
+        return Number(histRows[0].amount_paid);
+      }
+      const [costByEmail] = await pool.query(
+        `SELECT total_cost FROM streaming_costs WHERE LOWER(email) = LOWER(?) AND total_cost > 0 ORDER BY id DESC LIMIT 1`,
+        [email]
+      );
+      if (costByEmail.length > 0 && Number(costByEmail[0].total_cost) > 0) {
+        return Number(costByEmail[0].total_cost);
+      }
+    }
+    if (platform) {
+      const [costByPlatform] = await pool.query(
+        `SELECT total_cost FROM streaming_costs WHERE UPPER(TRIM(platform)) = UPPER(TRIM(?)) AND total_cost > 0 ORDER BY id DESC LIMIT 1`,
+        [platform]
+      );
+      if (costByPlatform.length > 0 && Number(costByPlatform[0].total_cost) > 0) {
+        return Number(costByPlatform[0].total_cost);
+      }
+    }
+  } catch (_) {}
+  return 0;
+}
+
+async function executeRecordAccountRenewal(params, ctx) {
+  const { agentName, agentEmail } = ctx;
   const { recordAccountRenewal } = require('../accountingService');
   const accountQuery = String(params.account_query || '').trim();
+
+  // Soportar múltiples correos/cuentas en un solo mensaje
+  let accountList = [];
+  if (Array.isArray(params.account_queries) && params.account_queries.length > 0) {
+    accountList = params.account_queries.map(q => String(q || '').trim()).filter(Boolean);
+  } else {
+    const emailMatches = accountQuery.match(/[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/gi) || [];
+    if (emailMatches.length >= 2) {
+      accountList = [...new Set(emailMatches.map(e => e.trim()))];
+    }
+  }
+
+  if (accountList.length > 1) {
+    const results = [];
+    for (const singleQuery of accountList) {
+      const res = await executeRecordAccountRenewal({ ...params, account_query: singleQuery, account_queries: undefined }, ctx);
+      results.push({ query: singleQuery, res });
+    }
+    const succeeded = results.filter(r => r.res && r.res.executed);
+    const lines = results.map(r => {
+      if (r.res && r.res.executed && r.res.summaryLine) return `✅ ${r.res.summaryLine}`;
+      return `⚠️ \`${r.query}\`: ${(r.res?.answer || 'No se pudo procesar').split('\n')[0]}`;
+    });
+    return {
+      executed: succeeded.length > 0,
+      action: 'record_account_renewal',
+      answer: `📋 **Resultado de renovaciones (${succeeded.length}/${results.length} registradas)**\n\n${lines.join('\n')}\n\n• **Registrado por:** ${agentName}`,
+      buttons: [{ label: '📊 Ver en Contabilidad & Renovaciones', tab: 'accounting' }]
+    };
+  }
+
   const platformFilter = String(params.platform || '').trim().toUpperCase();
-  const amountPaid = Number(params.amount_paid || 0);
+  let amountPaid = Number(params.amount_paid || 0);
 
   if (!accountQuery) {
     return {
@@ -303,6 +408,14 @@ async function executeRecordAccountRenewal(params, { agentName, agentEmail }) {
   }
 
   const target = candidates[0];
+  let inferredCostNote = '';
+  if (amountPaid <= 0) {
+    const inferredAmount = await resolveDefaultPlatformCost(target.email, target.platform);
+    if (inferredAmount > 0) {
+      amountPaid = inferredAmount;
+      inferredCostNote = ' *(costo base inferido del historial/catálogo)*';
+    }
+  }
   const todayIso = getBogotaDateIso(0);
   const durationDays = Number(params.duration_days) > 0 ? Number(params.duration_days) : 30;
   const expirationDate = /^\d{4}-\d{2}-\d{2}$/.test(String(params.expiration_date || ''))
@@ -360,14 +473,69 @@ async function executeRecordAccountRenewal(params, { agentName, agentEmail }) {
   return {
     executed: true,
     action: 'record_account_renewal',
+    summaryLine: `\`${target.email}\` (**${target.platform}**) — **$${amountPaid.toLocaleString('es-CO')} COP**${inferredCostNote} · vence **${expirationDate}**${result?.deduplicated ? ' *(ya existía reciente)*' : ''}`,
     answer: `✅ **Renovación maestra registrada exitosamente**\n\n` +
       `• **Cuenta:** \`${target.email}\`\n` +
       `• **Plataforma:** **${target.platform}**\n` +
-      `• **Monto registrado:** **$${amountPaid.toLocaleString('es-CO')} COP** *(descontado en Flujo de Caja)*\n` +
+      `• **Monto registrado:** **$${amountPaid.toLocaleString('es-CO')} COP** *(descontado en Flujo de Caja)*${inferredCostNote}\n` +
       `• **Fecha renovación:** ${todayIso}\n` +
       `• **Nuevo vencimiento matriz:** **${expirationDate}** *(sincronizado con MariaDB y Excel)*\n` +
       `• **Registrado por:** ${agentName}${dupNote}`,
     buttons: [{ label: '📊 Ver en Contabilidad & Renovaciones', tab: 'accounting' }]
+  };
+}
+
+async function executeListOverdueClients(params) {
+  const todayIso = getBogotaDateIso(0);
+  const platformFilter = String(params.platform || '').trim().toUpperCase();
+  const daysMin = Math.max(0, Number(params.days_overdue_min || 0));
+  const limit = Math.min(60, Math.max(5, Number(params.limit || 35)));
+
+  const sql = `SELECT slot_row_num, streaming, correo, nombre, apellido, numero, whatsapp, deben
+    FROM inventory_slots
+    WHERE nombre IS NOT NULL AND TRIM(nombre) != ''
+      AND deben IS NOT NULL AND TRIM(deben) != ''
+      AND deben REGEXP '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
+      AND deben <= ?
+      ${platformFilter ? 'AND UPPER(streaming) LIKE ?' : ''}
+    ORDER BY deben ASC, slot_row_num ASC
+    LIMIT 200`;
+  const sqlParams = platformFilter ? [todayIso, `%${platformFilter}%`] : [todayIso];
+  const [rows] = await pool.query(sql, sqlParams);
+
+  const todayMs = new Date(`${todayIso}T12:00:00Z`).getTime();
+  const matched = rows
+    .map(row => {
+      const dueMs = new Date(`${row.deben}T12:00:00Z`).getTime();
+      const daysOverdue = Math.floor((todayMs - dueMs) / 86400000);
+      return { ...row, daysOverdue };
+    })
+    .filter(r => r.daysOverdue >= daysMin);
+
+  if (matched.length === 0) {
+    return {
+      executed: true,
+      action: 'list_overdue_clients',
+      answer: `✅ No hay clientes vencidos${platformFilter ? ` en **${platformFilter}**` : ''} con fecha de corte \`<= ${todayIso}\`${daysMin > 0 ? ` (mínimo ${daysMin} día(s) de mora)` : ''}.`,
+      buttons: [{ label: '🗂️ Ir a Base de Datos', tab: 'db' }]
+    };
+  }
+
+  const lines = matched.slice(0, limit).map(r => {
+    const icon = r.daysOverdue >= 3
+      ? `🔴 Corte (${r.daysOverdue}d)`
+      : (r.daysOverdue >= 1 ? `🟠 Mora (${r.daysOverdue}d)` : '🟡 Vence hoy');
+    const fullName = `${r.nombre || ''} ${r.apellido || ''}`.trim() || r.whatsapp || 'Sin nombre';
+    const phone = r.numero || 'Sin teléfono';
+    return `• ${icon} | **${r.streaming}** — **${fullName}** (\`${phone}\`) · Cuenta: \`${r.correo || 'N/A'}\` · Fila #${r.slot_row_num} · Deben: \`${r.deben}\``;
+  });
+
+  const extraNote = matched.length > limit ? `\n\n*(Mostrando ${limit} de ${matched.length} registros vencidos).*` : '';
+  return {
+    executed: true,
+    action: 'list_overdue_clients',
+    answer: `⏰ **Clientes vencidos / pendientes de corte${platformFilter ? ` (${platformFilter})` : ''} (${matched.length})**\n*Corte calculado a hoy \`${todayIso}\`*\n\n${lines.join('\n')}${extraNote}`,
+    buttons: [{ label: '🗂️ Ir a Base de Datos', tab: 'db' }]
   };
 }
 
@@ -880,6 +1048,8 @@ async function tryExecuteAdminAction({ query, history = [], agentName = 'Asesor'
         return await executeCheckEmailInbox(params, ctx);
       case 'save_account_family_info':
         return await executeSaveAccountFamilyInfo(params, ctx);
+      case 'list_overdue_clients':
+        return await executeListOverdueClients(params);
       default:
         return null;
     }
@@ -896,5 +1066,6 @@ async function tryExecuteAdminAction({ query, history = [], agentName = 'Asesor'
 
 module.exports = {
   tryExecuteAdminAction,
-  looksLikeActionIntent
+  looksLikeActionIntent,
+  callPanelCliWithFallback
 };
