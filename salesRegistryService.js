@@ -1130,7 +1130,7 @@ async function recordNewSale(userId, userState, paymentMethod, overrideMonths = 
                     allRows[slot.index - 2].Columna4 = nextPaymentDate;
                 }
 
-                if (isManualDelivery) {
+                if (isManualDelivery && !userState.isAdminDirectSale) {
                     console.log(`[Sales Registry] ✅ Cupo reservado automáticamente en fila ${slot.index} (${slot.rowData.correo || slot.rowData.Correo || 'sin correo'}) para activación manual de ${platformName}.`);
                     results.push({
                         name: slot.rowData.Streaming || platformName,
@@ -1147,6 +1147,8 @@ async function recordNewSale(userId, userState, paymentMethod, overrideMonths = 
                         status: 'success', 
                         rowNumber: slot.index, 
                         type: 'new_sale',
+                        reservedInExcel: true,
+                        manualActivationRequired: isManualDelivery,
                         correo: slot.rowData.correo || slot.rowData.Correo || "",
                         contraseña: slot.rowData.contraseña || slot.rowData.Contraseña || slot.rowData.password || "",
                         pin: slot.rowData["pin perfil"] || slot.rowData.pin || "",
@@ -1212,11 +1214,7 @@ async function recordNewSale(userId, userState, paymentMethod, overrideMonths = 
                 }
             } else {
                 console.log(`[Sales Registry] NO se encontró cupo disponible para ${platformName}.`);
-                if (isManualDelivery) {
-                    results.push({ name: platformName, status: 'manual_invitation_required', reservedInExcel: false });
-                } else {
-                    results.push({ name: platformName, status: 'no_slots_found' });
-                }
+                results.push({ name: platformName, status: 'no_slots_found', reservedInExcel: false, manualDelivery: isManualDelivery });
             }
         }
         return results;

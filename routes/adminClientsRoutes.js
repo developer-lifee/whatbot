@@ -2137,6 +2137,7 @@ app.post('/api/admin/sales/create', async (req, res) => {
         if (duration === '12') subscriptionType = 'anual';
 
         const userState = {
+            isAdminDirectSale: true,
             isRenewal: !!isRenewal,
             items: items.map(it => ({
                 platform: { name: it.platformName },
