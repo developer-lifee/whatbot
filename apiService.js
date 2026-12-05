@@ -1206,6 +1206,21 @@ async function drainGraphBackgroundQueue() {
   }
 }
 
+let pendingExcelCacheData = null;
+let excelCacheFlushTimer = null;
+
+function scheduleExcelCacheFlush() {
+  if (excelCacheFlushTimer) clearTimeout(excelCacheFlushTimer);
+  excelCacheFlushTimer = setTimeout(() => {
+    excelCacheFlushTimer = null;
+    if (!Array.isArray(pendingExcelCacheData)) return;
+    const localCachePath = path.join(__dirname, 'excel_cache.json');
+    fs.promises.writeFile(localCachePath, JSON.stringify(pendingExcelCacheData)).catch(err => {
+      console.error('[API Service] Error guardando excel_cache.json async (bg):', err.message);
+    });
+  }, 300);
+}
+
 async function updateExcelData(rowNumber, updates, options = {}) {
   try {
     if (updates && typeof updates === 'object') {
@@ -1223,22 +1238,23 @@ async function updateExcelData(rowNumber, updates, options = {}) {
     }
 
     // Modo rápido por defecto cuando MariaDB está activo (salvo que se pida { syncGraphNow: true }):
-    // actualiza MariaDB + caché local de inmediato (<30ms) y sincroniza Excel Online en cola secuencial en segundo plano.
+    // actualiza MariaDB + caché local en memoria (<30ms), vuelca a disco con debounce async y encola Excel Online.
     const useBackgroundSync = Boolean(options?.backgroundGraphSync || (USE_MARIADB_INVENTORY && !options?.syncGraphNow));
     if (useBackgroundSync) {
       try {
         const localCachePath = path.join(__dirname, 'excel_cache.json');
-        if (fs.existsSync(localCachePath)) {
-          const cachedList = JSON.parse(fs.readFileSync(localCachePath, 'utf8'));
-          if (Array.isArray(cachedList)) {
-            const rowIndex = cachedList.findIndex(r => r && (r.rowNumber === rowNumber || r._rowNumber === rowNumber));
-            if (rowIndex !== -1) {
-              cachedList[rowIndex] = { ...cachedList[rowIndex], ...updates };
-            } else if (rowNumber >= 2 && (rowNumber - 2) < cachedList.length) {
-              cachedList[rowNumber - 2] = { ...cachedList[rowNumber - 2], ...updates };
-            }
-            fs.writeFileSync(localCachePath, JSON.stringify(cachedList, null, 2));
+        if (pendingExcelCacheData === null && fs.existsSync(localCachePath)) {
+          const parsed = JSON.parse(fs.readFileSync(localCachePath, 'utf8'));
+          if (Array.isArray(parsed)) pendingExcelCacheData = parsed;
+        }
+        if (Array.isArray(pendingExcelCacheData)) {
+          const rowIndex = pendingExcelCacheData.findIndex(r => r && (r.rowNumber === rowNumber || r._rowNumber === rowNumber));
+          if (rowIndex !== -1) {
+            pendingExcelCacheData[rowIndex] = { ...pendingExcelCacheData[rowIndex], ...updates };
+          } else if (rowNumber >= 2 && (rowNumber - 2) < pendingExcelCacheData.length) {
+            pendingExcelCacheData[rowNumber - 2] = { ...pendingExcelCacheData[rowNumber - 2], ...updates };
           }
+          scheduleExcelCacheFlush();
         }
       } catch (cacheErr) {
         console.error(`[API Service] Error actualizando excel_cache.json local (bg):`, cacheErr.message);

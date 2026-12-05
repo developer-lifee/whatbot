@@ -1548,7 +1548,7 @@ app.post('/api/admin/client/update-fields', express.json(), async (req, res) => 
         }
 
         console.log(`[Admin API] Editando fila ${targetRow}:`, Object.keys(updates).join(', '));
-        const result = await updateExcelData(targetRow, updates);
+        const result = await updateExcelData(targetRow, updates, { backgroundGraphSync: true });
 
         let extraUpdatedRows = 0;
         const accountEmailToMatch = (originalCorreo || updates.correo || (matchedRowObj && (matchedRowObj.correo || matchedRowObj.Correo)) || '').toString().toLowerCase().trim();
@@ -1580,15 +1580,21 @@ app.post('/api/admin/client/update-fields', express.json(), async (req, res) => 
             const siblingPayload = {};
             if (shouldPropagatePassword) siblingPayload['contraseña'] = updates['contraseña'];
             if (shouldPropagateEmail) siblingPayload.correo = String(updates.correo).trim();
+            const siblingRowsToUpdate = [];
             for (const row of allRows) {
                 const rNum = row._rowNumber || (allRows.indexOf(row) + 2);
                 if (rNum === targetRow) continue;
                 const rEmail = (row.correo || row.Correo || '').toString().toLowerCase().trim();
                 const rStream = (row.Streaming || row.Plataforma || '').toString().toLowerCase().trim();
                 if (rEmail === accountEmailToMatch && isSamePasswordFamily(targetStreamingNorm, rStream)) {
-                    await updateExcelData(rNum, siblingPayload);
-                    extraUpdatedRows++;
+                    siblingRowsToUpdate.push(rNum);
                 }
+            }
+            if (siblingRowsToUpdate.length > 0) {
+                await Promise.all(
+                    siblingRowsToUpdate.map(rNum => updateExcelData(rNum, siblingPayload, { backgroundGraphSync: true }))
+                );
+                extraUpdatedRows = siblingRowsToUpdate.length;
             }
         }
 
@@ -1604,12 +1610,12 @@ app.post('/api/admin/client/update-fields', express.json(), async (req, res) => 
         const effStreaming = updates.Streaming || matchedRowObj?.Streaming || '';
         const effCorreo = updates.correo || matchedRowObj?.correo || '';
         const effPhone = updates.numero || phone || matchedRowObj?.numero || '';
-        await recordActivityLog({
+        recordActivityLog({
             ...actor,
             actionType: 'CLIENT_UPDATE_FIELDS',
             description: `Editó fila #${targetRow} (${effStreaming}${effCorreo ? ` / ${effCorreo}` : ''}${effPhone ? ` / ${effPhone}` : ''}): ${diffSummary}${extraUpdatedRows > 0 ? ` (+${extraUpdatedRows} cupos de contraseña)` : ''}`,
             metadata: { rowNumber: targetRow, phone: effPhone, streaming: effStreaming, correo: effCorreo, diffs, extraUpdatedRows }
-        });
+        }).catch(() => {});
 
         const propagatedLabel = shouldPropagateEmail && shouldPropagatePassword
             ? 'correo y contraseña aplicados'
@@ -2125,6 +2131,7 @@ app.post('/api/admin/sales/create', async (req, res) => {
         if (duration === '12') subscriptionType = 'anual';
 
         const userState = {
+            isAdminPanelSale: true,
             isRenewal: !!isRenewal,
             items: items.map(it => ({
                 platform: { name: it.platformName },
@@ -2149,6 +2156,15 @@ app.post('/api/admin/sales/create', async (req, res) => {
 
         const phoneId = phone.includes('@') ? phone : `${phone}@c.us`;
         const results = await recordNewSale(phoneId, userState, paymentMethod || "Web Admin", parseInt(duration) || null);
+        const failedItems = (results || []).filter(r => r && r.status !== 'success');
+        const succeededItems = (results || []).filter(r => r && r.status === 'success');
+
+        if (succeededItems.length === 0) {
+            if (lockKey) recentDirectSalesLock.delete(lockKey);
+            const reasonMsg = failedItems.map(f => `${f.name || 'Servicio'}: ${f.reason || f.status}`).join(' | ') || 'No se pudo asignar ningún cupo libre en Base de Datos.';
+            return res.status(400).json({ success: false, message: reasonMsg, results });
+        }
+
         recentDirectSalesLock.set(lockKey, { inFlight: false, ts: Date.now(), results });
 
         const actor = extractActor(req);
@@ -2160,7 +2176,7 @@ app.post('/api/admin/sales/create', async (req, res) => {
             metadata: { phone, name, items: platList, duration, total, isRenewal: !!isRenewal, paymentMethod: paymentMethod || 'Web Admin' }
         });
 
-        res.json({ success: true, results });
+        res.json({ success: true, partialFailure: failedItems.length > 0, failedItems, results });
     } catch (e) {
         if (lockKey) recentDirectSalesLock.delete(lockKey);
         res.status(500).json({ error: e.message });

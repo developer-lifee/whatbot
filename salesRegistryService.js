@@ -1029,10 +1029,11 @@ async function recordNewSale(userId, userState, paymentMethod, overrideMonths = 
             }
 
             // 3. CASO VENTA NUEVA: Buscar cupo
-            // Verificar disponibilidad manual o por stock
+            // Verificar disponibilidad manual o por stock (las ventas directas desde el Panel Admin omiten pausas públicas)
+            const isAdminPanelSale = Boolean(userState && userState.isAdminPanelSale);
             const { getPlatformAvailability } = require('./availabilityService');
             const availability = await getPlatformAvailability(platformName);
-            if (!availability.immediate && availability.available === false) {
+            if (!isAdminPanelSale && !availability.immediate && availability.available === false) {
                 console.log(`[Sales Registry] ${platformName} sin stock disponible (${availability.reason}). Saltando registro automático.`);
                 results.push({ name: platformName, status: 'out_of_stock', reason: availability.reason });
                 continue;
@@ -1043,7 +1044,7 @@ async function recordNewSale(userId, userState, paymentMethod, overrideMonths = 
             const isManualDelivery = isFamilyPlan || (!availability.immediate && availability.available !== false);
 
             const preferredEmail = item.preferredEmail || item.correo || null;
-            const slot = findAvailableSlot(platformName, allRows, preferredEmail, { allowManualImmediate: isManualDelivery });
+            const slot = findAvailableSlot(platformName, allRows, preferredEmail, { allowManualImmediate: isManualDelivery || isAdminPanelSale });
 
             if (slot) {
                 let fixedDayNew = null;
