@@ -6737,9 +6737,12 @@ async function processAccountVerificationCode(message, userId, targetAccount, re
                         message: latest.code ? `Código encontrado: ${latest.code}` : (deliveredLink ? 'Enlace de acceso encontrado' : 'Código o enlace encontrado')
                     };
                 } else {
+                    const isHboMaxService = (nameLower.includes('hbo') || nameLower.includes('max')) && !isClaude;
                     const notFoundText = isFailureReport
                         ? `Vi que el código anterior no te funcionó y aún no aparece un código nuevo en el correo de *${streamingName}* (${accountEmail}).\n\nPor favor selecciona en tu pantalla *'Enviar código al correo'* o *'Reenviar código'* y vuelve a escribirme aquí en unos segundos. También he notificado a un asesor por si requieres asistencia directa.`
-                        : `No encontré códigos recientes en ${accountEmail} para ${streamingName}. Por favor, asegúrate de presionar 'Enviar código' en tu pantalla y vuelve a intentarlo.`;
+                        : (isHboMaxService
+                            ? `No encontré códigos recientes en ${accountEmail} para ${streamingName}. Si te aparece la pantalla de verificación, primero selecciona *"Estoy en casa"* o *"Estoy de viaje"* para que te pida el código, y vuelve a escribirme apenas te aparezca la casilla del código.`
+                            : `No encontré códigos recientes en ${accountEmail} para ${streamingName}. Por favor, asegúrate de presionar 'Enviar código' en tu pantalla y vuelve a intentarlo.`);
                     
                     // Si la solicitud provino de la web, no spamear por WhatsApp (la interfaz web ya recibe el resultado estructurado)
                     if (!message.isWebRequest) {
@@ -11828,6 +11831,23 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
                 ].some(kw => ocrSummaryLower.includes(kw)) && !ocrSummaryLower.includes('ingresa el código') && !ocrSummaryLower.includes('ingresa el codigo') && !ocrSummaryLower.includes('enviamos un código') && !ocrSummaryLower.includes('enviamos un codigo');
                 const is2fa = detection.metadata && detection.metadata.is2faScreen && !isPasswordErrorInOcr;
                 const platform = detection.detectedPlatform;
+                const isHboMaxPlatform = platform && (platform.toLowerCase().includes('hbo') || platform.toLowerCase().includes('max')) && !platform.toLowerCase().includes('claude');
+                const isHboHouseholdPrompt = isHboMaxPlatform && [
+                    'estoy en casa', 'estoy de viaje', 'pertenece a otra persona',
+                    'desde dónde estás intentando', 'desde donde estas intentando'
+                ].some(kw => ocrSummaryLower.includes(kw)) && !ocrSummaryLower.includes('ingresa el código') && !ocrSummaryLower.includes('ingresa el codigo');
+
+                if (isHboHouseholdPrompt) {
+                    console.log(`[HBO Hogar/Viaje] Detectada pantalla de ubicación en ${platform} para @${userId}. Enviando guía paso a paso.`);
+                    await message.reply(
+                        `🤖 ¡Hola! Esa pantalla es una verificación de ubicación de *HBO Max*.\n\n` +
+                        `Para solucionarlo, sigue estos pasos en tu televisor:\n` +
+                        `1️⃣ Selecciona *"Estoy en casa"* (si es tu TV principal) o *"Estoy de viaje"*.\n` +
+                        `2️⃣ En la siguiente pantalla, HBO Max te pedirá un *código de verificación*.\n` +
+                        `3️⃣ Apenas te aparezca esa pantalla pidiendo el código, escríbeme aquí *"ya pedí el código"* (o envíame la foto) y te lo envío de inmediato. 🚀`
+                    );
+                    return;
+                }
 
                 if (is2fa && platform) {
                     console.log(`[2FA Screen Interceptor] Detectado pantallazo de 2FA para la plataforma: ${platform}`);
