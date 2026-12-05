@@ -1642,26 +1642,67 @@ app.post('/api/admin/client/cut-service', express.json(), async (req, res) => {
 
         const { updateExcelData, fetchRawData, getTodayInBogota, getJsDateFromExcel, getPlatformKnowledge } = require('../apiService');
         const { resetDeviceUsage } = require('../deviceLimitService');
-        let targetRow = parseInt(rowNumber);
+        let targetRow = parseInt(rowNumber, 10);
 
         let targetData = null;
-        const allRows = await fetchRawData();
-        if (targetRow && !isNaN(targetRow)) {
-            targetData = allRows[targetRow - 2];
+        if (targetRow && !isNaN(targetRow) && pool) {
+            try {
+                const [slotRows] = await pool.query(
+                    'SELECT * FROM inventory_slots WHERE slot_row_num = ? LIMIT 1',
+                    [targetRow]
+                );
+                if (slotRows && slotRows.length > 0) {
+                    const s = slotRows[0];
+                    targetData = {
+                        _rowNumber: s.slot_row_num,
+                        rowNumber: s.slot_row_num,
+                        Streaming: s.streaming || '',
+                        Plataforma: s.streaming || '',
+                        Nombre: s.nombre || '',
+                        Apellido: s.apellido || '',
+                        apellido: s.apellido || '',
+                        whatsapp: s.whatsapp || '',
+                        numero: s.numero || '',
+                        Numero: s.numero || '',
+                        correo: s.correo || '',
+                        Correo: s.correo || '',
+                        contraseña: s.contrasena || '',
+                        vencimiento: s.vencimiento || '',
+                        'metodo de pago': s.metodo_pago || '',
+                        'customer mail': s.customer_mail || '',
+                        customer_mail: s.customer_mail || '',
+                        operador: s.operador || '',
+                        'pin perfil': s.pin_perfil || '',
+                        pin_perfil: s.pin_perfil || '',
+                        deben: s.deben || '',
+                        Columna4: s.deben || '',
+                        observaciones: s.observaciones || ''
+                    };
+                }
+            } catch (slotErr) {
+                console.warn('[Admin Cut Service] Fallback a fetchRawData por error leyendo slot puntual:', slotErr.message);
+            }
         }
 
         if (!targetRow || isNaN(targetRow) || !targetData) {
-            const cleanPhone = (phone || '').toString().replace(/\D/g, '');
-            const target = allRows.find(r => {
-                const rPhone = (r.numero || r.Numero || r.whatsapp || '').toString().replace(/\D/g, '');
-                const rStreaming = (r.Streaming || r.Plataforma || '').toString().toLowerCase();
-                const matchPhone = cleanPhone && rPhone.includes(cleanPhone.slice(-10));
-                const matchStreaming = !streaming || rStreaming.includes(streaming.toLowerCase());
-                return matchPhone && matchStreaming;
-            });
-            if (target) {
-                targetRow = target._rowNumber || (allRows.indexOf(target) + 2);
-                targetData = target;
+            const allRows = await fetchRawData();
+            if (targetRow && !isNaN(targetRow)) {
+                targetData = allRows[targetRow - 2];
+            }
+
+            if (!targetRow || isNaN(targetRow) || !targetData) {
+                const cleanPhone = (phone || '').toString().replace(/\D/g, '');
+                const target = allRows.find(r => {
+                    const rPhone = (r.numero || r.Numero || r.whatsapp || '').toString().replace(/\D/g, '');
+                    const rStreaming = (r.Streaming || r.Plataforma || '').toString().toLowerCase();
+                    const matchPhone = cleanPhone && rPhone.includes(cleanPhone.slice(-10));
+                    const matchStreaming = !streaming || rStreaming.includes(streaming.toLowerCase());
+                    return matchPhone && matchStreaming;
+                });
+                if (target) {
+                    targetRow = target._rowNumber || (allRows.indexOf(target) + 2);
+                    targetData = target;
+                }
             }
         }
 
@@ -1674,86 +1715,6 @@ app.post('/api/admin/client/cut-service', express.json(), async (req, res) => {
         const author = agentName || 'admin';
         const cleanReason = (reason || 'No renovó').trim();
         const obsValue = `cortar - ${cleanReason} (${author} ${dateStr})`;
-
-        // Respaldo preventivo en base de datos histórica si se va a dejar la casilla virgen
-        if (leaveSlotVirgin && targetData) {
-            try {
-                const { pool } = require('../database');
-                const prevPhone = (phone || targetData.numero || targetData.Numero || targetData.whatsapp || '').toString().replace(/\D/g, '');
-                const prevStreaming = streaming || targetData.Streaming || targetData.Plataforma || '';
-                const rawCustomerMail = String(targetData['customer mail'] || targetData.customer_mail || '').trim();
-                const isValidCustMail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawCustomerMail);
-                const preferCustMail = /(NETFLIX EXTRA|EXTRA|PERSONAL|PROPIA|SPOTIFY|YOUTUBE|MICROSOFT|CANVA|APPLE|DUOLINGO)/i.test(prevStreaming);
-                const masterEmail = email || targetData.correo || targetData.Correo || '';
-                const prevEmail = (preferCustMail && isValidCustMail)
-                    ? rawCustomerMail
-                    : (masterEmail || (isValidCustMail ? rawCustomerMail : ''));
-                const prevProfile = `${targetData.Nombre || ''} ${targetData.Apellido || ''}`.trim();
-                const prevPin = targetData["pin perfil"] || targetData.pin || targetData.pin_perfil || '';
-                const prevVenc = targetData.deben || targetData.vencimiento || null;
-
-                if (prevPhone && pool) {
-                    await ensureHistoricalRawRowColumn(pool);
-                    await pool.query(
-                        `INSERT INTO excel_historical_records 
-                            (customer_phone, streaming_platform, account_email, profile_name, profile_pin, fecha_corte, vencimiento, payment_method, amount_paid, raw_row_json)
-                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                         ON DUPLICATE KEY UPDATE 
-                            fecha_corte = VALUES(fecha_corte),
-                            profile_name = VALUES(profile_name),
-                            raw_row_json = VALUES(raw_row_json)`,
-                        [prevPhone, prevStreaming, prevEmail, prevProfile, prevPin, dateStr, prevVenc, 'Corte Admin', 0, JSON.stringify(targetData)]
-                    );
-                }
-            } catch (hErr) {
-                console.warn("[Admin Cut Service] No se pudo guardar snapshot en histórico DB:", hErr.message);
-            }
-        }
-
-        // Registrar saldo prorrateado por días disfrutados de más (si aplica y saveOverdueDebt !== false)
-        let recordedDebt = null;
-        if (saveOverdueDebt !== false && targetData) {
-            try {
-                const rawExp = targetData.deben || targetData.Columna4 || null;
-                const expDateObj = rawExp ? getJsDateFromExcel(rawExp) : null;
-                if (expDateObj && !isNaN(expDateObj.getTime())) {
-                    const todayMidnight = new Date(today.getFullYear(), today.getMonth(), today.getDate());
-                    const expMidnight = new Date(expDateObj.getFullYear(), expDateObj.getMonth(), expDateObj.getDate());
-                    const extraDays = Math.round((todayMidnight.getTime() - expMidnight.getTime()) / (1000 * 60 * 60 * 24));
-                    if (extraDays > 0) {
-                        const prevPhone = (phone || targetData.numero || targetData.Numero || targetData.whatsapp || '').toString().replace(/\D/g, '');
-                        const prevStreaming = streaming || targetData.Streaming || targetData.Plataforma || 'SERVICIO';
-                        const prevName = `${targetData.Nombre || ''} ${targetData.Apellido || ''}`.trim() || targetData.whatsapp || '';
-                        const { getPlatformPriceFromExcel } = require('../billingService');
-                        const { getCustomBillingRulesByPhone, findMatchingCustomRule } = require('../customBillingService');
-                        const { recordOverdueDebt } = require('../overdueDebtService');
-                        const [platforms, customRules] = await Promise.all([
-                            getPlatformKnowledge().catch(() => []),
-                            getCustomBillingRulesByPhone(prevPhone).catch(() => [])
-                        ]);
-                        let monthlyPrice = getPlatformPriceFromExcel(targetData, platforms, '');
-                        const matchedRule = findMatchingCustomRule(customRules, prevStreaming);
-                        if (matchedRule && matchedRule.mode === 'custom_price' && Number(matchedRule.custom_amount) > 0) {
-                            monthlyPrice = Number(matchedRule.custom_amount);
-                        }
-                        recordedDebt = await recordOverdueDebt({
-                            phone: prevPhone,
-                            clientName: prevName,
-                            platform: prevStreaming,
-                            extraDays,
-                            monthlyPrice,
-                            cutDate: dateStr,
-                            notes: `Corte (${cleanReason}) con +${extraDays} día(s) de más en ${prevStreaming}`
-                        });
-                        if (recordedDebt) {
-                            console.log(`[Admin Cut Service] ⚖️ Guardada mora previa para ${prevPhone}: +${extraDays}d = $${recordedDebt.debt_amount} COP (${prevStreaming})`);
-                        }
-                    }
-                }
-            } catch (debtErr) {
-                console.warn('[Admin Cut Service] No se pudo registrar saldo de mora:', debtErr.message);
-            }
-        }
 
         let updatePayload = {};
         if (leaveSlotVirgin) {
@@ -1771,19 +1732,101 @@ app.post('/api/admin/client/cut-service', express.json(), async (req, res) => {
             console.log(`[Admin Cut Service] Marcando corte en fila ${targetRow}: "${obsValue}"`);
         }
 
-        const result = await updateExcelData(targetRow, updatePayload, { backgroundGraphSync: true });
+        const calcOverdueDebtIfNeeded = async () => {
+            if (saveOverdueDebt === false || !targetData) return null;
+            try {
+                const rawExp = targetData.deben || targetData.Columna4 || null;
+                const expDateObj = rawExp ? getJsDateFromExcel(rawExp) : null;
+                if (!expDateObj || isNaN(expDateObj.getTime())) return null;
+
+                const todayMidnight = new Date(today.getFullYear(), today.getMonth(), today.getDate());
+                const expMidnight = new Date(expDateObj.getFullYear(), expDateObj.getMonth(), expDateObj.getDate());
+                const extraDays = Math.round((todayMidnight.getTime() - expMidnight.getTime()) / (1000 * 60 * 60 * 24));
+                if (extraDays <= 0) return null;
+
+                const prevPhone = (phone || targetData.numero || targetData.Numero || targetData.whatsapp || '').toString().replace(/\D/g, '');
+                const prevStreaming = streaming || targetData.Streaming || targetData.Plataforma || 'SERVICIO';
+                const prevName = `${targetData.Nombre || ''} ${targetData.Apellido || ''}`.trim() || targetData.whatsapp || '';
+                const { getPlatformPriceFromExcel } = require('../billingService');
+                const { getCustomBillingRulesByPhone, findMatchingCustomRule } = require('../customBillingService');
+                const { recordOverdueDebt } = require('../overdueDebtService');
+                const [platforms, customRules] = await Promise.all([
+                    getPlatformKnowledge().catch(() => []),
+                    getCustomBillingRulesByPhone(prevPhone).catch(() => [])
+                ]);
+                let monthlyPrice = getPlatformPriceFromExcel(targetData, platforms, '');
+                const matchedRule = findMatchingCustomRule(customRules, prevStreaming);
+                if (matchedRule && matchedRule.mode === 'custom_price' && Number(matchedRule.custom_amount) > 0) {
+                    monthlyPrice = Number(matchedRule.custom_amount);
+                }
+                const debt = await recordOverdueDebt({
+                    phone: prevPhone,
+                    clientName: prevName,
+                    platform: prevStreaming,
+                    extraDays,
+                    monthlyPrice,
+                    cutDate: dateStr,
+                    notes: `Corte (${cleanReason}) con +${extraDays} día(s) de más en ${prevStreaming}`
+                });
+                if (debt) {
+                    console.log(`[Admin Cut Service] ⚖️ Guardada mora previa para ${prevPhone}: +${extraDays}d = $${debt.debt_amount} COP (${prevStreaming})`);
+                }
+                return debt;
+            } catch (debtErr) {
+                console.warn('[Admin Cut Service] No se pudo registrar saldo de mora:', debtErr.message);
+                return null;
+            }
+        };
+
+        const [result, recordedDebt] = await Promise.all([
+            updateExcelData(targetRow, updatePayload, { backgroundGraphSync: true }),
+            calcOverdueDebtIfNeeded()
+        ]);
+
+        // Respaldo preventivo en base de datos histórica y auditoría en segundo plano (no bloquean la respuesta al asesor)
+        if (leaveSlotVirgin && targetData && pool) {
+            const prevPhone = (phone || targetData.numero || targetData.Numero || targetData.whatsapp || '').toString().replace(/\D/g, '');
+            if (prevPhone) {
+                const prevStreaming = streaming || targetData.Streaming || targetData.Plataforma || '';
+                const rawCustomerMail = String(targetData['customer mail'] || targetData.customer_mail || '').trim();
+                const isValidCustMail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawCustomerMail);
+                const preferCustMail = /(NETFLIX EXTRA|EXTRA|PERSONAL|PROPIA|SPOTIFY|YOUTUBE|MICROSOFT|CANVA|APPLE|DUOLINGO)/i.test(prevStreaming);
+                const masterEmail = email || targetData.correo || targetData.Correo || '';
+                const prevEmail = (preferCustMail && isValidCustMail)
+                    ? rawCustomerMail
+                    : (masterEmail || (isValidCustMail ? rawCustomerMail : ''));
+                const prevProfile = `${targetData.Nombre || ''} ${targetData.Apellido || ''}`.trim();
+                const prevPin = targetData["pin perfil"] || targetData.pin || targetData.pin_perfil || '';
+                const prevVenc = targetData.deben || targetData.vencimiento || null;
+
+                ensureHistoricalRawRowColumn(pool)
+                    .then(() => pool.query(
+                        `INSERT INTO excel_historical_records 
+                            (customer_phone, streaming_platform, account_email, profile_name, profile_pin, fecha_corte, vencimiento, payment_method, amount_paid, raw_row_json)
+                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                         ON DUPLICATE KEY UPDATE 
+                            fecha_corte = VALUES(fecha_corte),
+                            profile_name = VALUES(profile_name),
+                            raw_row_json = VALUES(raw_row_json)`,
+                        [prevPhone, prevStreaming, prevEmail, prevProfile, prevPin, dateStr, prevVenc, 'Corte Admin', 0, JSON.stringify(targetData)]
+                    ))
+                    .catch((hErr) => {
+                        console.warn("[Admin Cut Service] No se pudo guardar snapshot en histórico DB:", hErr.message);
+                    });
+            }
+        }
 
         const actor = extractActor(req);
         const prevClientName = targetData ? `${targetData.Nombre || ''} ${targetData.apellido || targetData.Apellido || ''}`.trim() : '';
         const effPhone = phone || targetData?.numero || '';
         const effStreaming = streaming || targetData?.Streaming || '';
         const effCorreo = email || targetData?.correo || '';
-        await recordActivityLog({
+        recordActivityLog({
             ...actor,
             actionType: 'CLIENT_CUT_SERVICE',
             description: `Cortó servicio en fila #${targetRow} (${effStreaming}${prevClientName ? ` - ${prevClientName}` : ''}${effPhone ? ` / ${effPhone}` : ''}) | Razón: ${cleanReason} | ${leaveSlotVirgin ? 'Casilla liberada' : 'Marcado para corte'}`,
             metadata: { rowNumber: targetRow, phone: effPhone, streaming: effStreaming, correo: effCorreo, reason: cleanReason, leaveSlotVirgin: !!leaveSlotVirgin, resetDevices: !!resetDevices }
-        });
+        }).catch(() => {});
 
         let devicesReset = false;
         if (resetDevices) {

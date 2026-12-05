@@ -99,6 +99,15 @@ async function getAllInventorySlots() {
   return rows.map(dbRowToLegacyObject);
 }
 
+async function getInventorySlotByRow(rowNumber) {
+  await ensureInventorySlotsTable();
+  const num = Number(rowNumber);
+  if (!Number.isInteger(num) || num <= 0) return null;
+  const [rows] = await pool.query('SELECT * FROM inventory_slots WHERE slot_row_num = ? LIMIT 1', [num]);
+  if (!rows || rows.length === 0) return null;
+  return dbRowToLegacyObject(rows[0]);
+}
+
 function mapUpdatesToDbColumns(updates = {}) {
   const mapped = {};
   const setIfPresent = (col, val, isDate = false) => {
@@ -254,6 +263,7 @@ async function syncExcelRowsToMariaDb(excelRows = []) {
 module.exports = {
   ensureInventorySlotsTable,
   getAllInventorySlots,
+  getInventorySlotByRow,
   updateInventorySlot,
   createInventorySlot,
   deleteInventorySlot,
