@@ -9566,9 +9566,10 @@ REGLAS:
         ];
         const isRecentPaymentState = currentStateData && paymentConfirmationStatesList.includes(currentStateData.state) && (!currentStateData.timestamp || (Date.now() - currentStateData.timestamp < 4 * 3600 * 1000));
         const hasPaymentWord = lowerBody.includes('qr') || lowerBody.includes('barras') || lowerBody.includes('pago') || lowerBody.includes('comprobante') || lowerBody.includes('recibo') || lowerBody.includes('abono') || lowerBody.includes('transferencia');
-        const isPurchaseOrPriceQuery = /\b(comprar|precio|valor|cu[aá]nto\s+cuesta|cotizar|renovar|renovaci[oó]n|pagu[eé])\b/i.test(lowerBody);
-        const isAccessLossOrSupportComplaint = /\b(no\s+tengo\s+acceso|no\s+he\s+tenido\s+acceso|sin\s+acceso|no\s+funciona|ni\s+ayer|desactivad[oa]|suspendid[oa]|vencid[oa]|no\s+me\s+deja\s+entrar)\b/i.test(lowerBody);
-        const hasAccessRequestKeyword = !isPurchaseOrPriceQuery && !isAccessLossOrSupportComplaint && (lowerBody.includes('necesito acceso') || lowerBody.includes('dame acceso') || /\bacceso\b/i.test(lowerBody));
+        const isPurchaseOrPriceQuery = /\b(comprar|precio|valor|cu[aá]nto\s+cuesta|cotizar|renovar|renovaci[oó]n|pagu[eé]|pagar|pago|anticipad[oa]|adelantad[oa]|vence|vencimiento|cuentas?\s+bancarias?)\b/i.test(lowerBody);
+        const isAccessLossOrSupportComplaint = /\b(no\s+(tengo|tendr[eé]|voy\s+a\s+tener)\s+acceso|no\s+he\s+tenido\s+acceso|sin\s+acceso|no\s+funciona|ni\s+ayer|desactivad[oa]|suspendid[oa]|vencid[oa]|no\s+me\s+deja\s+entrar)\b/i.test(lowerBody);
+        const isBankingOrNonStreamingContext = /\b(cuentas?\s+bancarias?|banco|nequi|bancolombia|daviplata|tarjeta|salir\s+del\s+pa[ií]s)\b/i.test(lowerBody);
+        const hasAccessRequestKeyword = !isPurchaseOrPriceQuery && !isAccessLossOrSupportComplaint && !isBankingOrNonStreamingContext && (lowerBody.includes('necesito acceso') || lowerBody.includes('dame acceso') || lowerBody.includes('quiero acceso') || /\bacceso\s+a\s+(la\s+|mi\s+)?(cuenta|plataforma|netflix|disney|amazon|prime|claude|max|hbo|spotify|youtube|gpt|chatgpt)\b/i.test(lowerBody));
         const hasExplicitCodeKeyword = wantsCodeKeywords.some(kw => lowerBody.includes(kw)) || hasAccessRequestKeyword || /\b(c[oó]dig[oó]+|code)\b/i.test(lowerBody) || /clau(de)?\s*code/i.test(lowerBody);
         const isPaymentOrReceipt = (isRecentPaymentState && (hasPaymentWord || (!hasExplicitCodeKeyword && !isCodeScreenFromImage))) || (hasVisualMedia && hasPaymentWord);
         let hasCodeKeyword = (hasExplicitCodeKeyword || isCodeScreenFromImage) && !isPaymentOrReceipt && !(isAccessLossOrSupportComplaint && !/\b(c[oó]dig[oó]+|code|2fa|token)\b/i.test(lowerBody));
