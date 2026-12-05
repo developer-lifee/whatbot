@@ -479,7 +479,42 @@ const GROUP_ID = '120363102144405222@g.us';
 const ADMIN_GROUP_IDS = ['120363102144405222@g.us', '120363161345379149@g.us', '120363427163636523@g.us'];
 const OPERATOR_NUMBER = (process.env.OPERATOR_NUMBER || '573133890800') + '@c.us';
 const ADMIN_RAW_PHONE = OPERATOR_NUMBER.replace('@c.us', '');
+const BOT_SLEEP_STATE_FILE = path.join(__dirname, 'bot_sleep_state.json');
 let globalBotSleep = false;
+let lastBotSleepReadAt = 0;
+
+function getGlobalBotSleepState(forceRead = false) {
+    const now = Date.now();
+    if (!forceRead && (now - lastBotSleepReadAt) < 1500) {
+        return globalBotSleep;
+    }
+    lastBotSleepReadAt = now;
+    try {
+        if (fs.existsSync(BOT_SLEEP_STATE_FILE)) {
+            const parsed = JSON.parse(fs.readFileSync(BOT_SLEEP_STATE_FILE, 'utf8'));
+            if (parsed && typeof parsed.isSleeping === 'boolean') {
+                globalBotSleep = parsed.isSleeping;
+            }
+        }
+    } catch (_) {}
+    return globalBotSleep;
+}
+
+function setGlobalBotSleepState(val, source = 'unknown') {
+    globalBotSleep = Boolean(val);
+    lastBotSleepReadAt = Date.now();
+    try {
+        fs.writeFileSync(
+            BOT_SLEEP_STATE_FILE,
+            JSON.stringify({ isSleeping: globalBotSleep, updatedAt: new Date().toISOString(), source }, null, 2)
+        );
+    } catch (err) {
+        console.warn('[Bot Sleep State] No se pudo persistir bot_sleep_state.json:', err.message);
+    }
+    return globalBotSleep;
+}
+
+getGlobalBotSleepState(true);
 let cachedProviderPhones = new Set();
 let lastProviderFetch = 0;
 
@@ -1938,8 +1973,8 @@ const { registerSaasBotRoutes } = require('./routes/saasBotRoutes');
 
 const routeContext = {
     getClient: () => (typeof client !== 'undefined' ? client : null),
-    getGlobalBotSleep: () => (typeof globalBotSleep !== 'undefined' ? globalBotSleep : false),
-    setGlobalBotSleep: (val) => { globalBotSleep = Boolean(val); },
+    getGlobalBotSleep: () => getGlobalBotSleepState(true),
+    setGlobalBotSleep: (val) => setGlobalBotSleepState(val, 'admin_panel'),
     getCurrentWhatsappStatus: () => (typeof currentWhatsappStatus !== 'undefined' ? currentWhatsappStatus : 'INITIALIZING'),
     processAccountVerificationCode: (...args) => processAccountVerificationCode(...args),
     userStates,
@@ -4564,6 +4599,13 @@ app.post('/api/whatsapp/request-pairing-code', express.json(), async (req, res) 
             return res.status(503).json({ success: false, message: 'El cliente de WhatsApp no está inicializado' });
         }
 
+        if (!client.pupPage || (currentWhatsappStatus !== 'QR_READY' && !latestQrCode)) {
+            return res.status(409).json({
+                success: false,
+                error: 'WhatsApp Web aún está cargando la pantalla de inicio de sesión. Espera unos segundos hasta que aparezca el código QR antes de solicitar el código de vinculación.'
+            });
+        }
+
         console.log(`[Pairing Code] Solicitando código de vinculación para: ${cleanPhone}`);
         currentWhatsappStatus = 'CONNECTING';
         broadcastSseEvent('status', { status: currentWhatsappStatus });
@@ -4582,7 +4624,9 @@ app.post('/api/whatsapp/request-pairing-code', express.json(), async (req, res) 
         let errStr = e.message || String(e);
         let serialized = '';
         try { serialized = JSON.stringify(e); } catch (_) {}
-        if (errStr === 't' || serialized.includes('rate-overlimit') || serialized.includes('429') || e.name === 'CompanionHelloError') {
+        if (errStr.includes('56367') || errStr.includes('Invariant Violation') || errStr.includes("reading 'evaluate'")) {
+            errStr = 'WhatsApp Web aún no está listo para generar código por teléfono (error interno #56367). Espera unos segundos a que aparezca el código QR y vincula escaneando el QR.';
+        } else if (errStr === 't' || serialized.includes('rate-overlimit') || serialized.includes('429') || e.name === 'CompanionHelloError') {
             errStr = 'WhatsApp limitó temporalmente las solicitudes para este número (Demasiados intentos seguidos / Límite 429). Espera 3-5 minutos o vincula escaneando el código QR.';
         }
         console.error('Error al solicitar código de vinculación:', errStr);
@@ -4613,6 +4657,10 @@ app.post('/api/whatsapp/reset-session', express.json(), async (req, res) => {
         if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Contraseña incorrecta' });
 
         console.log('🔄 [WhatsApp Reset] Desvinculando y respaldando sesión anterior...');
+        try {
+            fs.mkdirSync(SESSION_BACKUP_ROOT, { recursive: true });
+            fs.writeFileSync(EXPLICIT_LOGOUT_FLAG, JSON.stringify({ at: Date.now(), reason: 'admin_reset_session' }, null, 2));
+        } catch (_) {}
         if (client) {
             await Promise.race([
                 client.logout().catch(() => {}),
@@ -5578,7 +5626,7 @@ client.on('ready', () => {
     });
 
     // Iniciar Automatización Diaria (9am y 2pm)
-    initDailyAutomation(client, userStates, pendingConfirmations, GROUP_ID, () => globalBotSleep);
+    initDailyAutomation(client, userStates, pendingConfirmations, GROUP_ID, () => getGlobalBotSleepState(true));
 
     // Iniciar Motor de Recordatorios de WhatsApp
     try {
@@ -5591,7 +5639,7 @@ client.on('ready', () => {
     // Iniciar Motor de Reactivación Paulatina (Win-Back ex-clientes)
     try {
         const { initWinbackScheduler } = require('./services/winbackCampaignService');
-        initWinbackScheduler(() => client, () => currentWhatsappStatus, () => globalBotSleep);
+        initWinbackScheduler(() => client, () => currentWhatsappStatus, () => getGlobalBotSleepState(true));
     } catch (wbErr) {
         console.error('❌ Error inicializando scheduler winback:', wbErr.message);
     }
@@ -8694,11 +8742,11 @@ REGLAS:
         console.log(`[Admin AI] Intención detectada: ${adminAI.intent} para ${adminAI.target_user || adminAI.target}`);
 
         if (adminAI.intent === 'dormir_bot') {
-            globalBotSleep = true;
+            setGlobalBotSleepState(true, 'whatsapp_admin');
             await message.reply('😴 Modo dormido activado, jefe.');
             return;
         } else if (adminAI.intent === 'despertar_bot') {
-            globalBotSleep = false;
+            setGlobalBotSleepState(false, 'whatsapp_admin');
             await message.reply('😃 ¡He despertado, jefe! Vuelvo a atender a los clientes.');
             return;
         } else if (adminAI.intent === 'liberar_bot') {
@@ -13131,7 +13179,7 @@ client.on('message', async (message) => {
     }
 
     if (message.from.includes('status@broadcast')) return;
-    if (globalBotSleep && message.from !== OPERATOR_NUMBER && message.from !== GROUP_ID) return;
+    if (getGlobalBotSleepState() && message.from !== OPERATOR_NUMBER && message.from !== GROUP_ID) return;
 
     // Verificar si el remitente es un proveedor registrado (no responder con bot de ventas)
     try {
