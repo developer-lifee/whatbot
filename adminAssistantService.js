@@ -138,9 +138,193 @@ async function getRenewalsContext(query = '') {
 }
 
 /**
+ * Parses date, time and schedule intent from query + recent conversation history.
+ */
+function parseScheduleTargetFromText(query = '', history = []) {
+    const recentUserTexts = Array.isArray(history)
+        ? history
+            .filter(m => m && (m.role === 'user' || m.sender === 'user'))
+            .slice(-4)
+            .map(m => String(m.text || m.content || '').trim())
+            .filter(Boolean)
+        : [];
+    const combined = [...recentUserTexts, String(query || '').trim()].join(' \n ');
+    const low = combined.toLowerCase();
+
+    const monthsMap = {
+        enero: 1, febrero: 2, marzo: 3, abril: 4, mayo: 5, junio: 6,
+        julio: 7, agosto: 8, septiembre: 9, setiembre: 9, octubre: 10, noviembre: 11, diciembre: 12
+    };
+
+    const todayBogota = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Bogota' }).format(new Date());
+    const currentYear = Number(todayBogota.slice(0, 4));
+    const pad2 = (n) => String(n).padStart(2, '0');
+
+    let dateStr = null;
+    const isoMatch = combined.match(/\b(20\d{2})-(0?[1-9]|1[0-2])-(0?[1-9]|[12]\d|3[01])\b/);
+    const esMatch = low.match(/\b(0?[1-9]|[12]\d|3[01])\s+de\s+(enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|setiembre|octubre|noviembre|diciembre)(?:\s+(?:de|del)\s+(20\d{2}))?\b/);
+    const mesDayMatch = low.match(/\b(enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|setiembre|octubre|noviembre|diciembre)\s+(0?[1-9]|[12]\d|3[01])(?:\s+(?:de|del)\s+(20\d{2}))?\b/);
+    const slashMatch = combined.match(/\b(0?[1-9]|[12]\d|3[01])[\/-](0?[1-9]|1[0-2])(?:[\/-](\d{2,4}))?\b/);
+
+    if (isoMatch) {
+        dateStr = `${isoMatch[1]}-${pad2(isoMatch[2])}-${pad2(isoMatch[3])}`;
+    } else if (esMatch) {
+        const y = esMatch[3] ? Number(esMatch[3]) : currentYear;
+        dateStr = `${y}-${pad2(monthsMap[esMatch[2]])}-${pad2(Number(esMatch[1]))}`;
+    } else if (mesDayMatch) {
+        const y = mesDayMatch[3] ? Number(mesDayMatch[3]) : currentYear;
+        dateStr = `${y}-${pad2(monthsMap[mesDayMatch[1]])}-${pad2(Number(mesDayMatch[2]))}`;
+    } else if (slashMatch) {
+        let y = slashMatch[3] ? Number(slashMatch[3]) : currentYear;
+        if (y < 100) y += 2000;
+        dateStr = `${y}-${pad2(Number(slashMatch[2]))}-${pad2(Number(slashMatch[1]))}`;
+    } else if (/\bayer\b/.test(low)) {
+        const d = new Date(`${todayBogota}T12:00:00Z`);
+        d.setUTCDate(d.getUTCDate() - 1);
+        dateStr = d.toISOString().slice(0, 10);
+    } else if (/\bhoy\b/.test(low)) {
+        dateStr = todayBogota;
+    }
+
+    let targetMinutes = null;
+    let timeLabel = null;
+    const ampmMatch = low.match(/(?:a\s+las\s+)?\b(\d{1,2})(?::(\d{2}))?\s*(a\.?\s*m\.?|p\.?\s*m\.?|am|pm)\b/);
+    const time24Match = low.match(/\b([01]?\d|2[0-3]):([0-5]\d)\b/);
+    if (ampmMatch) {
+        let h = Number(ampmMatch[1]);
+        const min = Number(ampmMatch[2] || 0);
+        const isPm = ampmMatch[3].replace(/[\s.]/g, '') === 'pm';
+        if (isPm && h < 12) h += 12;
+        if (!isPm && h === 12) h = 0;
+        if (h >= 0 && h <= 23 && min >= 0 && min <= 59) {
+            targetMinutes = h * 60 + min;
+            timeLabel = `${pad2(h)}:${pad2(min)}`;
+        }
+    } else if (time24Match) {
+        const h = Number(time24Match[1]);
+        const min = Number(time24Match[2]);
+        targetMinutes = h * 60 + min;
+        timeLabel = `${pad2(h)}:${pad2(min)}`;
+    } else if (/\bmediod[ií]a\b/.test(low)) {
+        targetMinutes = 12 * 60;
+        timeLabel = '12:00';
+    }
+
+    const isScheduleIntent = /\b(qui[eé]n(?:es)?\s+(?:estuvo|estaba|estuvieron|trabaj[oóa]|atendi[oó]|hab[ií]a|marc[oó])|turno|turnos|horario|horarios|n[oó]mina|planilla|almuerzo|laborando|descanso)\b/i.test(combined) ||
+        Boolean(dateStr && /\b(persona|asesor|alguien|estuvo|estaba|trabaj|julio|agosto|septiembre|octubre|noviembre|diciembre|enero|febrero|marzo|abril|mayo|junio)\b/i.test(combined));
+
+    let weekStart = null;
+    let dayOfWeek = null;
+    if (dateStr) {
+        const dt = new Date(`${dateStr}T12:00:00Z`);
+        if (!isNaN(dt.getTime())) {
+            dayOfWeek = dt.getUTCDay();
+            const diffToMon = dayOfWeek === 0 ? -6 : (1 - dayOfWeek);
+            const mon = new Date(dt.getTime() + diffToMon * 86400000);
+            weekStart = mon.toISOString().slice(0, 10);
+        }
+    }
+
+    return { isScheduleIntent, dateStr, weekStart, dayOfWeek, targetMinutes, timeLabel };
+}
+
+function hhmmToMinutes(str) {
+    const m = String(str || '').match(/^(\d{1,2}):(\d{2})/);
+    if (!m) return null;
+    return Number(m[1]) * 60 + Number(m[2]);
+}
+
+function minutesToHhmm(mins) {
+    const h = Math.floor(mins / 60) % 24;
+    const m = mins % 60;
+    return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+}
+
+/**
+ * Queries real agent_schedules and resolved_tickets_log for schedule/who-worked queries.
+ */
+async function getScheduleLookupContext(query = '', history = []) {
+    const parsed = parseScheduleTargetFromText(query, history);
+    if (!parsed.isScheduleIntent) {
+        return 'Consulta sin referencia específica de fecha o turno en planilla.';
+    }
+    if (!parsed.dateStr || parsed.dayOfWeek === null) {
+        return 'El asesor preguntó por turnos/quién estuvo pero no especificó una fecha reconocible.';
+    }
+
+    try {
+        const { pool } = require('./database');
+        if (!pool) return 'No hay conexión a la base de datos de horarios.';
+
+        const [schedRows] = await pool.query(
+            `SELECT s.week_start, s.day_of_week, a.fullname, a.email, a.status,
+                    s.start_time, s.end_time, s.break_type, s.break_start
+             FROM agent_schedules s
+             JOIN agents a ON a.id = s.agent_id
+             WHERE s.day_of_week = ? AND s.week_start IN (?, 'default')
+             ORDER BY (s.week_start = ?) DESC, s.start_time ASC`,
+            [parsed.dayOfWeek, parsed.weekStart, parsed.weekStart]
+        );
+
+        const weekSpecific = (schedRows || []).filter(r => r.week_start === parsed.weekStart);
+        const effectiveRows = weekSpecific.length > 0 ? weekSpecific : (schedRows || []);
+
+        const breakDurations = { break_30: 30, lunch_60: 60, lunch_120: 120, none: 0 };
+        const scheduleLines = effectiveRows.map(r => {
+            const startMin = hhmmToMinutes(r.start_time);
+            const endMin = hhmmToMinutes(r.end_time);
+            const bDur = breakDurations[r.break_type] || 0;
+            const bStartMin = r.break_start ? hhmmToMinutes(r.break_start) : null;
+            const bEndMin = (bStartMin !== null && bDur > 0) ? (bStartMin + bDur) : null;
+
+            const breakLabel = (bStartMin !== null && bEndMin !== null)
+                ? `${r.break_type} (${r.break_start} a ${minutesToHhmm(bEndMin)})`
+                : 'Sin descanso/almuerzo registrado';
+
+            let statusAtHour = '';
+            if (parsed.targetMinutes !== null && startMin !== null && endMin !== null) {
+                const inShift = parsed.targetMinutes >= startMin && parsed.targetMinutes < endMin;
+                const inBreak = bStartMin !== null && bEndMin !== null && parsed.targetMinutes >= bStartMin && parsed.targetMinutes < bEndMin;
+                if (!inShift) statusAtHour = ` | Estado a las ${parsed.timeLabel}: FUERA DE TURNO`;
+                else if (inBreak) statusAtHour = ` | Estado a las ${parsed.timeLabel}: EN ALMUERZO/DESCANSO (${r.break_start}–${minutesToHhmm(bEndMin)})`;
+                else statusAtHour = ` | Estado a las ${parsed.timeLabel}: ACTIVO EN TURNO`;
+            }
+
+            return `- Asesor: ${r.fullname} (${r.email || 'sin correo'}, estado actual cuenta: ${r.status}) | Semana planilla: ${r.week_start} | Turno: ${r.start_time} a ${r.end_time} | Almuerzo/Descanso: ${breakLabel}${statusAtHour}`;
+        });
+
+        const [ticketRows] = await pool.query(
+            `SELECT agent, COUNT(*) AS tickets,
+                    MIN(DATE_SUB(resolvedAt, INTERVAL 5 HOUR)) AS first_cot,
+                    MAX(DATE_SUB(resolvedAt, INTERVAL 5 HOUR)) AS last_cot
+             FROM resolved_tickets_log
+             WHERE DATE(DATE_SUB(resolvedAt, INTERVAL 5 HOUR)) = ?
+             GROUP BY agent
+             ORDER BY tickets DESC`,
+            [parsed.dateStr]
+        );
+
+        const ticketLines = (ticketRows && ticketRows.length > 0)
+            ? ticketRows.map(t => `- ${t.agent}: ${t.tickets} ticket(s) resuelto(s) (${String(t.first_cot).slice(11, 16)} a ${String(t.last_cot).slice(11, 16)} COT)`)
+            : ['- Sin resoluciones registradas en resolved_tickets_log para esta fecha.'];
+
+        return [
+            `Fecha consultada: ${parsed.dateStr} (semana ${parsed.weekStart}, día de semana=${parsed.dayOfWeek}${parsed.timeLabel ? `, hora consultada=${parsed.timeLabel} COT` : ''})`,
+            `Turnos encontrados en agent_schedules (${scheduleLines.length}):`,
+            scheduleLines.length > 0 ? scheduleLines.join('\n') : '- Ningún asesor tenía turno programado para esa fecha en agent_schedules.',
+            `Actividad de tickets en resolved_tickets_log (${parsed.dateStr}):`,
+            ticketLines.join('\n')
+        ].join('\n');
+    } catch (e) {
+        console.warn('[Admin Assistant] Error consultando horarios históricos:', e.message);
+        return 'No se pudo consultar la planilla de horarios en MariaDB.';
+    }
+}
+
+/**
  * Gathers all real-time dynamic context for the Admin AI Assistant.
  */
-async function getLiveAdminContext({ query = '', agentName = '', agentEmail = '', isAuthenticatedTeam = false } = {}) {
+async function getLiveAdminContext({ query = '', agentName = '', agentEmail = '', isAuthenticatedTeam = false, history = [] } = {}) {
     // 1. Audit Logs
     const recentAudit = formatAuditLogsForPrompt(30);
 
@@ -168,7 +352,10 @@ async function getLiveAdminContext({ query = '', agentName = '', agentEmail = ''
         emailVaultSummary = await searchVaultForAdminAssistant(query).catch(() => 'No se pudo consultar la bóveda de correos en este momento.');
     }
 
-    // 6. Admin Knowledge docs & Semantic RAG Chunks
+    // 6. Horarios & Turnos Históricos (agent_schedules + resolved_tickets_log)
+    const scheduleSummary = await getScheduleLookupContext(query, history);
+
+    // 7. Admin Knowledge docs & Semantic RAG Chunks
     const ragKnowledge = formatChunksForPrompt(query, 4);
     const standardDocs = loadAdminDocs(query).map(d => `[${d.category}] ${d.text}`).join('\n\n');
     const adminDocs = [standardDocs, ragKnowledge].filter(Boolean).join('\n\n---\n\n');
@@ -179,6 +366,7 @@ async function getLiveAdminContext({ query = '', agentName = '', agentEmail = ''
         stockOverrides,
         renewalsSummary,
         emailVaultSummary,
+        scheduleSummary,
         adminDocs
     };
 }
@@ -226,7 +414,7 @@ async function processAdminAssistantQuery({ query, activeTab = 'home', agentName
         };
     }
 
-    const { recentAudit, twoFaSummary, stockOverrides, renewalsSummary, emailVaultSummary, adminDocs } = await getLiveAdminContext({ query, agentName, agentEmail, isAuthenticatedTeam });
+    const { recentAudit, twoFaSummary, stockOverrides, renewalsSummary, emailVaultSummary, scheduleSummary, adminDocs } = await getLiveAdminContext({ query, agentName, agentEmail, isAuthenticatedTeam, history });
 
     const systemPrompt = `Eres el Asistente Ejecutivo de Inteligencia Artificial del Panel Administrativo de Sheerit.
 Tu objetivo es responder con precisión milimétrica a las consultas de los administradores y asesores de la plataforma.
@@ -251,6 +439,9 @@ ${stockOverrides}
 --- 🔐 BÓVEDA PRIVADA DE CORREOS Y SERVIDORES EMAIL (SOLO EQUIPO INTERNO) ---
 ${emailVaultSummary}
 
+--- 📅 PLANILLA HISTÓRICA DE HORARIOS, TURNOS Y RESOLUCIONES ---
+${scheduleSummary}
+
 --- INFORMACIÓN DE LA SESIÓN ACTUAL ---
 Asesor consultando: ${agentName} (${agentEmail || 'correo no especificado'})
 Sección activa del panel: ${activeTab}
@@ -264,8 +455,10 @@ REGLAS DE RESPUESTA:
    - Consulta el historial de renovaciones de cuentas maestras.
    - Responde con el NOMBRE DEL ASESOR que registró la renovación (ej: Melissa, Esteban), el CORREO DE LA CUENTA, la FECHA Y HORA EXACTA (en hora de Colombia), la PLATAFORMA, el PROVEEDOR (ej: Net, Directo, etc.), el MÉTODO DE PAGO (ej: Nequi, Bancolombia, Tarjeta) y el MONTO pagado.
    - Si la cuenta está en el registro, sé categórico, preciso y detallado con la información exacta.
-3. Si te preguntan por horarios, fechas pasadas (como 15 de julio), o nómina:
-   - Explica el cálculo con base en la tarifa estándar ($8,333/hr) o de prueba ($5,000/hr) e indica que el sistema histórico incluye contratos finalizados que estuvieron presentes.
+3. Si te preguntan por horarios, quién estuvo/trabajó en una fecha/hora (como "viernes 9 de octubre a las 12 pm") o turnos:
+   - USA DIRECTAMENTE la sección "📅 PLANILLA HISTÓRICA DE HORARIOS, TURNOS Y RESOLUCIONES".
+   - Responde de inmediato con el NOMBRE DEL ASESOR, su horario exacto, su franja de almuerzo/descanso, si a la hora consultada estaba ACTIVO EN TURNO o EN ALMUERZO/DESCANSO, y si resolvió tickets ese día.
+   - Si no hubo nadie en turno para esa fecha, dilo directamente sin rodeos. PROHIBIDO responder con discursos genéricos de "alcance del sistema de auditoría", "cálculo de nómina $8,333/hr" o pedir aclaraciones si la información ya está arriba en la planilla.
 4. Formatea tu respuesta con Markdown enriquecido, emojis elegantes, viñetas claras y negritas.
 5. Siempre sé resolutivo, claro y profesional.
 6. Si un miembro del equipo autenticado pregunta por la contraseña de un correo, clave de aplicación (App Password), servidor IMAP/SMTP o datos de recuperación, responde exactamente con la información registrada en la Bóveda Privada de Correos (recordando brevemente que es información confidencial interna del equipo).
@@ -273,7 +466,12 @@ REGLAS DE RESPUESTA:
 
     try {
         const { callGemini } = require('./aiService');
-        const prompt = `Pregunta del Asesor: "${query}"\n\nResponde ahora de forma ejecutiva con base en la información suministrada:`;
+        const historyContext = Array.isArray(history) && history.length > 0
+            ? 'Historial reciente de la conversación:\n' +
+              history.slice(-6).map(m => `${(m.role === 'user' || m.sender === 'user') ? 'Asesor' : 'Asistente'}: ${String(m.text || m.content || '').trim()}`).join('\n') +
+              '\n\n'
+            : '';
+        const prompt = `${historyContext}Pregunta actual del Asesor: "${query}"\n\nResponde ahora de forma directa y ejecutiva con base en la información suministrada:`;
         const responseText = await callGemini(prompt, systemPrompt, false);
 
         if (responseText && responseText.trim()) {
@@ -286,7 +484,7 @@ REGLAS DE RESPUESTA:
             if (qLower.includes('stock') || qLower.includes('disponibilidad') || qLower.includes('incidente') || qLower.includes('pausa')) {
                 buttons.push({ label: '📦 Ir a Disponibilidad & Stock', tab: 'availability' });
             }
-            if (qLower.includes('horario') || qLower.includes('turno') || qLower.includes('nomina') || qLower.includes('nómina') || qLower.includes('julio')) {
+            if (/(horario|turno|n[oó]mina|estuvo|trabaj[oóa]|almuerzo|enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|octubre|noviembre|diciembre)/.test(qLower)) {
                 buttons.push({ label: '📅 Ir a Horarios & Nómina', tab: 'payments' });
             }
             if (qLower.includes('ticket') || qLower.includes('soporte') || qLower.includes('reclamo')) {
@@ -337,5 +535,6 @@ REGLAS DE RESPUESTA:
 
 module.exports = {
     processAdminAssistantQuery,
-    getLiveAdminContext
+    getLiveAdminContext,
+    parseScheduleTargetFromText
 };
