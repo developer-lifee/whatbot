@@ -1641,47 +1641,16 @@ app.post('/api/admin/client/cut-service', express.json(), async (req, res) => {
         }
 
         const { updateExcelData, fetchRawData, getTodayInBogota, getJsDateFromExcel, getPlatformKnowledge } = require('../apiService');
+        const { getInventorySlotByRow } = require('../services/inventoryDbService');
         const { resetDeviceUsage } = require('../deviceLimitService');
         let targetRow = parseInt(rowNumber, 10);
 
         let targetData = null;
-        if (targetRow && !isNaN(targetRow) && pool) {
-            try {
-                const [slotRows] = await pool.query(
-                    'SELECT * FROM inventory_slots WHERE slot_row_num = ? LIMIT 1',
-                    [targetRow]
-                );
-                if (slotRows && slotRows.length > 0) {
-                    const s = slotRows[0];
-                    targetData = {
-                        _rowNumber: s.slot_row_num,
-                        rowNumber: s.slot_row_num,
-                        Streaming: s.streaming || '',
-                        Plataforma: s.streaming || '',
-                        Nombre: s.nombre || '',
-                        Apellido: s.apellido || '',
-                        apellido: s.apellido || '',
-                        whatsapp: s.whatsapp || '',
-                        numero: s.numero || '',
-                        Numero: s.numero || '',
-                        correo: s.correo || '',
-                        Correo: s.correo || '',
-                        contraseña: s.contrasena || '',
-                        vencimiento: s.vencimiento || '',
-                        'metodo de pago': s.metodo_pago || '',
-                        'customer mail': s.customer_mail || '',
-                        customer_mail: s.customer_mail || '',
-                        operador: s.operador || '',
-                        'pin perfil': s.pin_perfil || '',
-                        pin_perfil: s.pin_perfil || '',
-                        deben: s.deben || '',
-                        Columna4: s.deben || '',
-                        observaciones: s.observaciones || ''
-                    };
-                }
-            } catch (slotErr) {
+        if (targetRow && !isNaN(targetRow)) {
+            targetData = await getInventorySlotByRow(targetRow).catch((slotErr) => {
                 console.warn('[Admin Cut Service] Fallback a fetchRawData por error leyendo slot puntual:', slotErr.message);
-            }
+                return null;
+            });
         }
 
         if (!targetRow || isNaN(targetRow) || !targetData) {
@@ -1746,7 +1715,7 @@ app.post('/api/admin/client/cut-service', express.json(), async (req, res) => {
 
                 const prevPhone = (phone || targetData.numero || targetData.Numero || targetData.whatsapp || '').toString().replace(/\D/g, '');
                 const prevStreaming = streaming || targetData.Streaming || targetData.Plataforma || 'SERVICIO';
-                const prevName = `${targetData.Nombre || ''} ${targetData.Apellido || ''}`.trim() || targetData.whatsapp || '';
+                const prevName = `${targetData.Nombre || ''} ${targetData.Apellido || targetData.apellido || ''}`.trim() || targetData.whatsapp || '';
                 const { getPlatformPriceFromExcel } = require('../billingService');
                 const { getCustomBillingRulesByPhone, findMatchingCustomRule } = require('../customBillingService');
                 const { recordOverdueDebt } = require('../overdueDebtService');
@@ -1795,8 +1764,8 @@ app.post('/api/admin/client/cut-service', express.json(), async (req, res) => {
                 const prevEmail = (preferCustMail && isValidCustMail)
                     ? rawCustomerMail
                     : (masterEmail || (isValidCustMail ? rawCustomerMail : ''));
-                const prevProfile = `${targetData.Nombre || ''} ${targetData.Apellido || ''}`.trim();
-                const prevPin = targetData["pin perfil"] || targetData.pin || targetData.pin_perfil || '';
+                const prevProfile = `${targetData.Nombre || ''} ${targetData.Apellido || targetData.apellido || ''}`.trim();
+                const prevPin = targetData["pin perfil"] || targetData["Pin perfil"] || targetData.pin || targetData.pin_perfil || '';
                 const prevVenc = targetData.deben || targetData.vencimiento || null;
 
                 ensureHistoricalRawRowColumn(pool)
