@@ -2038,6 +2038,7 @@ app.post('/api/admin/actions/send-info', async (req, res) => {
             }
 
             if (type === 'credentials') {
+                const { extractIptvAccessUrl } = require('../aiService');
                 message = `*Tus Credenciales de Sheer IT* 🔑\n\n`;
                 accounts.forEach((clientData) => {
                     const streaming = (clientData.Streaming || 'N/A').toString().trim();
@@ -2047,6 +2048,7 @@ app.post('/api/admin/actions/send-info', async (req, res) => {
                     const venc = formatExcelDate(clientData['Fecha Vencimiento'] || clientData.deben || clientData.vencimiento);
                     const customerMail = clientData['customer mail'] || clientData.customerMail || clientData['Customer Mail'] || '';
                     const email = (clientData.correo && clientData.correo.length > 3) ? clientData.correo : (customerMail || clientData.correo || 'N/A');
+                    const accessUrl = extractIptvAccessUrl(clientData, streaming);
 
                     const isFamilyOrInvitation = streamingLower.includes('youtube') ||
                         streamingLower.includes('apple') ||
@@ -2062,6 +2064,7 @@ app.post('/api/admin/actions/send-info', async (req, res) => {
                         if (pass && pass !== 'N/A') message += `🔑 *Contraseña:* ${pass}\n`;
                         if (pin && pin !== pass && pin.length > 0) message += `📍 *Pin Perfil:* ${pin}\n`;
                     }
+                    if (accessUrl) message += `🌐 *Link/Servidor IPTV:* ${accessUrl}\n`;
                     message += `📅 *Vence:* ${venc}\n\n`;
                 });
                 message += `¡Disfruta tu servicio! 🤖`;

@@ -671,13 +671,14 @@ async function executePaymentValidation(userId, userState, client, userStates, a
                     
                     const labelPin = (res.name || "").toLowerCase().includes('spotify') ? "DIRECCIÓN/LINK" : "PIN";
                     const pinLine = res.pin ? `📌 ${labelPin}: \`${res.pin}\`\n` : "";
+                    const urlLine = masked.accessUrl ? `🌐 Link/Servidor: ${masked.accessUrl}\n` : "";
                     const vencStr = formatVencimientoDate(res.vencimiento);
                     const vencLine = vencStr ? `📅 Vence: *${vencStr}*\n` : "";
                     const overdueLine = res.overdueAdjustment && res.overdueAdjustment.daysDeducted > 0
                         ? `⚖️ _Ajuste: se descontaron ${res.overdueAdjustment.daysDeducted} día(s) por saldo prorrateado pendiente ($${Number(res.overdueAdjustment.totalDebtAmount || 0).toLocaleString('es-CO')}) de días disfrutados anteriormente._\n`
                         : "";
                     
-                    credentialsMsg += `📺 *${masked.streamingName}*\n📧 Usuario: \`${masked.correo}\`\n🔑 Contraseña: \`${masked.clave}\`\n${pinLine}${vencLine}${overdueLine}\n`;
+                    credentialsMsg += `📺 *${masked.streamingName}*\n📧 Usuario: \`${masked.correo}\`\n🔑 Contraseña: \`${masked.clave}\`\n${urlLine}${pinLine}${vencLine}${overdueLine}\n`;
                 }
             });
 
@@ -1417,13 +1418,14 @@ async function handleAdminPaymentConfirmation(message, command, client, userStat
                     
                     const labelPin = (res.name || "").toLowerCase().includes('spotify') ? "DIRECCIÓN/LINK" : "PIN";
                     const pinLine = res.pin ? `📌 ${labelPin}: \`${res.pin}\`\n` : "";
+                    const urlLine = masked.accessUrl ? `🌐 Link/Servidor: ${masked.accessUrl}\n` : "";
                     const vencStr = formatVencimientoDate(res.vencimiento);
                     const vencLine = vencStr ? `📅 Vence: *${vencStr}*\n` : "";
                     const overdueLine = res.overdueAdjustment && res.overdueAdjustment.daysDeducted > 0
                         ? `⚖️ _Ajuste: se descontaron ${res.overdueAdjustment.daysDeducted} día(s) por saldo prorrateado pendiente ($${Number(res.overdueAdjustment.totalDebtAmount || 0).toLocaleString('es-CO')}) de días disfrutados anteriormente._\n`
                         : "";
                     
-                    credentialsMsg += `📺 *${masked.streamingName}*\n📧 Usuario: \`${masked.correo}\`\n🔑 Contraseña: \`${masked.clave}\`\n${pinLine}${vencLine}${overdueLine}\n`;
+                    credentialsMsg += `📺 *${masked.streamingName}*\n📧 Usuario: \`${masked.correo}\`\n🔑 Contraseña: \`${masked.clave}\`\n${urlLine}${pinLine}${vencLine}${overdueLine}\n`;
                 }
             });
 
