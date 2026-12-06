@@ -5366,8 +5366,10 @@ const client = IS_API_ONLY
             '--disable-gpu',
             '--disable-extensions',
             '--disable-blink-features=AutomationControlled', // Oculta navigator.webdriver
-            '--disable-features=IsolateOrigins,site-per-process',
-            '--disable-site-isolation-trials'
+            '--disable-features=IsolateOrigins,site-per-process,AudioServiceOutOfProcess',
+            '--disable-site-isolation-trials',
+            '--disable-software-rasterizer',
+            '--js-flags=--max-old-space-size=512'
         ],
         timeout: 60000,
         protocolTimeout: 45000,
@@ -5605,6 +5607,10 @@ async function tryAutoRestoreSessionOnUnexpectedQr() {
         if (fs.existsSync(SESSION_RESTORE_GUARD)) {
             try {
                 const guard = JSON.parse(fs.readFileSync(SESSION_RESTORE_GUARD, 'utf8'));
+                if (guard && guard.backupSavedAt && guard.backupSavedAt === meta.savedAt) {
+                    console.log(`ℹ️ [Session Restore] Este respaldo (${meta.savedAt}) ya se intentó restaurar sin éxito. Manteniendo QR_READY.`);
+                    return false;
+                }
                 if (guard && guard.attemptedAt && (Date.now() - guard.attemptedAt) < 15 * 60 * 1000) {
                     console.log('ℹ️ [Session Restore] Ya se intentó restaurar la sesión en los últimos 15 min. Manteniendo QR_READY.');
                     return false;
@@ -14827,18 +14833,28 @@ process.on('uncaughtException', (err) => {
     console.error('🔥 Error No Capturado (El bot sigue vivo):', err);
 });
 
+let isClientInitializing = false;
+
 process.on('unhandledRejection', (reason, promise) => {
     const errObj = reason instanceof Error ? reason : new Error(String(reason));
     console.error('🔥 Promesa Rechazada sin manejo:', reason);
+    const rawMsg = String((errObj && errObj.message) || reason || '');
+    if (/Network\.getResponseBody/i.test(rawMsg)) {
+        return;
+    }
     if (isCriticalBrowserError(errObj)) {
-        console.error('🔥 [ANTI-ZOMBIE] Error crítico de navegador detectado en unhandledRejection. Reiniciando para PM2...');
-        process.exit(1);
+        if (isClientInitializing || isShuttingDown || isAutoRestoringSession || isAntiZombieExiting) {
+            console.warn('⚠️ [ANTI-ZOMBIE] Error de navegador durante arranque/cierre ignorado sin matar el proceso.');
+            return;
+        }
+        safeAntiZombieExit('Error crítico de navegador detectado en unhandledRejection.');
     }
 });
 
 // Inicializar cliente de WhatsApp Web con reintentos inteligentes sin tumbar Express
 async function startClientWithRetries(maxRetries = 5) {
     for (let attempt = 1; attempt <= maxRetries; attempt++) {
+        isClientInitializing = true;
         try {
             console.log(`🤖 Inicializando cliente de WhatsApp Web (Intento ${attempt}/${maxRetries})...`);
             const fs = require('fs');
@@ -14869,6 +14885,8 @@ async function startClientWithRetries(maxRetries = 5) {
                 console.error('🔥 Se agotaron los reintentos de inicio. Forzando reinicio para PM2...');
                 process.exit(1);
             }
+        } finally {
+            isClientInitializing = false;
         }
     }
 }

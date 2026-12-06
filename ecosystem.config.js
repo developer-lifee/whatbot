@@ -13,7 +13,8 @@ module.exports = {
         WA_WORKER_URL: 'http://127.0.0.1:3001'
       },
       max_memory_restart: '700M',
-      restart_delay: 1500
+      restart_delay: 1500,
+      kill_timeout: 8000
     },
     {
       name: 'whatbot',
@@ -25,7 +26,8 @@ module.exports = {
         PORT: 3001
       },
       max_memory_restart: '1800M',
-      restart_delay: 3000
+      restart_delay: 3000,
+      kill_timeout: 15000
     },
     {
       name: 'sheerit-saas-worker',
@@ -39,7 +41,8 @@ module.exports = {
         WA_WORKER_URL: 'http://127.0.0.1:3001'
       },
       max_memory_restart: '1500M',
-      restart_delay: 3000
+      restart_delay: 3000,
+      kill_timeout: 15000
     }
   ]
 };

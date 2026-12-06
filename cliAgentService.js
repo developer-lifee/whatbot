@@ -93,7 +93,10 @@ async function callAgyCli(prompt, systemInstruction = "Eres Antigravity CLI, asi
             if (conversationId) {
                 agyArgs.push('--conversation', conversationId);
             }
-            const { stdout, stderr } = await execFileAsync(agyBin, agyArgs, {
+            const useNice = process.platform === 'linux' && fs.existsSync('/usr/bin/nice');
+            const execBin = useNice ? '/usr/bin/nice' : agyBin;
+            const execArgs = useNice ? ['-n', '10', agyBin, ...agyArgs] : agyArgs;
+            const { stdout, stderr } = await execFileAsync(execBin, execArgs, {
                 cwd: REPO_DIR,
                 encoding: 'utf8',
                 timeout: dynamicTimeoutMs,

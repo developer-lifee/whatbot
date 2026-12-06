@@ -2028,8 +2028,10 @@ async function startTenantSession(tenantId, options = {}) {
           '--disable-gpu',
           '--disable-extensions',
           '--disable-blink-features=AutomationControlled',
-          '--disable-features=IsolateOrigins,site-per-process',
-          '--disable-site-isolation-trials'
+          '--disable-features=IsolateOrigins,site-per-process,AudioServiceOutOfProcess',
+          '--disable-site-isolation-trials',
+          '--disable-software-rasterizer',
+          '--js-flags=--max-old-space-size=384'
         ],
         timeout: 60000,
         protocolTimeout: 180000
@@ -2591,6 +2593,32 @@ async function autoRestoreSavedSessions() {
     }
   } catch (err) {
     console.warn('[SaaS Bot] Error restaurando sesiones guardadas:', err.message);
+  }
+}
+
+async function gracefulShutdownAllSessions() {
+  const tasks = [];
+  for (const [id, stateObj] of sessions.entries()) {
+    if (!stateObj) continue;
+    stateObj.manualStop = true;
+    try { if (stateObj.authReadyInterval) clearInterval(stateObj.authReadyInterval); } catch (_) {}
+    try { if (stateObj.healthInterval) clearInterval(stateObj.healthInterval); } catch (_) {}
+    stateObj.authReadyInterval = null;
+    stateObj.healthInterval = null;
+
+    if (stateObj.client && typeof stateObj.client.destroy === 'function') {
+      tasks.push(
+        Promise.race([
+          stateObj.client.destroy().catch(() => {}),
+          new Promise(resolve => setTimeout(resolve, 9000))
+        ]).then(() => {
+          console.log(`🛑 [SaaS Bot #${id}] Chromium cerrado ordenadamente (IndexedDB preservada).`);
+        })
+      );
+    }
+  }
+  if (tasks.length > 0) {
+    await Promise.allSettled(tasks);
   }
 }
 
@@ -3733,6 +3761,7 @@ module.exports = {
   detectExplicitHumanHandoffRequest,
   buildRichAudioHistorySummary,
   autoRestoreSavedSessions,
+  gracefulShutdownAllSessions,
   getCurrentMonthKey,
   parseDecisionMeta,
   analyzeTenantImprovement,

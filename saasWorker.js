@@ -53,3 +53,27 @@ process.on('uncaughtException', (err) => {
 process.on('unhandledRejection', (reason) => {
   console.error('🔥 [sheerit-saas-worker] Promesa rechazada sin manejo:', reason);
 });
+
+let isSaasShuttingDown = false;
+async function gracefulSaasShutdown(signal) {
+  if (isSaasShuttingDown) return;
+  isSaasShuttingDown = true;
+  console.log(`\n🛑 [sheerit-saas-worker] Señal ${signal} recibida. Cerrando Chromium SaaS ordenadamente...`);
+  try {
+    if (typeof saasBotManager.gracefulShutdownAllSessions === 'function') {
+      await Promise.race([
+        saasBotManager.gracefulShutdownAllSessions(),
+        new Promise(resolve => setTimeout(resolve, 11000))
+      ]);
+    }
+  } catch (err) {
+    console.warn('[sheerit-saas-worker] Error en cierre ordenado:', err.message);
+  }
+  try {
+    server.close();
+  } catch (_) {}
+  process.exit(0);
+}
+
+process.on('SIGINT', () => gracefulSaasShutdown('SIGINT'));
+process.on('SIGTERM', () => gracefulSaasShutdown('SIGTERM'));
