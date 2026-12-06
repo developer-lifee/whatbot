@@ -9570,15 +9570,17 @@ REGLAS:
         const isRecentPaymentState = currentStateData && paymentConfirmationStatesList.includes(currentStateData.state) && (!currentStateData.timestamp || (Date.now() - currentStateData.timestamp < 4 * 3600 * 1000));
         const hasPaymentWord = lowerBody.includes('qr') || lowerBody.includes('barras') || lowerBody.includes('pago') || lowerBody.includes('comprobante') || lowerBody.includes('recibo') || lowerBody.includes('abono') || lowerBody.includes('transferencia');
         const isPurchaseOrPriceQuery = /\b(comprar|precio|valor|cu[aá]nto\s+cuesta|cotizar|renovar|renovaci[oó]n|pagu[eé]|pagar|pago|anticipad[oa]|adelantad[oa]|vence|vencimiento|cuentas?\s+bancarias?)\b/i.test(lowerBody);
-        const isAccessLossOrSupportComplaint = /\b(no\s+(tengo|tendr[eé]|voy\s+a\s+tener)\s+acceso|no\s+he\s+tenido\s+acceso|sin\s+acceso|no\s+funciona|ni\s+ayer|desactivad[oa]|suspendid[oa]|vencid[oa]|no\s+me\s+deja\s+entrar)\b/i.test(lowerBody);
+        const hasExplicit2faWord = /\b(c[oó]dig[oó]+|code|2fa|token)\b/i.test(lowerBody);
+        const isPasswordIssueReport = /\b(contrase[nñ]a|contrasena|clave)\b/i.test(lowerBody) && !hasExplicit2faWord;
+        const isAccessLossOrSupportComplaint = isPasswordIssueReport || /\b(no\s+(tengo|tendr[eé]|voy\s+a\s+tener)\s+acceso|no\s+he\s+tenido\s+acceso|sin\s+acceso|no\s+funciona|ni\s+ayer|desactivad[oa]|suspendid[oa]|vencid[oa]|no\s+me\s+deja\s+entrar)\b/i.test(lowerBody);
         const isBankingOrNonStreamingContext = /\b(cuentas?\s+bancarias?|banco|nequi|bancolombia|daviplata|tarjeta|salir\s+del\s+pa[ií]s)\b/i.test(lowerBody);
         const hasAccessRequestKeyword = !isPurchaseOrPriceQuery && !isAccessLossOrSupportComplaint && !isBankingOrNonStreamingContext && (lowerBody.includes('necesito acceso') || lowerBody.includes('dame acceso') || lowerBody.includes('quiero acceso') || /\bacceso\s+a\s+(la\s+|mi\s+)?(cuenta|plataforma|netflix|disney|amazon|prime|claude|max|hbo|spotify|youtube|gpt|chatgpt)\b/i.test(lowerBody));
         const hasExplicitCodeKeyword = wantsCodeKeywords.some(kw => lowerBody.includes(kw)) || hasAccessRequestKeyword || /\b(c[oó]dig[oó]+|code)\b/i.test(lowerBody) || /clau(de)?\s*code/i.test(lowerBody);
         const isPaymentOrReceipt = (isRecentPaymentState && (hasPaymentWord || (!hasExplicitCodeKeyword && !isCodeScreenFromImage))) || (hasVisualMedia && hasPaymentWord);
-        let hasCodeKeyword = (hasExplicitCodeKeyword || isCodeScreenFromImage) && !isPaymentOrReceipt && !(isAccessLossOrSupportComplaint && !/\b(c[oó]dig[oó]+|code|2fa|token)\b/i.test(lowerBody));
+        let hasCodeKeyword = (hasExplicitCodeKeyword || isCodeScreenFromImage) && !isPaymentOrReceipt && !(isAccessLossOrSupportComplaint && !hasExplicit2faWord);
         const { isCodeFailureReport } = require('./totpService');
         const isGenericAckOnly = /^(ya|listo)[\s?!.]*$/i.test(lowerBody.trim());
-        const isCodeFollowUpMsg = isCodeFailureReport(lowerBody) || /^(ya\s*(lo\s*)?(envi[eé]|ped[ií]|solicit[eé]|mand[eé])|ya|listo|no\s*(me\s*)?llega|no\s+lo\s+tengo|a[uú]n\s+no|todav[ií]a\s+no)[\s?!.]*$/i.test(lowerBody.trim()) || (lowerBody.split(/\s+/).length <= 6 && (lowerBody.includes('ya lo envie') || lowerBody.includes('ya lo envié') || lowerBody.includes('ya lo pedi') || lowerBody.includes('ya lo pedí') || lowerBody.includes('no lo tengo') || lowerBody.includes('no me llega')));
+        const isCodeFollowUpMsg = !isPasswordIssueReport && (isCodeFailureReport(lowerBody) || /^(ya\s*(lo\s*)?(envi[eé]|ped[ií]|solicit[eé]|mand[eé])|ya|listo|no\s*(me\s*)?llega|no\s+lo\s+tengo|a[uú]n\s+no|todav[ií]a\s+no)[\s?!.]*$/i.test(lowerBody.trim()) || (lowerBody.split(/\s+/).length <= 6 && (lowerBody.includes('ya lo envie') || lowerBody.includes('ya lo envié') || lowerBody.includes('ya lo pedi') || lowerBody.includes('ya lo pedí') || lowerBody.includes('no lo tengo') || lowerBody.includes('no me llega'))));
         if (!hasCodeKeyword && !isPaymentOrReceipt && !isRecentPaymentState && isCodeFollowUpMsg) {
             const recentHist = (await getChatHistoryText(message).catch(() => '')).toLowerCase();
             const histLines = recentHist.split('\n').map(l => l.trim()).filter(Boolean);
@@ -10804,12 +10806,13 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
     
     const isPasswordQuery = [
         'no entra la clave', 'no entra la contraseña', 'no me sirve la clave', 'no me sirve la contraseña',
-        'cual es la clave', 'cuál es la clave', 'cual es la contraseña', 'cuál es la contraseña',
+        'no funciona la clave', 'no funciona la contraseña', 'clave no funciona', 'contraseña no funciona',
+        'contraseña no es correcta', 'cual es la clave', 'cuál es la clave', 'cual es la contraseña', 'cuál es la contraseña',
         'olvide la clave', 'olvidé la clave', 'olvide la contraseña', 'olvidé la contraseña',
         'contraseña incorrecta', 'contraseñas incorrectas', 'clave incorrecta', 'claves incorrectas',
         'contraseña invalida', 'contraseña inválida', 'clave invalida', 'clave inválida',
         'error de contraseña', 'error de clave', 'no da la clave', 'no da la contraseña'
-    ].some(kw => inputLower.includes(kw));
+    ].some(kw => inputLower.includes(kw)) || /\b(contrase[nñ]a|contrasena|clave)\b[\s\S]{0,40}\b(no\s+funciona|no\s+sirve|no\s+entra|incorrecta|inv[aá]lida|no\s+es\s+correcta)\b/i.test(inputLower);
 
     if (isPasswordQuery) {
         console.log(`[Fast-Track Password] Interceptado reporte de clave/contraseña para @${userId}`);
