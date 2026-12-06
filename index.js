@@ -5615,6 +5615,26 @@ client.on('ready', () => {
     qrReadyHeartbeatCount = 0;
     broadcastSseEvent('status', { status: currentWhatsappStatus });
 
+    const syncLiveConnectedNumber = (tag) => {
+        try {
+            const wid = client && client.info && client.info.wid;
+            if (!wid || !wid.user || wid.server === 'lid') return false;
+            const { syncConnectedWhatsAppNumber } = require('./supportScheduleService');
+            const syncRes = syncConnectedWhatsAppNumber(wid.user, tag);
+            if (syncRes && syncRes.number) {
+                broadcastSseEvent('status', { status: currentWhatsappStatus, phone: syncRes.number });
+                return true;
+            }
+        } catch (syncErr) {
+            console.warn('⚠️ [WhatsApp Global] Error sincronizando número conectado:', syncErr.message);
+        }
+        return false;
+    };
+
+    if (!syncLiveConnectedNumber('client.ready')) {
+        setTimeout(() => syncLiveConnectedNumber('client.ready.delayed'), 3000);
+    }
+
     const { setAlertCallback } = require('./googleAuthService');
     setAlertCallback(async (serviceName, authUrl) => {
         try {

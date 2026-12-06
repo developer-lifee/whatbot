@@ -224,11 +224,13 @@ app.post('/api/admin/heavy-tickets/:id/comments', express.json(), async (req, re
 // Endpoint to read human support schedule configuration
 app.get('/api/admin/support-schedule', async (req, res) => {
     try {
-        const { getSupportScheduleConfig, isSupportOpen } = require('../supportScheduleService');
+        const { getSupportScheduleConfig, isSupportOpen, getActiveWhatsAppContactNumber } = require('../supportScheduleService');
         const config = getSupportScheduleConfig();
         const supportStatus = await isSupportOpen();
+        const activePhone = getActiveWhatsAppContactNumber(ctx.getClient ? ctx.getClient() : null);
         res.json({
             ...config,
+            whatsapp_contact_number: activePhone,
             is_open: supportStatus.open,
             reason: supportStatus.reason
         });
@@ -299,12 +301,14 @@ app.post('/api/admin/reminders/:id/test', async (req, res) => {
 
 // GET Public Support & Contact Configuration for Frontend Website
 app.get('/api/public/support-config', async (req, res) => {
+    res.set('Cache-Control', 'no-store, no-cache, must-revalidate');
     try {
-        const { getSupportScheduleConfig, isSupportOpen } = require('../supportScheduleService');
+        const { getSupportScheduleConfig, isSupportOpen, getActiveWhatsAppContactNumber } = require('../supportScheduleService');
         const config = getSupportScheduleConfig();
         const supportStatus = await isSupportOpen();
+        const activePhone = getActiveWhatsAppContactNumber(ctx.getClient ? ctx.getClient() : null);
         res.json({
-            whatsapp_contact_number: config.whatsapp_contact_number || "573118587974",
+            whatsapp_contact_number: activePhone || "573118587974",
             is_open: supportStatus.open,
             reason: supportStatus.reason,
             weekday_start: config.weekday_start,

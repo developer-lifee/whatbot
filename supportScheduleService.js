@@ -49,6 +49,52 @@ function saveSupportScheduleConfig(config) {
   }
 }
 
+function normalizeWhatsAppContactNumber(rawPhone) {
+  if (!rawPhone) return null;
+  let clean = String(rawPhone).replace(/\D/g, '');
+  if (!clean) return null;
+  if (clean.length === 10 && clean.startsWith('3')) {
+    clean = '57' + clean;
+  }
+  if (clean.length < 10 || clean.length > 15) return null;
+  return clean;
+}
+
+function syncConnectedWhatsAppNumber(rawPhone, source = 'whatsapp-ready') {
+  const cleanNum = normalizeWhatsAppContactNumber(rawPhone);
+  if (!cleanNum) return { updated: false, previous: null, number: null };
+
+  global.__SHEERIT_ACTIVE_WA_NUMBER = cleanNum;
+
+  const config = getSupportScheduleConfig();
+  const prev = normalizeWhatsAppContactNumber(config.whatsapp_contact_number) || config.whatsapp_contact_number || null;
+  if (prev !== cleanNum) {
+    config.whatsapp_contact_number = cleanNum;
+    saveSupportScheduleConfig(config);
+    console.log(`🔄 [WhatsApp Global] Número oficial sincronizado automáticamente (${prev || 'N/A'} → ${cleanNum}) [${source}]`);
+    return { updated: true, previous: prev, number: cleanNum };
+  }
+  return { updated: false, previous: prev, number: cleanNum };
+}
+
+function getActiveWhatsAppContactNumber(waClient = null) {
+  const wid = waClient && waClient.info && waClient.info.wid;
+  if (wid && wid.user && wid.server !== 'lid') {
+    const liveNum = normalizeWhatsAppContactNumber(wid.user);
+    if (liveNum) {
+      global.__SHEERIT_ACTIVE_WA_NUMBER = liveNum;
+      return liveNum;
+    }
+  }
+  const config = getSupportScheduleConfig();
+  const configNum = normalizeWhatsAppContactNumber(config.whatsapp_contact_number);
+  if (configNum) {
+    global.__SHEERIT_ACTIVE_WA_NUMBER = configNum;
+    return configNum;
+  }
+  return global.__SHEERIT_ACTIVE_WA_NUMBER || DEFAULT_CONFIG.whatsapp_contact_number;
+}
+
 /**
  * Checks if support is currently open (active)
  * Returns { open: boolean, reason: string }
@@ -664,6 +710,9 @@ function shouldSuppressOfflineForPayment(messageOrText, hasMedia = false) {
 module.exports = {
   getSupportScheduleConfig,
   saveSupportScheduleConfig,
+  normalizeWhatsAppContactNumber,
+  syncConnectedWhatsAppNumber,
+  getActiveWhatsAppContactNumber,
   isSupportOpen,
   getQueuePosition,
   checkUpcomingDayCoverage,
