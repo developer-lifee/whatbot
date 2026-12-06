@@ -1920,7 +1920,7 @@ async function syncMissedTenantMessages(tenantId, client) {
         });
         if (isDuplicate) continue;
 
-        const metaJson = JSON.stringify({ syncedFromHistory: true, waMessageId });
+        const metaJson = JSON.stringify({ syncedFromHistory: true, waMessageId: waMsgId });
         await pool.query(
           `INSERT INTO saas_bot_messages_log (tenant_id, customer_jid, direction, message_type, body, decision_meta, created_at)
            VALUES (?, ?, ?, ?, ?, ?, FROM_UNIXTIME(?))`,
