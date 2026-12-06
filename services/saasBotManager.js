@@ -2303,13 +2303,13 @@ async function startTenantSession(tenantId, options = {}) {
       clearStartupWatchdog();
       clearAuthReadyInterval();
       const errMsg = initErr?.message || 'No se pudo iniciar WhatsApp Web';
-      if (!stateObj.manualStop && attempt < 3 && /Minified invariant|Execution context was destroyed|Target closed|Protocol error/i.test(errMsg)) {
-        console.warn(`[SaaS Bot #${id}] ⚠️ Error transitorio al iniciar (intento ${attempt}/3): ${errMsg}. Reintentando en 2.5s...`);
+      if (!stateObj.manualStop && attempt < 4 && !/auth_failure|LOGOUT/i.test(errMsg)) {
+        console.warn(`[SaaS Bot #${id}] ⚠️ Error transitorio al iniciar (intento ${attempt}/4): ${errMsg}. Reintentando en 4s...`);
         stateObj.status = 'CONNECTING';
         stateObj.isStarting = true;
         stateObj.lastError = 'Reiniciando conexión con WhatsApp Web...';
         try { await client.destroy(); } catch {}
-        await sleep(2500);
+        await sleep(4000);
         if (!stateObj.manualStop) {
           startTenantSession(id, { attempt: attempt + 1, forceRestart: true }).catch(() => {});
         }

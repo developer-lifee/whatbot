@@ -160,7 +160,7 @@ async function bootstrapWWebJsClientReady(client, { logPrefix = '[WhatsApp Fix]'
       }).catch(() => false);
     } else {
       try {
-        await withTimeout(client.attachEventListeners(), 15000, 'attachEventListeners timeout (15s)');
+        await withTimeout(client.attachEventListeners(), 35000, 'attachEventListeners timeout (35s)');
         attachedInPage = true;
         console.log(`🔧 ${logPrefix} Listeners de eventos adjuntados correctamente.`);
       } catch (attErr) {
