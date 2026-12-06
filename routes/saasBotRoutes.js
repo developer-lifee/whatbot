@@ -1227,6 +1227,22 @@ function registerSaasBotRoutes(app, routeContext = {}) {
     }
   });
 
+  app.post('/api/saas-bot/chats/:chatId/learn-from-manual', requireSaasTenant, express.json(), async (req, res) => {
+    try {
+      const chatId = decodeURIComponent(String(req.params.chatId || ''));
+      const manualText = String(req.body?.manualText || '').trim();
+      const incomingText = req.body?.incomingText ? String(req.body.incomingText).trim() : null;
+      const result = await saasBotManager.proposeLearningFromManualReply(req.tenantId, {
+        customerJid: chatId,
+        manualText,
+        incomingText
+      });
+      res.json({ success: true, ...result });
+    } catch (err) {
+      res.status(400).json({ success: false, message: err.message });
+    }
+  });
+
   app.post('/api/saas-bot/simulate', requireSaasTenant, express.json(), async (req, res) => {
     try {
       const { messages, history, humanPaused } = req.body || {};

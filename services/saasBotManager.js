@@ -2270,6 +2270,11 @@ async function startTenantSession(tenantId, options = {}) {
         }
 
         await logTenantMessage(id, targetChat, 'out', 'human', manualBody);
+        if (manualBody && !manualBody.startsWith('[') && manualBody.length >= 18) {
+          proposeLearningFromManualReply(id, { customerJid: targetChat, manualText: manualBody }).catch((learnErr) => {
+            console.warn(`[SaaS Bot #${id}] Error en aprendizaje automático desde WhatsApp manual:`, learnErr.message);
+          });
+        }
       } catch (e) {
         console.warn(`[SaaS Bot #${id}] Error en listener message_create:`, e.message);
       }
@@ -2561,6 +2566,11 @@ async function sendManualFlowToChat(tenantId, chatId, { audioIds = [], text = ''
   }
 
   await logTenantMessage(id, chatId, 'out', msgType, logSummary);
+  if (cleanText && cleanText.length >= 18) {
+    proposeLearningFromManualReply(id, { customerJid: chatId, manualText: cleanText }).catch((learnErr) => {
+      console.warn(`[SaaS Bot #${id}] Error en aprendizaje automático desde respuesta manual:`, learnErr.message);
+    });
+  }
   return { sent: true, summary: logSummary, pauseState: getChatPauseState(id, chatId) };
 }
 
@@ -3459,6 +3469,121 @@ const SAAS_ADDON_CATALOG = {
   custom_debounce: { key: 'custom_debounce', label: 'Ventana de Agrupación Configurable (30s)', price: 10000 }
 };
 
+function isPersonalSelfServiceTenant(tenant) {
+  if (!tenant) return false;
+  const paid = Number(tenant.amount_paid || 0);
+  const pName = String(tenant.plan_name || '').toLowerCase();
+  const looksPersonalName = /personal|starter|10k|20k|esencial\s*\(150|plus\s*\(400/i.test(pName)
+    && !/negocio|pro|scale|30k|60k|90k|140k/i.test(pName);
+  if (looksPersonalName) return true;
+  return paid > 0 && paid <= 25000;
+}
+
+/**
+ * Capa 1 de autoaprendizaje: analiza respuestas manuales del dueño para detectar reglas reutilizables.
+ * En planes personales ($10k-$20k) auto-aplica con confianza >= 0.85 (siempre reversible en 1 clic).
+ * En planes de negocio ($30k/$60k+) las deja propuestas para aprobación manual.
+ */
+async function proposeLearningFromManualReply(tenantId, { customerJid, manualText, incomingText = null, forceProposeOnly = false } = {}) {
+  await ensureSaasBotTables();
+  const cleanManual = String(manualText || '').trim();
+  if (cleanManual.length < 18) {
+    return { learned: false, reason: 'too_short' };
+  }
+  const trivialRegex = /^(ok|okay|listo|gracias|hola|buenas|dale|perfecto|claro|si|sí|no|vale|genial|excelente|\d+|https?:\/\/\S+)[!.,?\s]*$/i;
+  if (trivialRegex.test(cleanManual)) {
+    return { learned: false, reason: 'trivial' };
+  }
+
+  const tenant = await getTenantById(tenantId);
+  if (!tenant) return { learned: false, reason: 'tenant_not_found' };
+
+  const cleanJid = String(customerJid || '').trim();
+  let lastInbound = incomingText ? String(incomingText).trim() : '';
+  if (!lastInbound && cleanJid) {
+    const [inRows] = await pool.query(
+      `SELECT body FROM saas_bot_messages_log
+       WHERE tenant_id = ? AND customer_jid = ? AND direction = 'in'
+       ORDER BY id DESC LIMIT 1`,
+      [tenant.id, cleanJid]
+    );
+    if (inRows.length > 0) lastInbound = String(inRows[0].body || '').trim();
+  }
+
+  const [dupRows] = await pool.query(
+    `SELECT id FROM saas_bot_improvements
+     WHERE tenant_id = ?
+       AND created_at >= DATE_SUB(NOW(), INTERVAL 24 HOUR)
+       AND (bot_reply = ? OR (customer_jid = ? AND created_at >= DATE_SUB(NOW(), INTERVAL 2 MINUTE)))
+     LIMIT 1`,
+    [tenant.id, cleanManual, cleanJid]
+  );
+  if (dupRows.length > 0) {
+    return { learned: false, reason: 'duplicate' };
+  }
+
+  const { callDeepSeek } = require('../aiService');
+  const systemInstruction =
+    'Eres un analizador de aprendizaje automático para bots de WhatsApp. Responde ÚNICAMENTE con JSON válido.';
+  const prompt =
+    `Negocio/Asistente: "${tenant.business_name || tenant.owner_name}" (Tipo: ${isPersonalSelfServiceTenant(tenant) ? 'Asistente Personal' : 'Negocio'})\n` +
+    (lastInbound ? `Mensaje previo del contacto: "${lastInbound.slice(0, 400)}"\n` : '') +
+    `Respuesta manual del dueño: "${cleanManual.slice(0, 800)}"\n\n` +
+    `Evalúa si la respuesta manual contiene una regla REUTILIZABLE (ej: precio, horario, política, pregunta frecuente, preferencia de trato o recordatorio útil para futuras conversaciones) o si es un dato único/temporal (ej: número de guía, dirección puntual de alguien, saludo sin regla).\n` +
+    `Responde exactamente en JSON:\n` +
+    `{\n` +
+    `  "is_reusable": boolean,\n` +
+    `  "confidence": number (0.0 a 1.0),\n` +
+    `  "explanation_plain": "Explicación corta en español claro de qué aprendió el bot",\n` +
+    `  "practical_proposal": "Resumen corto de cómo ayudará esto en futuras respuestas",\n` +
+    `  "proposed_prompt_addition": "Regla breve y directa (máximo 2 líneas) para agregar a las instrucciones del bot"\n` +
+    `}`;
+
+  let parsed = null;
+  try {
+    const raw = await withTimeout(
+      callDeepSeek(prompt, systemInstruction, true),
+      10000,
+      'Timeout analizando aprendizaje manual'
+    );
+    parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+  } catch (err) {
+    console.warn(`[SaaS Bot #${tenant.id}] No se pudo evaluar aprendizaje manual:`, err.message);
+    return { learned: false, reason: 'ai_error' };
+  }
+
+  if (!parsed || !parsed.is_reusable || Number(parsed.confidence || 0) < 0.7 || !String(parsed.proposed_prompt_addition || '').trim()) {
+    return { learned: false, reason: 'not_reusable' };
+  }
+
+  const explanation = String(parsed.explanation_plain || 'Regla aprendida automáticamente de tu respuesta manual.').trim().slice(0, 500);
+  const proposal = String(parsed.practical_proposal || 'El bot aplicará esta respuesta en consultas similares futuras.').trim().slice(0, 500);
+  const addition = String(parsed.proposed_prompt_addition || '').trim().slice(0, 600);
+
+  const [ins] = await pool.query(
+    `INSERT INTO saas_bot_improvements
+     (tenant_id, message_log_id, customer_jid, incoming_text, bot_reply, client_question,
+      explanation_plain, scope, practical_proposal, proposed_prompt_addition,
+      quoted_price_cop, billing_status, status)
+     VALUES (?, NULL, ?, ?, ?, '[Aprendizaje automático desde respuesta manual]', ?, 'prompt_config', ?, ?, 0, 'free', 'proposed')`,
+    [tenant.id, cleanJid || null, lastInbound || null, cleanManual, explanation, proposal, addition]
+  );
+
+  const isPersonal = isPersonalSelfServiceTenant(tenant);
+  if (isPersonal && !forceProposeOnly && Number(parsed.confidence) >= 0.85) {
+    try {
+      await applyTenantImprovement(tenant.id, ins.insertId);
+      console.log(`[SaaS Bot #${tenant.id}] 🧠 Autoaprendizaje aplicado automáticamente (#${ins.insertId}).`);
+      return { learned: true, autoApplied: true, improvementId: ins.insertId };
+    } catch (applyErr) {
+      console.warn(`[SaaS Bot #${tenant.id}] No se pudo auto-aplicar mejora #${ins.insertId}:`, applyErr.message);
+    }
+  }
+
+  console.log(`[SaaS Bot #${tenant.id}] 💡 Aprendizaje #${ins.insertId} propuesto para revisión en panel.`);
+  return { learned: true, autoApplied: false, improvementId: ins.insertId };
+}
+
 function getTenantBillingBreakdown(tenant) {
   const plan = String(tenant?.plan_name || '').toLowerCase();
   let base = Number(tenant?.amount_paid || 0);
@@ -3621,7 +3746,67 @@ async function runSaasBillingCheck(waClient = null) {
 const ERRORS_BOT_GROUP_ID = '120363427163636523@g.us';
 
 /**
- * Crea un ticket de soporte técnico / bug reportado por un cliente SaaS y lo notifica al grupo Errors bot.
+ * Capa 2 de autodiagnóstico: contrasta un ticket recién reportado contra tickets resueltos previos y guías de plataforma.
+ */
+async function diagnoseSaasBugWithResolvedHistory(tenant, { title, category, description, stepsToReproduce } = {}) {
+  await ensureSaasBotTables();
+  const [resolvedRows] = await pool.query(
+    `SELECT id, category, title, admin_notes
+     FROM saas_bot_bug_tickets
+     WHERE status IN ('resolved', 'closed') AND admin_notes IS NOT NULL AND TRIM(admin_notes) != ''
+     ORDER BY id DESC LIMIT 25`
+  );
+
+  const resolvedContext = resolvedRows
+    .map(r => `#${r.id} [${r.category}] ${String(r.title || '').slice(0, 90)} -> Solución: ${String(r.admin_notes || '').slice(0, 240)}`)
+    .join('\n');
+
+  const { callDeepSeek } = require('../aiService');
+  const systemInstruction =
+    'Eres un asistente de soporte técnico de Sheerit Bot Studio. Responde ÚNICAMENTE con JSON válido y siempre en español profesional orientado al cliente (SIN nombres de archivos, commits, funciones, modelos de IA ni detalles internos de servidor).';
+  const prompt =
+    `Nuevo reporte (Plan: ${isPersonalSelfServiceTenant(tenant) ? 'Personal Autoservicio' : 'Negocio'}):\n` +
+    `Categoría: ${category || 'bug'}\n` +
+    `Título: ${String(title || '').slice(0, 180)}\n` +
+    `Descripción: ${String(description || '').slice(0, 600)}\n` +
+    (stepsToReproduce ? `Pasos: ${String(stepsToReproduce).slice(0, 300)}\n` : '') +
+    `\nGuías base verificadas de la plataforma:\n` +
+    `- Conexión/QR/código 8 dígitos: si cambió a Conectando o desconectado, refrescar QR o usar código de 8 dígitos desde el panel; mensajes previos mientras estuvo desconectado no se importan retroactivamente.\n` +
+    `- Chat en Manual / no responde: cuando escribes desde tu celular el bot pausa el chat 30 min (configurable); reactívalo en 1 clic en Chats en Vivo.\n` +
+    `- Anuncios Clic a WhatsApp: los saludos iniciales automáticos del anuncio no pausan el bot y se marcan como Saludo anuncio.\n` +
+    `- Notas de voz: ya hay respaldo automático de transcripción y envío sin etiqueta de reenviado.\n` +
+    `- Cuota mensual: verifica que el bot esté activo en el panel y que no haya alcanzado el límite mensual de mensajes IA.\n\n` +
+    `Historial de casos resueltos:\n${resolvedContext || '(sin casos previos)'}\n\n` +
+    `Responde exactamente en JSON:\n` +
+    `{\n` +
+    `  "matched_known_issue": boolean,\n` +
+    `  "matched_ticket_id": number | null,\n` +
+    `  "confidence": number (0.0 a 1.0),\n` +
+    `  "client_guidance": "Explicación clara, amable y accionable para el cliente (máximo 350 caracteres, cero tecnicismos internos)"\n` +
+    `}`;
+
+  try {
+    const raw = await withTimeout(
+      callDeepSeek(prompt, systemInstruction, true),
+      10000,
+      'Timeout en autodiagnóstico de ticket'
+    );
+    const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    if (!parsed || typeof parsed !== 'object') return null;
+    return {
+      matched_known_issue: Boolean(parsed.matched_known_issue),
+      matched_ticket_id: parsed.matched_ticket_id ? Number(parsed.matched_ticket_id) : null,
+      confidence: Number(parsed.confidence || 0),
+      client_guidance: String(parsed.client_guidance || '').trim()
+    };
+  } catch (err) {
+    console.warn('[SaaS BugTicket AutoDiag] Error en diagnóstico:', err.message);
+    return null;
+  }
+}
+
+/**
+ * Crea un ticket de soporte técnico / bug reportado por un cliente SaaS y aplica Capa 2 de autodiagnóstico.
  */
 async function createSaasBugTicket(tenantId, payload = {}, waClient = null) {
   await ensureSaasBotTables();
@@ -3634,43 +3819,84 @@ async function createSaasBugTicket(tenantId, payload = {}, waClient = null) {
     throw new Error('Debes indicar un título y una descripción del bug.');
   }
 
+  const tenant = await getTenantById(tenantId);
+  const isPersonal = isPersonalSelfServiceTenant(tenant);
+  const diagnosis = await diagnoseSaasBugWithResolvedHistory(tenant, {
+    title,
+    category,
+    description,
+    stepsToReproduce
+  }).catch(() => null);
+
+  let initialStatus = 'reported';
+  let initialNotes = null;
+  let autoResolved = false;
+  let autoSuggestion = null;
+  const matchedTicketId = (diagnosis && diagnosis.matched_ticket_id) || null;
+
+  if (isPersonal) {
+    if (diagnosis && diagnosis.matched_known_issue && diagnosis.confidence >= 0.75 && diagnosis.client_guidance) {
+      initialStatus = 'resolved';
+      initialNotes = diagnosis.client_guidance;
+      autoResolved = true;
+      autoSuggestion = diagnosis.client_guidance;
+    } else {
+      initialNotes = (diagnosis && diagnosis.client_guidance) ||
+        'Tu reporte quedó registrado en modo autoservicio. Revisa las guías de reconexión y configuración en tu panel.';
+      autoSuggestion = initialNotes;
+    }
+  } else if (diagnosis && diagnosis.matched_known_issue && diagnosis.confidence >= 0.7 && diagnosis.client_guidance) {
+    autoSuggestion = diagnosis.client_guidance;
+  }
+
   const [insRes] = await pool.query(
-    `INSERT INTO saas_bot_bug_tickets (tenant_id, title, category, description, steps_to_reproduce, status)
-     VALUES (?, ?, ?, ?, ?, 'reported')`,
-    [tenantId, title, category, description, stepsToReproduce]
+    `INSERT INTO saas_bot_bug_tickets (tenant_id, title, category, description, steps_to_reproduce, status, admin_notes, resolved_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ${autoResolved ? 'NOW()' : 'NULL'})`,
+    [tenantId, title, category, description, stepsToReproduce, initialStatus, initialNotes]
   );
 
   let whatsappNotified = false;
-  try {
-    const tenant = await getTenantById(tenantId);
-    if (waClient && typeof waClient.sendMessage === 'function') {
-      const catLabels = {
-        bug: '🐛 Bug de plataforma',
-        simulator: '🧪 Modo Prueba / Simulador',
-        whatsapp: '📱 Conexión WhatsApp',
-        audios: '🎙️ Audios / Flujos',
-        feature: '✨ Solicitud técnica'
-      };
-      const waMsg =
-        `🐛 *NUEVO TICKET DE BUG SAAS (#${insRes.insertId})*\n\n` +
-        `🏢 *Negocio:* ${tenant?.business_name || `Tenant #${tenantId}`} (ID #${tenantId})\n` +
-        `👤 *Cliente:* ${tenant?.owner_name || 'N/A'}${tenant?.wa_phone ? ` (+${tenant.wa_phone})` : ''}\n` +
-        `📂 *Categoría:* ${catLabels[category] || category}\n` +
-        `📌 *Título:* ${title}\n\n` +
-        `📝 *Descripción:*\n${description}` +
-        (stepsToReproduce ? `\n\n🔁 *Pasos para reproducir:*\n${stepsToReproduce}` : '') +
-        `\n\n📊 *Estado inicial:* Reportado (visible en /mi-bot → Soporte & Bugs)`;
+  if (!isPersonal) {
+    try {
+      if (waClient && typeof waClient.sendMessage === 'function') {
+        const catLabels = {
+          bug: '🐛 Bug de plataforma',
+          simulator: '🧪 Modo Prueba / Simulador',
+          whatsapp: '📱 Conexión WhatsApp',
+          audios: '🎙️ Audios / Flujos',
+          feature: '✨ Solicitud técnica'
+        };
+        const diagBlock = autoSuggestion
+          ? `\n\n💡 *Posible antecedente resuelto:* ${matchedTicketId ? `Ticket #${matchedTicketId}` : 'Guía conocida'}\n${autoSuggestion}`
+          : '';
+        const waMsg =
+          `🐛 *NUEVO TICKET DE BUG SAAS (#${insRes.insertId})*\n\n` +
+          `🏢 *Negocio:* ${tenant?.business_name || `Tenant #${tenantId}`} (ID #${tenantId})\n` +
+          `👤 *Cliente:* ${tenant?.owner_name || 'N/A'}${tenant?.wa_phone ? ` (+${tenant.wa_phone})` : ''}\n` +
+          `📂 *Categoría:* ${catLabels[category] || category}\n` +
+          `📌 *Título:* ${title}\n\n` +
+          `📝 *Descripción:*\n${description}` +
+          (stepsToReproduce ? `\n\n🔁 *Pasos para reproducir:*\n${stepsToReproduce}` : '') +
+          diagBlock +
+          `\n\n📊 *Estado inicial:* Reportado (visible en /mi-bot → Soporte & Bugs)`;
 
-      await waClient.sendMessage(ERRORS_BOT_GROUP_ID, waMsg);
-      whatsappNotified = true;
-      await pool.query('UPDATE saas_bot_bug_tickets SET whatsapp_notified = 1 WHERE id = ?', [insRes.insertId]);
+        await waClient.sendMessage(ERRORS_BOT_GROUP_ID, waMsg);
+        whatsappNotified = true;
+        await pool.query('UPDATE saas_bot_bug_tickets SET whatsapp_notified = 1 WHERE id = ?', [insRes.insertId]);
+      }
+    } catch (err) {
+      console.warn(`[SaaS BugTicket #${insRes.insertId}] No se pudo notificar a Errors bot:`, err.message);
     }
-  } catch (err) {
-    console.warn(`[SaaS BugTicket #${insRes.insertId}] No se pudo notificar a Errors bot:`, err.message);
   }
 
   const [[ticket]] = await pool.query('SELECT * FROM saas_bot_bug_tickets WHERE id = ? LIMIT 1', [insRes.insertId]);
-  return { ticket, whatsapp_notified: whatsappNotified };
+  return {
+    ticket,
+    whatsapp_notified: whatsappNotified,
+    auto_resolved: autoResolved,
+    auto_suggestion: autoSuggestion,
+    matched_ticket_id: matchedTicketId
+  };
 }
 
 /**
@@ -3785,6 +4011,9 @@ module.exports = {
   handleEscalateCoreCommand,
   calculateTenantMonthlyTotal,
   getTenantBillingBreakdown,
+  isPersonalSelfServiceTenant,
+  proposeLearningFromManualReply,
+  diagnoseSaasBugWithResolvedHistory,
   SAAS_ADDON_CATALOG,
   resetTenantChatContext,
   formatBotBillingMessage,
