@@ -649,6 +649,22 @@ INSTRUCCIONES DE INGENIERÍA OBLIGATORIAS:
 }
 
 /**
+ * Verifica si un mensaje multimedia corresponde a una imagen válida y no a notas de voz, audios u otros archivos
+ */
+function isImageMediaMessage(m) {
+    if (!m || !m.hasMedia) return false;
+    const msgType = (m.type || (m._data && m._data.type) || '').toLowerCase();
+    const mime = ((m._data && m._data.mimetype) || m.mimetype || '').toLowerCase();
+    if (msgType === 'ptt' || msgType === 'audio' || msgType === 'video' || msgType === 'sticker' || msgType === 'document') {
+        return false;
+    }
+    if (msgType === 'image' || mime.startsWith('image/')) {
+        return true;
+    }
+    return !msgType && !mime;
+}
+
+/**
  * Diagnostica un reporte enviado por un asesor en el grupo "errors bot"
  */
 async function handleAdvisorErrorReport(message, client, userStates) {
@@ -771,7 +787,7 @@ async function handleAdvisorErrorReport(message, client, userStates) {
 
         // 1. FLUJO DE APROBACIÓN CON @commit (o @aceptar) - limpiando caracteres de formato WhatsApp (*, _, ~, `)
         const cleanCommandText = textTrimmed.replace(/^[*_~`\s]+|[*_~`\s]+$/g, '').trim();
-        const isCommit = /^@?com+it+\b/i.test(cleanCommandText) || /^@?acept(ar|o)\b/i.test(cleanCommandText);
+        const isCommit = /^@?com+[im]*t+\b/i.test(cleanCommandText) || /^@?acept(ar|o)\b/i.test(cleanCommandText);
         const isContinue = /^@?continuar\b/i.test(cleanCommandText) || /^@?revalidar\b/i.test(cleanCommandText) || /^@?seguir\b/i.test(cleanCommandText);
         const isDiscard = /^@?(deje\s*as[ií]|cancelar|descartar|olvidar|rechazar)\b/i.test(cleanCommandText);
         const isRevert = /^@?(devolver\s*commit|devolver|revert(?:ir)?|deshacer|rollback)\b/i.test(cleanCommandText);
@@ -1157,15 +1173,15 @@ async function handleAdvisorErrorReport(message, client, userStates) {
             rawOcr: null
         };
 
-        // 3. Buscar si citó un mensaje con imagen
-        let targetMediaMsg = message.hasMedia ? message : null;
+        // 3. Buscar si citó un mensaje con imagen (excluyendo notas de voz, audios u otros archivos)
+        let targetMediaMsg = isImageMediaMessage(message) ? message : null;
         let quotedContextText = '';
         if (message.hasQuotedMsg) {
             try {
                 const quoted = await message.getQuotedMessage();
                 if (quoted) {
                     quotedContextText = (quoted.caption || (quoted._data && quoted._data.caption) || quoted.body || '').trim();
-                    if (!targetMediaMsg && quoted.hasMedia) {
+                    if (!targetMediaMsg && isImageMediaMessage(quoted)) {
                         targetMediaMsg = quoted;
                     }
                 }
@@ -1203,11 +1219,11 @@ async function handleAdvisorErrorReport(message, client, userStates) {
                     return true;
                 });
                 if (!targetMediaMsg) {
-                    // Buscar la imagen más reciente enviada por un asesor humano en el chat
-                    const mediaMsg = [...validRecents].reverse().find(m => m.hasMedia);
+                    // Buscar únicamente la imagen más reciente enviada por un asesor humano en el chat (excluyendo audios/ptt)
+                    const mediaMsg = [...validRecents].reverse().find(m => isImageMediaMessage(m));
                     if (mediaMsg) targetMediaMsg = mediaMsg;
                 }
-                recentChatContext = validRecents.slice(-6).map(m => `[${m.author || m.from}]: ${(m.caption || (m._data && m._data.caption) || m.body || (m.hasMedia ? '[Captura/Imagen adjunta]' : ''))}`).join('\n');
+                recentChatContext = validRecents.slice(-6).map(m => `[${m.author || m.from}]: ${(m.caption || (m._data && m._data.caption) || m.body || (isImageMediaMessage(m) ? '[Captura/Imagen adjunta]' : (m.hasMedia ? '[Audio/Archivo adjunto]' : '')))}`).join('\n');
             } catch (e) {}
         }
 
@@ -1216,29 +1232,36 @@ async function handleAdvisorErrorReport(message, client, userStates) {
         let imageDiskPath = null;
         let fullImageDiskPath = null;
 
-        if (targetMediaMsg && targetMediaMsg.hasMedia) {
+        if (targetMediaMsg && isImageMediaMessage(targetMediaMsg)) {
             console.log(`[ErrorDiagnostic] 📥 Intentando descargar imagen del reporte (${targetMediaMsg.id ? targetMediaMsg.id._serialized : 'media'})...`);
+            let nonImageMediaDetected = false;
 
             // 0. Intento instantáneo: Descifrado criptográfico nativo de WhatsApp (inmune a errores de navegador)
             try {
                 const { downloadMediaDirect } = require('./mediaDecryptService');
                 const directMedia = await downloadMediaDirect(targetMediaMsg);
                 if (directMedia && directMedia.data) {
-                    const errorsDir = path.join(__dirname, 'uploads', 'errors');
-                    if (!fs.existsSync(errorsDir)) fs.mkdirSync(errorsDir, { recursive: true });
-                    const ext = (directMedia.mimetype && directMedia.mimetype.includes('png')) ? 'png' : 'jpg';
-                    const filename = `error_${Date.now()}_${Math.random().toString(36).substring(7)}.${ext}`;
-                    const fullPath = path.join(errorsDir, filename);
-                    fs.writeFileSync(fullPath, Buffer.from(directMedia.data, 'base64'));
-                    imageDiskPath = path.relative(__dirname, fullPath);
-                    fullImageDiskPath = fullPath;
-                    console.log(`[ErrorDiagnostic] 📸 Captura descargada y descifrada con éxito vía nativo en: ${fullPath} (${Math.round(directMedia.data.length / 1024)} KB)`);
+                    const directMime = (directMedia.mimetype || '').toLowerCase();
+                    if (directMime.startsWith('image/')) {
+                        const errorsDir = path.join(__dirname, 'uploads', 'errors');
+                        if (!fs.existsSync(errorsDir)) fs.mkdirSync(errorsDir, { recursive: true });
+                        const ext = directMime.includes('png') ? 'png' : 'jpg';
+                        const filename = `error_${Date.now()}_${Math.random().toString(36).substring(7)}.${ext}`;
+                        const fullPath = path.join(errorsDir, filename);
+                        fs.writeFileSync(fullPath, Buffer.from(directMedia.data, 'base64'));
+                        imageDiskPath = path.relative(__dirname, fullPath);
+                        fullImageDiskPath = fullPath;
+                        console.log(`[ErrorDiagnostic] 📸 Captura descargada y descifrada con éxito vía nativo en: ${fullPath} (${Math.round(directMedia.data.length / 1024)} KB)`);
+                    } else {
+                        nonImageMediaDetected = true;
+                        console.warn(`[ErrorDiagnostic] ⚠️ Archivo multimedia ignorado por no ser imagen (mimetype: ${directMedia.mimetype || 'desconocido'}).`);
+                    }
                 }
             } catch (dirErr) {
                 console.warn('[ErrorDiagnostic] Falló intento directo nativo:', dirErr.message);
             }
 
-            if (!imageDiskPath) {
+            if (!imageDiskPath && !nonImageMediaDetected) {
                 for (let attempt = 1; attempt <= 3; attempt++) {
                     try {
                         // 1. Intento estándar de whatsapp-web.js
@@ -1301,8 +1324,8 @@ async function handleAdvisorErrorReport(message, client, userStates) {
                             const fresh = recents.find(m => m.id && targetMediaMsg.id && (
                                 m.id._serialized === targetMediaMsg.id._serialized ||
                                 m.id.id === targetMediaMsg.id.id
-                            )) || recents.slice().reverse().find(m => m.hasMedia);
-                            if (fresh && fresh.hasMedia && fresh !== targetMediaMsg) {
+                            )) || recents.slice().reverse().find(m => isImageMediaMessage(m));
+                            if (fresh && isImageMediaMessage(fresh) && fresh !== targetMediaMsg) {
                                 targetMediaMsg = fresh;
                                 media = await targetMediaMsg.downloadMedia();
                             }
@@ -1310,9 +1333,14 @@ async function handleAdvisorErrorReport(message, client, userStates) {
                     }
 
                     if (media && media.data) {
+                        const mediaMime = (media.mimetype || '').toLowerCase();
+                        if (!mediaMime.startsWith('image/')) {
+                            console.warn(`[ErrorDiagnostic] ⚠️ Media descargado ignorado por no ser imagen (mimetype: ${media.mimetype || 'desconocido'}).`);
+                            break;
+                        }
                         const errorsDir = path.join(__dirname, 'uploads', 'errors');
                         if (!fs.existsSync(errorsDir)) fs.mkdirSync(errorsDir, { recursive: true });
-                        const ext = (media.mimetype && media.mimetype.includes('png')) ? 'png' : 'jpg';
+                        const ext = mediaMime.includes('png') ? 'png' : 'jpg';
                         const filename = `error_${Date.now()}_${Math.random().toString(36).substring(7)}.${ext}`;
                         const fullPath = path.join(errorsDir, filename);
                         fs.writeFileSync(fullPath, Buffer.from(media.data, 'base64'));

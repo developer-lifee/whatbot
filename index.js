@@ -4076,11 +4076,12 @@ app.get('/api/admin/chat-messages', async (req, res) => {
         // 1. Obtener el historial de la base de datos buscando por todos los posibles identificadores del chat
         let [rows] = await pool.query(
             `SELECT * FROM messages 
-             WHERE chat_id = ? 
+             WHERE (chat_id = ? 
                 OR chat_id = ? 
                 OR chat_id = ? 
                 OR chat_id = ?
-                OR (LENGTH(?) >= 10 AND (chat_id LIKE ? OR sender_id LIKE ?))
+                OR (LENGTH(?) >= 10 AND (chat_id LIKE ? OR sender_id LIKE ?)))
+                AND ((body IS NOT NULL AND TRIM(body) <> '') OR media_path IS NOT NULL)
              ORDER BY created_at DESC LIMIT 60`,
             [
                 rawPhone,
@@ -4131,10 +4132,11 @@ app.get('/api/admin/chat-messages', async (req, res) => {
                     // Re-consultar la base de datos recién actualizada
                     [rows] = await pool.query(
                         `SELECT * FROM messages 
-                         WHERE chat_id = ? 
+                         WHERE (chat_id = ? 
                             OR chat_id = ? 
                             OR chat_id = ? 
-                            OR (LENGTH(?) >= 10 AND chat_id LIKE ?) 
+                            OR (LENGTH(?) >= 10 AND chat_id LIKE ?))
+                            AND ((body IS NOT NULL AND TRIM(body) <> '') OR media_path IS NOT NULL)
                          ORDER BY created_at DESC LIMIT 60`,
                         [rawPhone, targetChatId, liveChat.id._serialized, clean10, `%${clean10}%`]
                     );
@@ -4144,7 +4146,7 @@ app.get('/api/admin/chat-messages', async (req, res) => {
             }
         }
 
-        const formatted = (rows || []).map(m => ({
+        const formatted = (rows || []).filter(m => (m.body && m.body.trim() !== '') || !!m.media_path).map(m => ({
             id: m.message_id || `msg_${m.id}`,
             body: m.body || (m.media_path ? '📷 Foto / Archivo' : ''),
             fromMe: m.is_from_me === 1 || m.direction === 'outbound',
@@ -4188,11 +4190,11 @@ app.post('/api/admin/chat-messages/sync', async (req, res) => {
 
         // Recuperar historial actualizado desde la base de datos usando el ID resuelto
         const [rows] = await pool.query(
-            `SELECT * FROM messages WHERE chat_id = ? ORDER BY created_at DESC LIMIT 40`,
+            `SELECT * FROM messages WHERE chat_id = ? AND ((body IS NOT NULL AND TRIM(body) <> '') OR media_path IS NOT NULL) ORDER BY created_at DESC LIMIT 40`,
             [targetChatId]
         );
 
-        const formatted = rows.map(m => ({
+        const formatted = rows.filter(m => (m.body && m.body.trim() !== '') || !!m.media_path).map(m => ({
             id: m.message_id,
             body: m.body || "",
             fromMe: m.direction ? (m.direction === 'outbound') : (m.is_from_me === 1 || m.isFromMe === 1),
@@ -5253,7 +5255,7 @@ const client = IS_API_ONLY
             '--disable-site-isolation-trials'
         ],
         timeout: 60000,
-        protocolTimeout: 180000,
+        protocolTimeout: 45000,
     },
     userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36', // User-Agent real
     authStrategy: new LocalAuth({ dataPath: path.join(__dirname, 'wwebjs_auth') }),
@@ -5846,7 +5848,12 @@ client.on('message_create', async (msg) => {
     const targetChatId = msg.fromMe ? msg.to : msg.from;
     if (targetChatId && (targetChatId.includes('3118587974') || targetChatId.includes('573118587974'))) return;
     if (targetChatId && !targetChatId.includes('@g.us') && !targetChatId.includes('status@broadcast')) {
-        saveMessage(msg).catch(err => console.error("[DB Save Error] message_create:", err.message));
+        const msgType = typeof msg.type === 'string' ? msg.type.toLowerCase() : '';
+        const ignoredTypes = new Set(['e2e_notification', 'notification_template', 'ciphertext', 'protocol', 'revoked', 'reaction', 'call_log', 'gp2']);
+        const hasContent = (typeof msg.body === 'string' && msg.body.trim() !== '') || !!msg.hasMedia;
+        if (!ignoredTypes.has(msgType) && !msg.isStatus && hasContent) {
+            saveMessage(msg).catch(err => console.error("[DB Save Error] message_create:", err.message));
+        }
     }
 
     // Si el mensaje lo envío yo mismo (fromMe) a un grupo con comando @bot, @restart o reporte en grupo de errores
@@ -5867,7 +5874,7 @@ client.on('message_create', async (msg) => {
                 }
             }
             setTimeout(() => {
-                exec('pm2 restart whatbot', (err) => {
+                exec('pm2 restart sheerit-api whatbot', (err) => {
                     if (err) console.error('[RESTART fromMe] Error:', err);
                 });
             }, 1000);
@@ -6782,9 +6789,12 @@ async function processAccountVerificationCode(message, userId, targetAccount, re
                         message: latest.code ? `Código encontrado: ${latest.code}` : (deliveredLink ? 'Enlace de acceso encontrado' : 'Código o enlace encontrado')
                     };
                 } else {
+                    const isHboMaxService = (nameLower.includes('hbo') || nameLower.includes('max')) && !isClaude;
                     const notFoundText = isFailureReport
                         ? `Vi que el código anterior no te funcionó y aún no aparece un código nuevo en el correo de *${streamingName}* (${accountEmail}).\n\nPor favor selecciona en tu pantalla *'Enviar código al correo'* o *'Reenviar código'* y vuelve a escribirme aquí en unos segundos. También he notificado a un asesor por si requieres asistencia directa.`
-                        : `No encontré códigos recientes en ${accountEmail} para ${streamingName}. Por favor, asegúrate de presionar 'Enviar código' en tu pantalla y vuelve a intentarlo.`;
+                        : (isHboMaxService
+                            ? `No encontré códigos recientes en ${accountEmail} para ${streamingName}. Si te aparece la pantalla de verificación, primero selecciona *"Estoy en casa"* o *"Estoy de viaje"* para que te pida el código, y vuelve a escribirme apenas te aparezca la casilla del código.`
+                            : `No encontré códigos recientes en ${accountEmail} para ${streamingName}. Por favor, asegúrate de presionar 'Enviar código' en tu pantalla y vuelve a intentarlo.`);
                     
                     // Si la solicitud provino de la web, no spamear por WhatsApp (la interfaz web ya recibe el resultado estructurado)
                     if (!message.isWebRequest) {
@@ -7024,16 +7034,26 @@ async function processIncomingMessage(messages) {
         }
     } catch (e) {}
 
+    if (!global.activeProcessingTimestamps) global.activeProcessingTimestamps = new Map();
+    const lockTs = global.activeProcessingTimestamps.get(userId) || 0;
     if (activeProcessingUsers.has(userId)) {
-        console.log(`[Deduplicator] ⏳ El usuario @${userId.replace('@c.us', '')} ya tiene una petición en proceso activo. Omitiendo lote duplicado.`);
-        return;
+        if (lockTs && (Date.now() - lockTs) > 65000) {
+            console.log(`[Deduplicator] 🔓 Liberando bloqueo expirado (>65s) para @${userId.replace('@c.us', '')}.`);
+            activeProcessingUsers.delete(userId);
+            global.activeProcessingTimestamps.delete(userId);
+        } else {
+            console.log(`[Deduplicator] ⏳ El usuario @${userId.replace('@c.us', '')} ya tiene una petición en proceso activo. Omitiendo lote duplicado.`);
+            return;
+        }
     }
 
+    global.activeProcessingTimestamps.set(userId, Date.now());
     activeProcessingUsers.add(userId);
     try {
         await baseProcessIncomingMessage(messages);
     } finally {
         activeProcessingUsers.delete(userId);
+        global.activeProcessingTimestamps.delete(userId);
     }
 }
 
@@ -7156,7 +7176,7 @@ async function baseProcessIncomingMessage(messages) {
         }
         const { exec } = require('child_process');
         setTimeout(() => {
-            exec('pm2 restart whatbot', (err, stdout, stderr) => {
+            exec('pm2 restart sheerit-api whatbot', (err, stdout, stderr) => {
                 if (err) console.error('[RESTART Fast-Path] Error ejecutando pm2 restart:', err);
                 else console.log('[RESTART Fast-Path] pm2 restart ejecutado:', stdout);
             });
@@ -7603,9 +7623,15 @@ async function baseProcessIncomingMessage(messages) {
     // Marcar chat como leído para limpiar notificaciones y bucles de atendido
     try {
         if (!message.fromMe) {
-            const chat = await message.getChat();
+            const chat = await Promise.race([
+                message.getChat(),
+                new Promise((_, reject) => setTimeout(() => reject(new Error('Timeout getChat')), 8000))
+            ]);
             if (chat && chat.unreadCount > 0) {
-                await chat.sendSeen();
+                await Promise.race([
+                    chat.sendSeen(),
+                    new Promise((_, reject) => setTimeout(() => reject(new Error('Timeout sendSeen')), 8000))
+                ]);
             }
         }
     } catch (err) { }
@@ -7729,9 +7755,15 @@ REGLAS:
     let hasRecentHuman = false;
     let lastHumanAdvisorTimestamp = 0;
     try {
-        const chat = await message.getChat().catch(() => null);
+        const chat = await Promise.race([
+            message.getChat().catch(() => null),
+            new Promise((resolve) => setTimeout(() => resolve(null), 8000))
+        ]);
         if (chat) {
-            const recentMsgs = await chat.fetchMessages({ limit: 8 }).catch(() => []);
+            const recentMsgs = await Promise.race([
+                chat.fetchMessages({ limit: 8 }).catch(() => []),
+                new Promise((resolve) => setTimeout(() => resolve([]), 8000))
+            ]);
             const nowSec = Math.floor(Date.now() / 1000);
             for (const m of recentMsgs) {
                 if (m.fromMe && m.body && !m.body.includes('🤖')) {
@@ -7910,17 +7942,27 @@ REGLAS:
         // es algo que el bot puede resolver solo (credenciales, código 2FA, etc.)
         // Si la intención es claramente resoluble, el bot responde aunque haya un asesor activo.
         let isBotSolvable = false;
-        try {
-            const { detectInitialIntent } = require('./aiService');
-            const quickHist = await getChatHistoryText(message, 5);
-            const quickDetection = await detectInitialIntent(message.body || '', quickHist, null, []);
-            const solvableByBot = ['credenciales', 'codigo', 'pagar', 'renovar'];
-            if (quickDetection && solvableByBot.includes(quickDetection.intent)) {
-                isBotSolvable = true;
-                console.log(`[BOT MUTE BYPASS] IA detectó intención resoluble '${quickDetection.intent}' para @${userId}. Permitiendo respuesta del bot aunque haya asesor activo.`);
+        const isNonAudioMedia = Boolean(message.hasMedia && message.type !== 'ptt' && message.type !== 'audio');
+        if (isNonAudioMedia) {
+            isBotSolvable = true;
+            console.log(`[BOT MUTE BYPASS] Imagen/media detectada para @${userId}. Permitiendo análisis visual del bot aunque haya asesor activo.`);
+        } else {
+            try {
+                const { detectInitialIntent } = require('./aiService');
+                const quickHist = await Promise.race([
+                    getChatHistoryText(message, 5).catch(() => ''),
+                    new Promise((resolve) => setTimeout(() => resolve(''), 8000))
+                ]);
+                const quickDetection = await detectInitialIntent(message.body || '', quickHist, null, []);
+                const solvableByBot = ['credenciales', 'codigo', 'pagar', 'renovar'];
+                const isHogarSupport = quickDetection && quickDetection.intent === 'soporte' && /(hogar|household|\btv\b|televisor|pantalla|actualizar|vota|bota|saca|tu tv esta lista)/i.test(message.body || '');
+                if ((quickDetection && solvableByBot.includes(quickDetection.intent)) || isHogarSupport) {
+                    isBotSolvable = true;
+                    console.log(`[BOT MUTE BYPASS] IA detectó intención resoluble '${quickDetection.intent}' para @${userId}. Permitiendo respuesta del bot aunque haya asesor activo.`);
+                }
+            } catch (e) {
+                console.warn('[BOT MUTE BYPASS] Error en detección de intención rápida:', e.message);
             }
-        } catch (e) {
-            console.warn('[BOT MUTE BYPASS] Error en detección de intención rápida:', e.message);
         }
 
         if (!isBotSolvable) {
@@ -8670,7 +8712,7 @@ REGLAS:
         }
         const { exec } = require('child_process');
         setTimeout(() => {
-            exec('pm2 restart whatbot', (err, stdout, stderr) => {
+            exec('pm2 restart sheerit-api whatbot', (err, stdout, stderr) => {
                 if (err) console.error('[RESTART] Error ejecutando pm2 restart:', err);
                 else console.log('[RESTART] pm2 restart ejecutado:', stdout);
             });
@@ -9611,15 +9653,18 @@ REGLAS:
         ];
         const isRecentPaymentState = currentStateData && paymentConfirmationStatesList.includes(currentStateData.state) && (!currentStateData.timestamp || (Date.now() - currentStateData.timestamp < 4 * 3600 * 1000));
         const hasPaymentWord = lowerBody.includes('qr') || lowerBody.includes('barras') || lowerBody.includes('pago') || lowerBody.includes('comprobante') || lowerBody.includes('recibo') || lowerBody.includes('abono') || lowerBody.includes('transferencia');
-        const isPurchaseOrPriceQuery = /\b(comprar|precio|valor|cu[aá]nto\s+cuesta|cotizar|renovar|renovaci[oó]n|pagu[eé])\b/i.test(lowerBody);
-        const isAccessLossOrSupportComplaint = /\b(no\s+tengo\s+acceso|no\s+he\s+tenido\s+acceso|sin\s+acceso|no\s+funciona|ni\s+ayer|desactivad[oa]|suspendid[oa]|vencid[oa]|no\s+me\s+deja\s+entrar)\b/i.test(lowerBody);
-        const hasAccessRequestKeyword = !isPurchaseOrPriceQuery && !isAccessLossOrSupportComplaint && (lowerBody.includes('necesito acceso') || lowerBody.includes('dame acceso') || /\bacceso\b/i.test(lowerBody));
+        const isPurchaseOrPriceQuery = /\b(comprar|precio|valor|cu[aá]nto\s+cuesta|cotizar|renovar|renovaci[oó]n|pagu[eé]|pagar|pago|anticipad[oa]|adelantad[oa]|vence|vencimiento|cuentas?\s+bancarias?)\b/i.test(lowerBody);
+        const hasExplicit2faWord = /\b(c[oó]dig[oó]+|code|2fa|token)\b/i.test(lowerBody);
+        const isPasswordIssueReport = /\b(contrase[nñ]a|contrasena|clave)\b/i.test(lowerBody) && !hasExplicit2faWord;
+        const isAccessLossOrSupportComplaint = isPasswordIssueReport || /\b(no\s+(tengo|tendr[eé]|voy\s+a\s+tener)\s+acceso|no\s+he\s+tenido\s+acceso|sin\s+acceso|no\s+funciona|ni\s+ayer|desactivad[oa]|suspendid[oa]|vencid[oa]|no\s+me\s+deja\s+entrar)\b/i.test(lowerBody);
+        const isBankingOrNonStreamingContext = /\b(cuentas?\s+bancarias?|banco|nequi|bancolombia|daviplata|tarjeta|salir\s+del\s+pa[ií]s)\b/i.test(lowerBody);
+        const hasAccessRequestKeyword = !isPurchaseOrPriceQuery && !isAccessLossOrSupportComplaint && !isBankingOrNonStreamingContext && (lowerBody.includes('necesito acceso') || lowerBody.includes('dame acceso') || lowerBody.includes('quiero acceso') || /\bacceso\s+a\s+(la\s+|mi\s+)?(cuenta|plataforma|netflix|disney|amazon|prime|claude|max|hbo|spotify|youtube|gpt|chatgpt)\b/i.test(lowerBody));
         const hasExplicitCodeKeyword = wantsCodeKeywords.some(kw => lowerBody.includes(kw)) || hasAccessRequestKeyword || /\b(c[oó]dig[oó]+|code)\b/i.test(lowerBody) || /clau(de)?\s*code/i.test(lowerBody);
         const isPaymentOrReceipt = (isRecentPaymentState && (hasPaymentWord || (!hasExplicitCodeKeyword && !isCodeScreenFromImage))) || (hasVisualMedia && hasPaymentWord);
-        let hasCodeKeyword = (hasExplicitCodeKeyword || isCodeScreenFromImage) && !isPaymentOrReceipt && !(isAccessLossOrSupportComplaint && !/\b(c[oó]dig[oó]+|code|2fa|token)\b/i.test(lowerBody));
+        let hasCodeKeyword = (hasExplicitCodeKeyword || isCodeScreenFromImage) && !isPaymentOrReceipt && !(isAccessLossOrSupportComplaint && !hasExplicit2faWord);
         const { isCodeFailureReport } = require('./totpService');
         const isGenericAckOnly = /^(ya|listo)[\s?!.]*$/i.test(lowerBody.trim());
-        const isCodeFollowUpMsg = isCodeFailureReport(lowerBody) || /^(ya\s*(lo\s*)?(envi[eé]|ped[ií]|solicit[eé]|mand[eé])|ya|listo|no\s*(me\s*)?llega|no\s+lo\s+tengo|a[uú]n\s+no|todav[ií]a\s+no)[\s?!.]*$/i.test(lowerBody.trim()) || (lowerBody.split(/\s+/).length <= 6 && (lowerBody.includes('ya lo envie') || lowerBody.includes('ya lo envié') || lowerBody.includes('ya lo pedi') || lowerBody.includes('ya lo pedí') || lowerBody.includes('no lo tengo') || lowerBody.includes('no me llega')));
+        const isCodeFollowUpMsg = !isPasswordIssueReport && (isCodeFailureReport(lowerBody) || /^(ya\s*(lo\s*)?(envi[eé]|ped[ií]|solicit[eé]|mand[eé])|ya|listo|no\s*(me\s*)?llega|no\s+lo\s+tengo|a[uú]n\s+no|todav[ií]a\s+no)[\s?!.]*$/i.test(lowerBody.trim()) || (lowerBody.split(/\s+/).length <= 6 && (lowerBody.includes('ya lo envie') || lowerBody.includes('ya lo envié') || lowerBody.includes('ya lo pedi') || lowerBody.includes('ya lo pedí') || lowerBody.includes('no lo tengo') || lowerBody.includes('no me llega'))));
         if (!hasCodeKeyword && !isPaymentOrReceipt && !isRecentPaymentState && isCodeFollowUpMsg) {
             const recentHist = (await getChatHistoryText(message).catch(() => '')).toLowerCase();
             const histLines = recentHist.split('\n').map(l => l.trim()).filter(Boolean);
@@ -10575,6 +10620,9 @@ REGLAS:
                         state: 'awaiting_netflix_operator_post_payment',
                         paymentMethod: check.bank || stateData.paymentMethod || 'Transferencia',
                         checkAmount: check.amount || stateData.total || null,
+                        transactionReference: (typeof receiptCheck !== 'undefined' && receiptCheck && receiptCheck.ref) || check.transactionReference || stateData.transactionReference || null,
+                        receiptDate: (typeof receiptCheck !== 'undefined' && receiptCheck && receiptCheck.receiptDateISO) || check.receiptDate || stateData.receiptDate || null,
+                        payerName: check.payerName || (typeof foundName !== 'undefined' ? foundName : null) || stateData.payerName || null,
                         leftoverAmount: leftoverAmount,
                         isRenewal: stateData.isRenewal === true,
                         timestamp: Date.now()
@@ -10842,12 +10890,13 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
     
     const isPasswordQuery = [
         'no entra la clave', 'no entra la contraseña', 'no me sirve la clave', 'no me sirve la contraseña',
-        'cual es la clave', 'cuál es la clave', 'cual es la contraseña', 'cuál es la contraseña',
+        'no funciona la clave', 'no funciona la contraseña', 'clave no funciona', 'contraseña no funciona',
+        'contraseña no es correcta', 'cual es la clave', 'cuál es la clave', 'cual es la contraseña', 'cuál es la contraseña',
         'olvide la clave', 'olvidé la clave', 'olvide la contraseña', 'olvidé la contraseña',
         'contraseña incorrecta', 'contraseñas incorrectas', 'clave incorrecta', 'claves incorrectas',
         'contraseña invalida', 'contraseña inválida', 'clave invalida', 'clave inválida',
         'error de contraseña', 'error de clave', 'no da la clave', 'no da la contraseña'
-    ].some(kw => inputLower.includes(kw));
+    ].some(kw => inputLower.includes(kw)) || /\b(contrase[nñ]a|contrasena|clave)\b[\s\S]{0,40}\b(no\s+funciona|no\s+sirve|no\s+entra|incorrecta|inv[aá]lida|no\s+es\s+correcta)\b/i.test(inputLower);
 
     if (isPasswordQuery) {
         console.log(`[Fast-Track Password] Interceptado reporte de clave/contraseña para @${userId}`);
@@ -11477,7 +11526,7 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
                 return;
             }
 
-            if (isHogarLockDetected && message.hasMedia) {
+            if (isHogarLockDetected) {
                 let platHogar = (detection.detectedPlatform || '').toLowerCase();
                 if (!platHogar) {
                     if (lowerInputHogar.includes('disney')) platHogar = 'disney';
@@ -11872,6 +11921,23 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
                 ].some(kw => ocrSummaryLower.includes(kw)) && !ocrSummaryLower.includes('ingresa el código') && !ocrSummaryLower.includes('ingresa el codigo') && !ocrSummaryLower.includes('enviamos un código') && !ocrSummaryLower.includes('enviamos un codigo');
                 const is2fa = detection.metadata && detection.metadata.is2faScreen && !isPasswordErrorInOcr;
                 const platform = detection.detectedPlatform;
+                const isHboMaxPlatform = platform && (platform.toLowerCase().includes('hbo') || platform.toLowerCase().includes('max')) && !platform.toLowerCase().includes('claude');
+                const isHboHouseholdPrompt = isHboMaxPlatform && [
+                    'estoy en casa', 'estoy de viaje', 'pertenece a otra persona',
+                    'desde dónde estás intentando', 'desde donde estas intentando'
+                ].some(kw => ocrSummaryLower.includes(kw)) && !ocrSummaryLower.includes('ingresa el código') && !ocrSummaryLower.includes('ingresa el codigo');
+
+                if (isHboHouseholdPrompt) {
+                    console.log(`[HBO Hogar/Viaje] Detectada pantalla de ubicación en ${platform} para @${userId}. Enviando guía paso a paso.`);
+                    await message.reply(
+                        `🤖 ¡Hola! Esa pantalla es una verificación de ubicación de *HBO Max*.\n\n` +
+                        `Para solucionarlo, sigue estos pasos en tu televisor:\n` +
+                        `1️⃣ Selecciona *"Estoy en casa"* (si es tu TV principal) o *"Estoy de viaje"*.\n` +
+                        `2️⃣ En la siguiente pantalla, HBO Max te pedirá un *código de verificación*.\n` +
+                        `3️⃣ Apenas te aparezca esa pantalla pidiendo el código, escríbeme aquí *"ya pedí el código"* (o envíame la foto) y te lo envío de inmediato. 🚀`
+                    );
+                    return;
+                }
 
                 if (is2fa && platform) {
                     console.log(`[2FA Screen Interceptor] Detectado pantallazo de 2FA para la plataforma: ${platform}`);
@@ -12605,11 +12671,20 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
 
             // Si tenemos un matchId de Gmail precargado o auto-validación por llave/OCR, autovalidar y entregar credenciales inmediatamente!
             const retryAmount = st.checkAmount || st.total || null;
+            const retryReceiptMeta = {
+                reference: st.transactionReference || null,
+                receiptDateISO: st.receiptDate || null,
+                bank: st.paymentMethod || null,
+                payerName: st.payerName || st.nombre || null
+            };
+            const retryToleranceMinutes = st.timestamp
+                ? Math.max(60, Math.min(240, Math.ceil((Date.now() - st.timestamp) / 60000) + 30))
+                : 120;
             let activeMatchId = st.gmailMatchId || null;
             if (!activeMatchId && retryAmount) {
                 try {
                     const { findMatchingPayment } = require('./gmailService');
-                    const lateMatch = await findMatchingPayment(retryAmount, 60, userId);
+                    const lateMatch = await findMatchingPayment(retryAmount, retryToleranceMinutes, userId, retryReceiptMeta);
                     if (lateMatch && lateMatch.id) activeMatchId = lateMatch.id;
                 } catch (e) { }
             }
@@ -12651,7 +12726,7 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
                             if (!currSt || currSt.state !== 'awaiting_payment_confirmation') return;
 
                             const { findMatchingPayment } = require('./gmailService');
-                            const match = await findMatchingPayment(retryAmount, 60, userId);
+                            const match = await findMatchingPayment(retryAmount, retryToleranceMinutes, userId, retryReceiptMeta);
                             if (match && match.id) {
                                 console.log(`[PAYMENT AUTO-RETRY NETFLIX] 🎉 ¡Pago encontrado en Gmail tras ${delayMs / 1000}s para ${userId}!`);
                                 const valRes = await executePaymentValidation(
@@ -14115,6 +14190,19 @@ async function handleAwaitingPaymentConfirmation(message, userId, isMedia = fals
                         }
 
                         await adjustDurationToMatchAmount(stateData, check.amount, userId);
+
+                        if ((!stateData.saldo || Number(stateData.saldo) <= 0) && stateData.isRenewal) {
+                            try {
+                                const { getAvailableCredit } = require('./services/customerCreditsService');
+                                const creditInfo = await getAvailableCredit(stateData.realPhone || userId);
+                                if (creditInfo && creditInfo.totalAvailable > 0 && Number(stateData.total) > 0) {
+                                    stateData.saldo = Math.min(Number(stateData.total), Number(creditInfo.totalAvailable));
+                                    console.log(`[AUTO-VALIDATE] 🎁 Saldo a favor recuperado como respaldo para ${userId}: ${stateData.saldo}`);
+                                }
+                            } catch (credErr) {
+                                console.warn('[AUTO-VALIDATE] Advertencia consultando saldo a favor de respaldo:', credErr.message);
+                            }
+                        }
 
                         const expectedTotal = Math.max(0, (stateData.total || 0) - (stateData.saldo || 0));
                         if (expectedTotal <= 0 && (!isAutoValidate || currentAmount <= 0)) {

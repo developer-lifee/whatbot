@@ -1170,6 +1170,77 @@ function extractHistoricoFlatRows(matriz2D) {
 const graphBackgroundQueue = [];
 let isDrainingGraphQueue = false;
 
+// Cola debounced y escritura asíncrona no bloqueante para excel_cache.json
+const pendingExcelCachePatches = new Map();
+let excelCacheFlushTimer = null;
+let isFlushingExcelCache = false;
+
+function patchRawDataCacheRow(rowNumber, updates) {
+  if (!Array.isArray(rawDataCache) || !updates || typeof updates !== 'object') return;
+  const rowIndex = rawDataCache.findIndex(r => r && (r.rowNumber === rowNumber || r._rowNumber === rowNumber));
+  if (rowIndex !== -1) {
+    rawDataCache[rowIndex] = { ...rawDataCache[rowIndex], ...updates };
+    rawDataCacheTime = Date.now();
+  } else if (rowNumber >= 2 && (rowNumber - 2) < rawDataCache.length && rawDataCache[rowNumber - 2]) {
+    rawDataCache[rowNumber - 2] = { ...rawDataCache[rowNumber - 2], ...updates };
+    rawDataCacheTime = Date.now();
+  }
+}
+
+async function flushExcelCacheFile() {
+  if (isFlushingExcelCache) {
+    scheduleExcelCacheFlush();
+    return;
+  }
+  if (pendingExcelCachePatches.size === 0) return;
+
+  isFlushingExcelCache = true;
+  const batchPatches = Array.from(pendingExcelCachePatches.entries());
+  pendingExcelCachePatches.clear();
+
+  try {
+    const localCachePath = path.join(__dirname, 'excel_cache.json');
+    let listToWrite = null;
+
+    if (Array.isArray(rawDataCache) && rawDataCache.length > 0) {
+      listToWrite = rawDataCache;
+    } else if (fs.existsSync(localCachePath)) {
+      const raw = await fs.promises.readFile(localCachePath, 'utf8');
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        for (const [rowNum, upd] of batchPatches) {
+          const idx = parsed.findIndex(r => r && (r.rowNumber === rowNum || r._rowNumber === rowNum));
+          if (idx !== -1) {
+            parsed[idx] = { ...parsed[idx], ...upd };
+          } else if (rowNum >= 2 && (rowNum - 2) < parsed.length) {
+            parsed[rowNum - 2] = { ...parsed[rowNum - 2], ...upd };
+          }
+        }
+        listToWrite = parsed;
+      }
+    }
+
+    if (Array.isArray(listToWrite)) {
+      await fs.promises.writeFile(localCachePath, JSON.stringify(listToWrite), 'utf8');
+    }
+  } catch (cacheErr) {
+    console.error(`[API Service] Error actualizando excel_cache.json local (async):`, cacheErr.message);
+  } finally {
+    isFlushingExcelCache = false;
+    if (pendingExcelCachePatches.size > 0) {
+      scheduleExcelCacheFlush();
+    }
+  }
+}
+
+function scheduleExcelCacheFlush() {
+  if (excelCacheFlushTimer) clearTimeout(excelCacheFlushTimer);
+  excelCacheFlushTimer = setTimeout(() => {
+    excelCacheFlushTimer = null;
+    flushExcelCacheFile().catch(() => {});
+  }, 400);
+}
+
 async function drainGraphBackgroundQueue() {
   if (isDrainingGraphQueue) return;
   isDrainingGraphQueue = true;
@@ -1206,21 +1277,6 @@ async function drainGraphBackgroundQueue() {
   }
 }
 
-let pendingExcelCacheData = null;
-let excelCacheFlushTimer = null;
-
-function scheduleExcelCacheFlush() {
-  if (excelCacheFlushTimer) clearTimeout(excelCacheFlushTimer);
-  excelCacheFlushTimer = setTimeout(() => {
-    excelCacheFlushTimer = null;
-    if (!Array.isArray(pendingExcelCacheData)) return;
-    const localCachePath = path.join(__dirname, 'excel_cache.json');
-    fs.promises.writeFile(localCachePath, JSON.stringify(pendingExcelCacheData)).catch(err => {
-      console.error('[API Service] Error guardando excel_cache.json async (bg):', err.message);
-    });
-  }, 300);
-}
-
 async function updateExcelData(rowNumber, updates, options = {}) {
   try {
     if (updates && typeof updates === 'object') {
@@ -1238,29 +1294,13 @@ async function updateExcelData(rowNumber, updates, options = {}) {
     }
 
     // Modo rápido por defecto cuando MariaDB está activo (salvo que se pida { syncGraphNow: true }):
-    // actualiza MariaDB + caché local en memoria (<30ms), vuelca a disco con debounce async y encola Excel Online.
+    // actualiza MariaDB + caché en memoria al instante y difiere excel_cache.json y Excel Online en segundo plano.
     const useBackgroundSync = Boolean(options?.backgroundGraphSync || (USE_MARIADB_INVENTORY && !options?.syncGraphNow));
     if (useBackgroundSync) {
-      try {
-        const localCachePath = path.join(__dirname, 'excel_cache.json');
-        if (pendingExcelCacheData === null && fs.existsSync(localCachePath)) {
-          const parsed = JSON.parse(fs.readFileSync(localCachePath, 'utf8'));
-          if (Array.isArray(parsed)) pendingExcelCacheData = parsed;
-        }
-        if (Array.isArray(pendingExcelCacheData)) {
-          const rowIndex = pendingExcelCacheData.findIndex(r => r && (r.rowNumber === rowNumber || r._rowNumber === rowNumber));
-          if (rowIndex !== -1) {
-            pendingExcelCacheData[rowIndex] = { ...pendingExcelCacheData[rowIndex], ...updates };
-          } else if (rowNumber >= 2 && (rowNumber - 2) < pendingExcelCacheData.length) {
-            pendingExcelCacheData[rowNumber - 2] = { ...pendingExcelCacheData[rowNumber - 2], ...updates };
-          }
-          scheduleExcelCacheFlush();
-        }
-      } catch (cacheErr) {
-        console.error(`[API Service] Error actualizando excel_cache.json local (bg):`, cacheErr.message);
-      }
-      rawDataCache = null;
-      rawDataCacheTime = 0;
+      patchRawDataCacheRow(rowNumber, updates);
+      const prevPatch = pendingExcelCachePatches.get(rowNumber) || {};
+      pendingExcelCachePatches.set(rowNumber, { ...prevPatch, ...updates });
+      scheduleExcelCacheFlush();
 
       graphBackgroundQueue.push({ rowNumber, updates: { ...updates } });
       setImmediate(() => { drainGraphBackgroundQueue().catch(() => {}); });
@@ -1312,33 +1352,17 @@ async function updateExcelData(rowNumber, updates, options = {}) {
       }
     }
 
-    // SIEMPRE actualizar excel_cache.json localmente para que el bot y las consultas reflejen la venta de inmediato
-    let cachedRowSnapshot = null;
-    try {
-      const localCachePath = path.join(__dirname, 'excel_cache.json');
-      if (fs.existsSync(localCachePath)) {
-        const cachedRaw = fs.readFileSync(localCachePath, 'utf8');
-        const cachedList = JSON.parse(cachedRaw);
-        if (Array.isArray(cachedList)) {
-          const rowIndex = cachedList.findIndex(r => r && (r.rowNumber === rowNumber || r._rowNumber === rowNumber));
-          if (rowIndex !== -1) {
-            cachedList[rowIndex] = { ...cachedList[rowIndex], ...updates };
-            cachedRowSnapshot = cachedList[rowIndex];
-          } else if (rowNumber >= 2 && (rowNumber - 2) < cachedList.length) {
-            cachedList[rowNumber - 2] = { ...cachedList[rowNumber - 2], ...updates };
-            cachedRowSnapshot = cachedList[rowNumber - 2];
-          }
-          fs.writeFileSync(localCachePath, JSON.stringify(cachedList, null, 2));
-          console.log(`[API Service] 💾 Fila ${rowNumber} actualizada exitosamente en excel_cache.json local.`);
-        }
-      }
-    } catch (cacheErr) {
-      console.error(`[API Service] Error actualizando excel_cache.json local:`, cacheErr.message);
-    }
+    // Actualizar rawDataCache en memoria y diferir escritura asíncrona de excel_cache.json
+    patchRawDataCacheRow(rowNumber, updates);
+    const prevPatch = pendingExcelCachePatches.get(rowNumber) || {};
+    pendingExcelCachePatches.set(rowNumber, { ...prevPatch, ...updates });
+    scheduleExcelCacheFlush();
 
-    // Invalidate in-memory cache
-    rawDataCache = null;
-    rawDataCacheTime = 0;
+    let cachedRowSnapshot = null;
+    if (Array.isArray(rawDataCache)) {
+      cachedRowSnapshot = rawDataCache.find(r => r && (r.rowNumber === rowNumber || r._rowNumber === rowNumber))
+        || (rowNumber >= 2 && (rowNumber - 2) < rawDataCache.length ? rawDataCache[rowNumber - 2] : null);
+    }
 
     if (isWriteSuccess) {
       if (dbResult) {
@@ -1465,29 +1489,46 @@ async function getSupportKnowledge() {
 }
 
 
+let platformKnowledgeCache = null;
+let platformKnowledgeCacheTime = 0;
+const PLATFORM_KNOWLEDGE_TTL_MS = 60000;
+
 /**
  * Obtiene la documentación detallada de funcionamiento de las plataformas desde el JSON central.
  */
 async function getPlatformKnowledge() {
+    const now = Date.now();
+    if (platformKnowledgeCache && (now - platformKnowledgeCacheTime < PLATFORM_KNOWLEDGE_TTL_MS)) {
+        return platformKnowledgeCache;
+    }
+
     const localPath = path.join(__dirname, 'platforms.json');
     try {
-        if (fs.existsSync(localPath)) {
-            const data = fs.readFileSync(localPath, 'utf8');
-            const parsed = JSON.parse(data);
-            if (Array.isArray(parsed) && parsed.length > 0) {
-                return parsed;
-            }
+        const data = await fs.promises.readFile(localPath, 'utf8');
+        const parsed = JSON.parse(data);
+        if (Array.isArray(parsed) && parsed.length > 0) {
+            platformKnowledgeCache = parsed;
+            platformKnowledgeCacheTime = Date.now();
+            return parsed;
         }
     } catch (e) {
-        console.warn("[API Service] Error leyendo platforms.json local, intentando remoto...", e.message);
+        if (e.code !== 'ENOENT') {
+            console.warn("[API Service] Error leyendo platforms.json local, intentando remoto...", e.message);
+        }
     }
     try {
-        const response = await fetch(PLATFORMS_URL);
+        const response = await fetch(PLATFORMS_URL, { signal: AbortSignal.timeout(3000) });
         if (!response.ok) throw new Error(`HTTP Error! Status: ${response.status}`);
-        return await response.json();
+        const remoteParsed = await response.json();
+        if (Array.isArray(remoteParsed) && remoteParsed.length > 0) {
+            platformKnowledgeCache = remoteParsed;
+            platformKnowledgeCacheTime = Date.now();
+            return remoteParsed;
+        }
+        return Array.isArray(remoteParsed) ? remoteParsed : (platformKnowledgeCache || []);
     } catch (error) {
         console.warn("[API Service] No se pudo obtener plataformas remotas para conocimiento:", error.message);
-        return [];
+        return platformKnowledgeCache || [];
     }
 }
 

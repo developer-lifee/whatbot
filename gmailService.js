@@ -184,8 +184,8 @@ async function findMatchingPaymentInAccount(email, query, targetAmount, toleranc
                 (expectedRef && !isNequiNativeRef);
 
             if (isBancolombia) {
-                const isTransfer = /transferencia|recibida|abono|movimiento|alerta|notificaci|pago|ingreso|dep[oó]sito|recepci|transacci|compra|venta|redeban|daviplata|sheerit/i.test(body) ||
-                                   /transferencia|recibida|abono|movimiento|alerta|notificaci|pago|ingreso|dep[oó]sito|recepci|transacci|compra|venta|redeban|daviplata|sheerit/i.test(subject);
+                const isTransfer = /transferencia|recibida|abono|movimiento|alerta|notificaci|pago|ingreso|dep[oó]sito|recepci|transacci|compra|venta|redeban|daviplata|sheerit|bre-b|llave/i.test(body) ||
+                                   /transferencia|recibida|abono|movimiento|alerta|notificaci|pago|ingreso|dep[oó]sito|recepci|transacci|compra|venta|redeban|daviplata|sheerit|bre-b|llave/i.test(subject);
                 if (!isTransfer) continue;
 
                 // Expresión regular ampliada para capturar montos en múltiples formatos (Bancolombia, DaviPlata, Redeban)
@@ -216,10 +216,10 @@ async function findMatchingPaymentInAccount(email, query, targetAmount, toleranc
                     }
                 }
             } else {
-                const isApproved = /Estado:\s*(?:Aprobada|Exitosa)/i.test(body) || /Venta exitosa/i.test(body);
+                const isApproved = /Estado:\s*(?:Aprobada|Exitosa)/i.test(body) || /Venta exitosa|Transacci[oó]n exitosa|Transferencia exitosa|Recibiste un pago/i.test(body);
                 if (!isApproved) continue;
 
-                const amountRegex = /Monto:\s*(?:\$)?\s*([0-9]{1,3}(?:\.[0-9]{3})*(?:,[0-9]{2})?)/i;
+                const amountRegex = /(?:Monto|Valor):\s*(?:\$)?\s*([0-9]{1,3}(?:[\.,][0-9]{3})*(?:[\.,][0-9]{2})?)/i;
                 const amountMatches = body.match(amountRegex);
 
                 if (amountMatches) {
@@ -373,7 +373,7 @@ async function findMatchingBoldPayment(email, targetAmount, toleranceMinutes, ph
 async function findMatchingPayment(targetAmount, toleranceMinutes = 30, phone = null, receiptMeta = null) {
     console.log(`[GMAIL MATCH] Buscando pago de $${targetAmount} en los últimos ${toleranceMinutes} min para @${phone || 'todos'} (ref=${receiptMeta?.reference || 'N/A'}, fecha=${receiptMeta?.receiptDateISO || 'N/A'})...`);
 
-    const brebQuery = 'subject:"Detalle de tu venta por Bre-B" newer_than:1d';
+    const brebQuery = '(subject:"Detalle de tu venta por Bre-B" OR subject:"Bre-B" OR subject:"Venta exitosa" OR "Detalle de tu venta por Bre-B") newer_than:1d';
     const daviplataQrQuery = '(DaviPlata OR Redeban OR "Sheerit Esteban Avila" OR "Compra realizada") newer_than:1d';
 
     // 1. Buscar en Jordi (Bre-B)
@@ -398,10 +398,10 @@ async function findMatchingPayment(targetAmount, toleranceMinutes = 30, phone = 
     );
     if (matchEstebanBreb) return matchEstebanBreb;
 
-    // 3. Buscar en Esteban (Bancolombia / Lulo Bank) con query de búsqueda ampliada
+    // 3. Buscar en Esteban (Bancolombia / Lulo Bank / Bre-B Ahorros) con query de búsqueda ampliada
     const matchEsteban = await findMatchingPaymentInAccount(
         'estebanavila6324@gmail.com',
-        'subject:("Alertas y Notificaciones" OR "Transferencia recibida" OR "Le informamos" OR "Bancolombia te informa" OR "Bancolombia" OR "Lulo Bank te informa" OR "Abono" OR "Movimiento" OR "Notificación") newer_than:1d',
+        'subject:("Alertas y Notificaciones" OR "Transferencia recibida" OR "Transferencia" OR "Le informamos" OR "Bancolombia te informa" OR "Bancolombia" OR "Lulo Bank te informa" OR "Abono" OR "Movimiento" OR "Notificación" OR "Notificacion" OR "Bre-B" OR "Recibiste" OR "Pago recibido") newer_than:1d',
         targetAmount,
         toleranceMinutes,
         true,

@@ -49,6 +49,9 @@ function isCodeFailureReport(text) {
     if (!text) return false;
     const rawText = text.toLowerCase().trim();
     const cleanText = text.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").trim();
+    const mentionsPassword = /\b(contrasena|clave)\b/i.test(cleanText) || /\bcontrase[nñ]a\b/i.test(rawText);
+    const mentionsCode = /\b(codigo|code|token|2fa|otp|totp)\b/i.test(cleanText);
+    if (mentionsPassword && !mentionsCode) return false;
     return CODE_FAILURE_REGEX.test(rawText) || CODE_FAILURE_REGEX.test(cleanText);
 }
 
