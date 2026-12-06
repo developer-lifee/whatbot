@@ -710,10 +710,13 @@ async function executeAssignTask(params, { agentName, agentEmail }) {
     } catch (_) {}
   }
 
+  const { ensureHeavyTicketNotificationSchema, notifyHeavyTicketStakeholders } = require('./heavyTicketNotifications');
+  await ensureHeavyTicketNotificationSchema(pool);
+
   const description = String(params.description || title).trim();
   const [res] = await pool.query(
-    'INSERT INTO heavy_tickets (title, description, priority, assigned_agent) VALUES (?, ?, ?, ?)',
-    [title.slice(0, 255), description, priority, assignedAgent]
+    'INSERT INTO heavy_tickets (title, description, priority, assigned_agent, created_by_email, created_by_name) VALUES (?, ?, ?, ?, ?, ?)',
+    [title.slice(0, 255), description, priority, assignedAgent, agentEmail || null, agentName || null]
   );
   const ticketId = res.insertId;
 
@@ -721,6 +724,18 @@ async function executeAssignTask(params, { agentName, agentEmail }) {
     'INSERT INTO heavy_ticket_comments (ticket_id, agent_name, comment) VALUES (?, ?, ?)',
     [ticketId, agentName || 'Admin', `Tarea creada y asignada vía Asistente Sheerit por ${agentName || 'Admin'}.`]
   ).catch(() => {});
+
+  if (assignedAgent) {
+    await notifyHeavyTicketStakeholders(pool, {
+      ticket: { id: ticketId, title, assigned_agent: assignedAgent, created_by_email: agentEmail || null },
+      actorEmail: agentEmail || '',
+      actorName: agentName || '',
+      type: 'info',
+      title: `📋 Nueva labor asignada (#${ticketId}): ${title.slice(0, 70)}`,
+      message: description.slice(0, 220),
+      metadata: { heavy_ticket_id: ticketId, action: 'created_via_ai' }
+    }).catch(() => {});
+  }
 
   logAdminAction({
     agentEmail,

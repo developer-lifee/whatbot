@@ -136,13 +136,20 @@ app.get('/api/admin/heavy-tickets', async (req, res) => {
 
 app.post('/api/admin/heavy-tickets', express.json(), async (req, res) => {
     try {
-        const { title, description, priority, assigned_agent, password, initial_comment } = req.body;
+        const { title, description, priority, assigned_agent, password, initial_comment, created_by_email, created_by_name } = req.body;
         if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
         if (!title) return res.status(400).json({ success: false, message: 'Title is required' });
 
+        const { ensureHeavyTicketNotificationSchema, notifyHeavyTicketStakeholders } = require('../services/heavyTicketNotifications');
+        await ensureHeavyTicketNotificationSchema(pool);
+
+        const teamSession = verifyTeamRequest(req);
+        const creatorEmail = String(created_by_email || teamSession?.email || '').trim().toLowerCase() || null;
+        const creatorName = String(created_by_name || teamSession?.fullname || '').trim() || null;
+
         const [result] = await pool.query(
-            'INSERT INTO heavy_tickets (title, description, priority, assigned_agent) VALUES (?, ?, ?, ?)',
-            [title, description || '', priority || 'medium', assigned_agent || null]
+            'INSERT INTO heavy_tickets (title, description, priority, assigned_agent, created_by_email, created_by_name) VALUES (?, ?, ?, ?, ?, ?)',
+            [title, description || '', priority || 'medium', assigned_agent || null, creatorEmail, creatorName]
         );
 
         const ticketId = result.insertId;
@@ -150,8 +157,25 @@ app.post('/api/admin/heavy-tickets', express.json(), async (req, res) => {
         if (initial_comment && initial_comment.trim()) {
             await pool.query(
                 'INSERT INTO heavy_ticket_comments (ticket_id, agent_name, comment) VALUES (?, ?, ?)',
-                [ticketId, assigned_agent || 'Sistema', initial_comment.trim()]
+                [ticketId, creatorName || assigned_agent || 'Sistema', initial_comment.trim()]
             );
+        }
+
+        if (assigned_agent && String(assigned_agent).trim()) {
+            await notifyHeavyTicketStakeholders(pool, {
+                ticket: {
+                    id: ticketId,
+                    title,
+                    assigned_agent,
+                    created_by_email: creatorEmail
+                },
+                actorEmail: creatorEmail || '',
+                actorName: creatorName || '',
+                type: 'info',
+                title: `📋 Nueva labor asignada (#${ticketId}): ${String(title).slice(0, 70)}`,
+                message: String(description || initial_comment || title).slice(0, 220),
+                metadata: { heavy_ticket_id: ticketId, action: 'created', created_by: creatorName || creatorEmail || 'Admin' }
+            }).catch(() => {});
         }
 
         res.json({ success: true, ticketId });
@@ -163,13 +187,41 @@ app.post('/api/admin/heavy-tickets', express.json(), async (req, res) => {
 app.put('/api/admin/heavy-tickets/:id', express.json(), async (req, res) => {
     try {
         const { id } = req.params;
-        const { title, description, priority, status, assigned_agent, password } = req.body;
+        const { title, description, priority, status, assigned_agent, password, actor_email, actor_name } = req.body;
         if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
+
+        const { ensureHeavyTicketNotificationSchema, notifyHeavyTicketStakeholders } = require('../services/heavyTicketNotifications');
+        await ensureHeavyTicketNotificationSchema(pool);
+
+        const [prevRows] = await pool.query('SELECT * FROM heavy_tickets WHERE id = ? LIMIT 1', [id]);
+        const prev = prevRows && prevRows[0] ? prevRows[0] : null;
+        const nextStatus = status || 'pending';
+        const nextAssigned = assigned_agent || null;
 
         await pool.query(
             'UPDATE heavy_tickets SET title = ?, description = ?, priority = ?, status = ?, assigned_agent = ? WHERE id = ?',
-            [title, description || '', priority || 'medium', status || 'pending', assigned_agent || null, id]
+            [title, description || '', priority || 'medium', nextStatus, nextAssigned, id]
         );
+
+        const teamSession = verifyTeamRequest(req);
+        const effectiveActorEmail = String(actor_email || teamSession?.email || '').trim().toLowerCase();
+        const effectiveActorName = String(actor_name || teamSession?.fullname || '').trim() || 'Asesor';
+
+        if (prev && (prev.status !== nextStatus || (prev.assigned_agent || '') !== (nextAssigned || ''))) {
+            const changes = [];
+            if (prev.status !== nextStatus) changes.push(`Estado: ${prev.status} → ${nextStatus}`);
+            if ((prev.assigned_agent || '') !== (nextAssigned || '')) changes.push(`Asignado: ${prev.assigned_agent || 'Equipo'} → ${nextAssigned || 'Equipo'}`);
+
+            await notifyHeavyTicketStakeholders(pool, {
+                ticket: { ...prev, title: title || prev.title, status: nextStatus, assigned_agent: nextAssigned },
+                actorEmail: effectiveActorEmail,
+                actorName: effectiveActorName,
+                type: 'heavy_update',
+                title: `🔄 Actualización en Labor #${id}: ${String(title || prev.title || '').slice(0, 65)}`,
+                message: `${effectiveActorName}: ${changes.join(' | ')}`,
+                metadata: { heavy_ticket_id: Number(id), action: 'updated', status: nextStatus, assigned_agent: nextAssigned }
+            }).catch(() => {});
+        }
 
         res.json({ success: true });
     } catch (e) {
@@ -206,16 +258,36 @@ app.get('/api/admin/heavy-tickets/:id/comments', async (req, res) => {
 app.post('/api/admin/heavy-tickets/:id/comments', express.json(), async (req, res) => {
     try {
         const { id } = req.params;
-        const { agent_name, comment, password } = req.body;
+        const { agent_name, agent_email, comment, password } = req.body;
         if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
         if (!comment || !comment.trim()) return res.status(400).json({ success: false, message: 'Comment is required' });
 
+        const { ensureHeavyTicketNotificationSchema, notifyHeavyTicketStakeholders } = require('../services/heavyTicketNotifications');
+        await ensureHeavyTicketNotificationSchema(pool);
+
+        const teamSession = verifyTeamRequest(req);
+        const actorName = String(agent_name || teamSession?.fullname || 'Sistema').trim();
+        const actorEmail = String(agent_email || teamSession?.email || '').trim().toLowerCase();
+
         await pool.query(
             'INSERT INTO heavy_ticket_comments (ticket_id, agent_name, comment) VALUES (?, ?, ?)',
-            [id, agent_name || 'Sistema', comment.trim()]
+            [id, actorName, comment.trim()]
         );
 
-        res.json({ success: true });
+        const [ticketRows] = await pool.query('SELECT * FROM heavy_tickets WHERE id = ? LIMIT 1', [id]);
+        const ticket = ticketRows && ticketRows[0] ? ticketRows[0] : { id: Number(id), title: `Labor #${id}` };
+
+        const notifyRes = await notifyHeavyTicketStakeholders(pool, {
+            ticket,
+            actorEmail,
+            actorName,
+            type: 'heavy_comment',
+            title: `💬 Nuevo comentario en Labor #${id}: ${String(ticket.title || '').slice(0, 65)}`,
+            message: `${actorName}: ${comment.trim().slice(0, 220)}`,
+            metadata: { heavy_ticket_id: Number(id), author: actorName, action: 'comment' }
+        }).catch(() => ({ notified: [] }));
+
+        res.json({ success: true, notified: notifyRes.notified || [] });
     } catch (e) {
         res.status(500).json({ error: e.message });
     }
