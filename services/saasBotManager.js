@@ -1852,6 +1852,96 @@ async function ensureTenantClientReady(id, client, stateObj) {
   }
 }
 
+const missedSyncLocks = new Map();
+
+/**
+ * Recupera mensajes entrantes/salientes de las últimas 18h perdidos por desconexión o suspensión
+ * nocturna y los registra en saas_bot_messages_log con su fecha real sin re-disparar respuestas.
+ */
+async function syncMissedTenantMessages(tenantId, client) {
+  const id = Number(tenantId);
+  if (!client || typeof client.getChats !== 'function') return { inserted: 0, chats: 0 };
+
+  const nowMs = Date.now();
+  const lastRun = missedSyncLocks.get(id) || 0;
+  if (nowMs - lastRun < 60000) return { inserted: 0, chats: 0 };
+  missedSyncLocks.set(id, nowMs);
+
+  let insertedCount = 0;
+  let chatsTouched = 0;
+  try {
+    const cutoffSec = Math.floor(nowMs / 1000) - (18 * 3600);
+    const chats = await client.getChats();
+    const recentChats = (Array.isArray(chats) ? chats : [])
+      .filter(c => {
+        const jid = c?.id?._serialized || '';
+        return !c?.isGroup && jid && !jid.includes('status@broadcast') && !jid.includes('@newsletter') && Number(c.timestamp || 0) >= cutoffSec;
+      })
+      .sort((a, b) => Number(b.timestamp || 0) - Number(a.timestamp || 0))
+      .slice(0, 25);
+
+    for (const chat of recentChats) {
+      const customerJid = chat.id._serialized;
+      let msgs = [];
+      try {
+        msgs = await chat.fetchMessages({ limit: 15 });
+      } catch {
+        continue;
+      }
+      const windowMsgs = (Array.isArray(msgs) ? msgs : [])
+        .filter(m => Number(m?.timestamp || 0) >= cutoffSec && (m.body || m.hasMedia));
+      if (windowMsgs.length === 0) continue;
+
+      const [existingRows] = await pool.query(
+        `SELECT direction, body, decision_meta, UNIX_TIMESTAMP(created_at) AS ts
+         FROM saas_bot_messages_log
+         WHERE tenant_id = ? AND customer_jid = ? AND created_at >= DATE_SUB(NOW(), INTERVAL 24 HOUR)`,
+        [id, customerJid]
+      );
+
+      let chatHadInsert = false;
+      for (const m of windowMsgs) {
+        const waMsgId = m?.id?._serialized || null;
+        const direction = m.fromMe ? 'out' : 'in';
+        const rawBody = String(m.body || (m.hasMedia ? '[Archivo multimedia]' : '')).trim();
+        if (!rawBody) continue;
+        const bodyPrefix = rawBody.slice(0, 60);
+        const msgTs = Number(m.timestamp || Math.floor(Date.now() / 1000));
+        const messageType = (m.type === 'ptt' || m.type === 'audio') ? 'audio' : (m.hasMedia ? 'media' : 'text');
+
+        const isDuplicate = existingRows.some(row => {
+          if (waMsgId && row.decision_meta && String(row.decision_meta).includes(waMsgId)) {
+            return true;
+          }
+          const sameDir = row.direction === direction;
+          const samePrefix = String(row.body || '').trim().slice(0, 60) === bodyPrefix;
+          const nearTs = Math.abs(Number(row.ts || 0) - msgTs) <= 120;
+          return sameDir && samePrefix && nearTs;
+        });
+        if (isDuplicate) continue;
+
+        const metaJson = JSON.stringify({ syncedFromHistory: true, waMessageId });
+        await pool.query(
+          `INSERT INTO saas_bot_messages_log (tenant_id, customer_jid, direction, message_type, body, decision_meta, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, FROM_UNIXTIME(?))`,
+          [id, customerJid, direction, messageType, rawBody.slice(0, 4000), metaJson, msgTs]
+        );
+        existingRows.push({ direction, body: rawBody, decision_meta: metaJson, ts: msgTs });
+        insertedCount++;
+        chatHadInsert = true;
+      }
+      if (chatHadInsert) chatsTouched++;
+    }
+
+    if (insertedCount > 0) {
+      console.log(`[SaaS Bot #${id}] 🔄 Catch-up nocturno completado: ${insertedCount} mensaje(s) recuperado(s) en ${chatsTouched} chat(s).`);
+    }
+  } catch (err) {
+    console.warn(`[SaaS Bot #${id}] ⚠️ Error en catch-up nocturno de mensajes:`, err.message);
+  }
+  return { inserted: insertedCount, chats: chatsTouched };
+}
+
 /**
  * Inicia o recupera la sesión WhatsApp Web real (whatsapp-web.js + LocalAuth) de un cliente SaaS.
  */
@@ -2049,6 +2139,9 @@ async function startTenantSession(tenantId, options = {}) {
         ['CONNECTED', phone, id]
       ).catch(() => {});
       console.log(`[SaaS Bot #${id}] ✅ WhatsApp Web conectado (${phone || 'OK'})`);
+      setTimeout(() => {
+        syncMissedTenantMessages(id, client).catch(() => {});
+      }, 8000);
 
       // Watchdog de salud cada 45s: detecta sesiones zombie sin listeners (ej. recarga interna de WA Web) o página cerrada
       stateObj.healthInterval = setInterval(async () => {
@@ -2075,6 +2168,7 @@ async function startTenantSession(tenantId, options = {}) {
           if (health.hasStore && (!health.hasMsgAddHook || !health.attachedFlag || !health.hasBinding)) {
             console.warn(`[SaaS Bot #${id}] 🩹 Detectada pérdida de listeners en WhatsApp Web (sesión zombie). Re-inyectando automáticamente...`);
             await ensureTenantClientReady(id, client, stateObj);
+            syncMissedTenantMessages(id, client).catch(() => {});
           }
         } catch (err) {
           stateObj.healthFailures = (stateObj.healthFailures || 0) + 1;
@@ -2120,12 +2214,13 @@ async function startTenantSession(tenantId, options = {}) {
       } else {
         stateObj.status = 'CONNECTING';
         stateObj.lastError = `Reconectando (${reason || 'desconexión'})...`;
+        await pool.query('UPDATE saas_bot_tenants SET wa_status = ? WHERE id = ?', ['CONNECTING', id]).catch(() => {});
         setTimeout(() => {
           const cur = sessions.get(id);
           if (cur && !cur.manualStop) {
-            cur.status = 'DISCONNECTED';
+            cur.status = 'CONNECTING';
             cur.isStarting = false;
-            startTenantSession(id).catch(() => {});
+            startTenantSession(id, { forceRestart: true }).catch(() => {});
           }
         }, 5000);
       }
