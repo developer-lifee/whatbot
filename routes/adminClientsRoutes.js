@@ -2165,7 +2165,12 @@ app.post('/api/admin/sales/create', async (req, res) => {
 
         const phoneId = phone.includes('@') ? phone : `${phone}@c.us`;
         const results = await recordNewSale(phoneId, userState, paymentMethod || "Web Admin", parseInt(duration) || null);
-        recentDirectSalesLock.set(lockKey, { inFlight: false, ts: Date.now(), results });
+        const hasAnySuccess = Array.isArray(results) && results.some(r => r && r.status === 'success');
+        if (hasAnySuccess) {
+            recentDirectSalesLock.set(lockKey, { inFlight: false, ts: Date.now(), results });
+        } else if (lockKey) {
+            recentDirectSalesLock.delete(lockKey);
+        }
 
         const actor = extractActor(req);
         const platList = (items || []).map(it => it.platformName).filter(Boolean).join(', ');
