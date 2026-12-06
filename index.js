@@ -5207,7 +5207,7 @@ const client = IS_API_ONLY
             '--disable-site-isolation-trials'
         ],
         timeout: 60000,
-        protocolTimeout: 180000,
+        protocolTimeout: 45000,
     },
     userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36', // User-Agent real
     authStrategy: new LocalAuth({ dataPath: path.join(__dirname, 'wwebjs_auth') }),
@@ -6982,16 +6982,26 @@ async function processIncomingMessage(messages) {
         }
     } catch (e) {}
 
+    if (!global.activeProcessingTimestamps) global.activeProcessingTimestamps = new Map();
+    const lockTs = global.activeProcessingTimestamps.get(userId) || 0;
     if (activeProcessingUsers.has(userId)) {
-        console.log(`[Deduplicator] ⏳ El usuario @${userId.replace('@c.us', '')} ya tiene una petición en proceso activo. Omitiendo lote duplicado.`);
-        return;
+        if (lockTs && (Date.now() - lockTs) > 65000) {
+            console.log(`[Deduplicator] 🔓 Liberando bloqueo expirado (>65s) para @${userId.replace('@c.us', '')}.`);
+            activeProcessingUsers.delete(userId);
+            global.activeProcessingTimestamps.delete(userId);
+        } else {
+            console.log(`[Deduplicator] ⏳ El usuario @${userId.replace('@c.us', '')} ya tiene una petición en proceso activo. Omitiendo lote duplicado.`);
+            return;
+        }
     }
 
+    global.activeProcessingTimestamps.set(userId, Date.now());
     activeProcessingUsers.add(userId);
     try {
         await baseProcessIncomingMessage(messages);
     } finally {
         activeProcessingUsers.delete(userId);
+        global.activeProcessingTimestamps.delete(userId);
     }
 }
 
@@ -7561,9 +7571,15 @@ async function baseProcessIncomingMessage(messages) {
     // Marcar chat como leído para limpiar notificaciones y bucles de atendido
     try {
         if (!message.fromMe) {
-            const chat = await message.getChat();
+            const chat = await Promise.race([
+                message.getChat(),
+                new Promise((_, reject) => setTimeout(() => reject(new Error('Timeout getChat')), 8000))
+            ]);
             if (chat && chat.unreadCount > 0) {
-                await chat.sendSeen();
+                await Promise.race([
+                    chat.sendSeen(),
+                    new Promise((_, reject) => setTimeout(() => reject(new Error('Timeout sendSeen')), 8000))
+                ]);
             }
         }
     } catch (err) { }
@@ -7687,9 +7703,15 @@ REGLAS:
     let hasRecentHuman = false;
     let lastHumanAdvisorTimestamp = 0;
     try {
-        const chat = await message.getChat().catch(() => null);
+        const chat = await Promise.race([
+            message.getChat().catch(() => null),
+            new Promise((resolve) => setTimeout(() => resolve(null), 8000))
+        ]);
         if (chat) {
-            const recentMsgs = await chat.fetchMessages({ limit: 8 }).catch(() => []);
+            const recentMsgs = await Promise.race([
+                chat.fetchMessages({ limit: 8 }).catch(() => []),
+                new Promise((resolve) => setTimeout(() => resolve([]), 8000))
+            ]);
             const nowSec = Math.floor(Date.now() / 1000);
             for (const m of recentMsgs) {
                 if (m.fromMe && m.body && !m.body.includes('🤖')) {
@@ -7875,7 +7897,10 @@ REGLAS:
         } else {
             try {
                 const { detectInitialIntent } = require('./aiService');
-                const quickHist = await getChatHistoryText(message, 5);
+                const quickHist = await Promise.race([
+                    getChatHistoryText(message, 5).catch(() => ''),
+                    new Promise((resolve) => setTimeout(() => resolve(''), 8000))
+                ]);
                 const quickDetection = await detectInitialIntent(message.body || '', quickHist, null, []);
                 const solvableByBot = ['credenciales', 'codigo', 'pagar', 'renovar'];
                 const isHogarSupport = quickDetection && quickDetection.intent === 'soporte' && /(hogar|household|\btv\b|televisor|pantalla|actualizar|vota|bota|saca|tu tv esta lista)/i.test(message.body || '');
