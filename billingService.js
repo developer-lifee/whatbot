@@ -1718,16 +1718,68 @@ async function processCheckPrices(message, userId, userStates, inputToUse = "", 
 /**
  * Maneja el proceso automático de cobros (Aviso de Cobro).
  */
+const BOT_SLEEP_STATE_FILE = path.join(__dirname, 'bot_sleep_state.json');
+const BILLING_SENT_TODAY_FILE = path.join(__dirname, 'billing_sent_today.json');
+
+function getBogotaTodayIso(tsMs = Date.now()) {
+  try {
+    return new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Bogota' }).format(new Date(tsMs));
+  } catch {
+    return new Date(tsMs - 5 * 3600 * 1000).toISOString().slice(0, 10);
+  }
+}
+
+function isBotSleepingFromDisk() {
+  try {
+    if (!fs.existsSync(BOT_SLEEP_STATE_FILE)) return false;
+    const parsed = JSON.parse(fs.readFileSync(BOT_SLEEP_STATE_FILE, 'utf8'));
+    return Boolean(parsed && parsed.isSleeping);
+  } catch {
+    return false;
+  }
+}
+
+function normalizePhone10(raw) {
+  const d = String(raw || '').replace(/\D/g, '');
+  return d.length >= 10 ? d.slice(-10) : d;
+}
+
+function loadBillingSentTodaySet(todayIso) {
+  try {
+    if (!fs.existsSync(BILLING_SENT_TODAY_FILE)) return new Set();
+    const parsed = JSON.parse(fs.readFileSync(BILLING_SENT_TODAY_FILE, 'utf8'));
+    if (parsed && parsed.date === todayIso && Array.isArray(parsed.phones)) {
+      return new Set(parsed.phones);
+    }
+  } catch {}
+  return new Set();
+}
+
+function saveBillingSentTodaySet(todayIso, phoneSet) {
+  try {
+    fs.writeFileSync(
+      BILLING_SENT_TODAY_FILE,
+      JSON.stringify({ date: todayIso, phones: Array.from(phoneSet), updatedAt: new Date().toISOString() }, null, 2)
+    );
+  } catch (err) {
+    console.warn('[Auto-Billing] Error guardando billing_sent_today.json:', err.message);
+  }
+}
+
 /**
  * Función auxiliar para enviar mensajes de cobro de forma masiva con delay anti-spam.
  */
-async function sendBulkCharges(client, records, requesterId = null, userStates = null) {
+async function sendBulkCharges(client, records, requesterId = null, userStates = null, options = {}) {
   const file = path.join(__dirname, 'pending_charges.json');
   let existing = [];
   try { existing = JSON.parse(fs.readFileSync(file, 'utf8') || '[]'); } catch (e) { }
   const entry = { requester: requesterId || 'SYSTEM_AUTO', records, timestamp: new Date().toISOString() };
   existing.push(entry);
   fs.writeFileSync(file, JSON.stringify(existing, null, 2));
+
+  const forceResend = Boolean(options && options.forceResend);
+  const todayIso = getBogotaTodayIso();
+  const sentTodaySet = loadBillingSentTodaySet(todayIso);
 
   // Load platform pricing definitions once to save DB/filesystem operations in the loop
   let platforms = [];
@@ -1739,7 +1791,29 @@ async function sendBulkCharges(client, records, requesterId = null, userStates =
 
   let exitosos = 0;
   for (const r of records) {
+    if (!options?.ignoreSleep && isBotSleepingFromDisk()) {
+      console.warn(`⏸️ [Auto-Billing] Bot puesto en pausa (bot_sleep_state.json). Deteniendo envío restante (${exitosos} enviado(s)).`);
+      break;
+    }
+
     const dest = r.phone + '@c.us';
+    const p10 = normalizePhone10(r.phone);
+
+    if (!forceResend && p10) {
+      let alreadyBilledToday = sentTodaySet.has(p10);
+      if (!alreadyBilledToday && userStates) {
+        const stObj = userStates.get(dest);
+        if (stObj && typeof stObj === 'object' && stObj.state === 'awaiting_payment_confirmation' && stObj.timestamp) {
+          if (getBogotaTodayIso(stObj.timestamp) === todayIso) {
+            alreadyBilledToday = true;
+          }
+        }
+      }
+      if (alreadyBilledToday) {
+        console.log(`⏭️ [Auto-Billing] Omitido ${r.phone}: ya recibió aviso de cobro hoy (${todayIso}).`);
+        continue;
+      }
+    }
     
     let vencimientoTxt = "tu suscripción está próxima a renovarse o ya venció";
     if (r.date || r.dateStr) {
@@ -1955,6 +2029,10 @@ async function sendBulkCharges(client, records, requesterId = null, userStates =
             } catch (syncErr) { }
         }
         exitosos++;
+        if (p10) {
+            sentTodaySet.add(p10);
+            saveBillingSentTodaySet(todayIso, sentTodaySet);
+        }
     } catch(e) {
         console.error(`[Billing] Error enviando cobro a ${dest}:`, e.message);
     }
@@ -2078,12 +2156,13 @@ async function handleAwaitingCobrosConfirmation(message, userId, userStates, pen
   if (text.includes('confirmar') || text === 'si' || text === 'sí') {
     const { records } = pendingData;
     pendingConfirmations.delete(userId);
+    const forceResend = /\b(forzar|force|repetir|reintentar)\b/i.test(text);
 
-    await safeSend(message, `🚀 *Iniciando envío de ${records.length} cobros confirmados...*`, userId);
+    await safeSend(message, `🚀 *Iniciando envío de ${records.length} cobros confirmados...*${forceResend ? ' _(modo forzado)_' : ''}`, userId);
 
-    const exitosos = await sendBulkCharges(message._client, records, userId, userStates);
+    const exitosos = await sendBulkCharges(message._client, records, userId, userStates, { forceResend });
 
-    await safeSend(message, `🤖 He finalizado el proceso.\n- Total: ${records.length}\n- Enviados con éxito: ${exitosos}\n- Fallidos: ${records.length - exitosos}`, userId);
+    await safeSend(message, `🤖 He finalizado el proceso.\n- Total: ${records.length}\n- Enviados con éxito: ${exitosos}\n- Fallidos / omitidos: ${records.length - exitosos}`, userId);
   } else if (text.includes('cancelar') || text === 'no') {
     pendingConfirmations.delete(userId);
     await safeSend(message, '🤖 Operación cancelada. No se enviaron cobros.', userId);
@@ -2254,14 +2333,19 @@ async function handleAutoCobros(message, userId, userStates, pendingConfirmation
     await safeSend(message, `🤖 *PROCESO AUTOMÁTICO DE COBROS INICIADO*\n\nHe encontrado ${toCharge.length} para cobrar, ${toSuspend.length} para corte inminente, ${toReview.length} para revisión y ${toNotify.length} con pagos/actividad pendiente. Procedo con el envío...`, userId, client);
 
     // EJECUCIÓN DIRECTA
+    const forceResend = /\b(forzar|force|repetir)\b/i.test(String(message?.body || ''));
     let exitosos = 0;
     if (toCharge.length > 0) {
-        exitosos = await sendBulkCharges(client || message._client, toCharge, userId, userStates);
+        exitosos = await sendBulkCharges(client || message._client, toCharge, userId, userStates, { forceResend });
     }
     
     // ENVIAR AVISO DE CORTE
     let exitososCorte = 0;
     for (const r of toSuspend) {
+        if (isBotSleepingFromDisk()) {
+            console.warn('⏸️ [Auto-Billing] Bot en pausa (bot_sleep_state.json). Deteniendo avisos de corte restantes.');
+            break;
+        }
         try {
             const activeCl = client || (message && message._client);
             const { checkBeforeProactiveSend } = require('./services/contactDeliveryGuardService');
