@@ -3529,13 +3529,19 @@ function formatBotBillingMessage(tenant, daysLeft) {
     }
   }
 
+  const isFounderTenant = Number(tenant.id) === 1;
+  const referralBlock = isFounderTenant
+    ? `\n\n🌟 *Beneficio Cliente Fundador:* Aunque los planes nuevos para negocios pasarán a *$60.000 COP/mes*, por ser nuestro primer cliente fundador *te mantenemos congelada tu tarifa de $30.000 COP/mes* mientras tu plan siga activo.\n` +
+      `🎁 *Programa de Referidos:* Por cada tienda o negocio que nos recomiendes y active su plan ($60.000/mes), recibes *50% de descuento ($15.000 COP)* en tu próxima renovación (o como saldo a favor en tu panel).`
+    : `\n\n🎁 *Programa de Referidos:* Por cada tienda o negocio que nos recomiendes y active su bot, recibes un descuento especial en tu próxima renovación.`;
+
   return (
     `🤖 *Aviso de Renovación — Sheerit Bot Studio*\n\n` +
     `Hola ${tenant.owner_name || tenant.business_name}! 👋 Te recordamos que ${statusLine}\n\n` +
     `📦 *Desglose de tu factura mensual:*\n${breakdownLines.join('\n')}\n\n` +
     `💰 *Total a transferir:* $${totalMonthly.toLocaleString('es-CO')} COP\n` +
     `🔑 *Llave Bre-V (Nequi / Daviplata / Bancos):* \`0087387259\`\n` +
-    `🏦 *Bancolombia Ahorros:* \`46772753713\` (CC: \`1032936324\`)\n\n` +
+    `🏦 *Bancolombia Ahorros:* \`46772753713\` (CC: \`1032936324\`)${referralBlock}\n\n` +
     `Envíanos el comprobante por aquí para renovar tus 30 días de inmediato sin interrumpir tu bot de WhatsApp. 🙌`
   );
 }
