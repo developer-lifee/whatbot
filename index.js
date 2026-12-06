@@ -321,6 +321,56 @@ try {
         const parsed = JSON.parse(data);
         userStates = decorateMap(new Map(Object.entries(parsed)));
         console.log(`[System] ${userStates.size} estados de usuario cargados desde el disco.`);
+
+        const roleNow = (process.env.PROCESS_ROLE || 'all').toLowerCase();
+        if (roleNow !== 'api') {
+            const purgeNow = Date.now();
+            const MAX_PENDING_AGE_MS = 48 * 60 * 60 * 1000;
+            const MAX_PAYMENT_AGE_MS = 4 * 60 * 60 * 1000;
+            const pendingSet = new Set(['waiting_human', 'awaiting_payment_confirmation', 'waiting_admin_confirmation']);
+            let purgedCount = 0;
+            let remainingPending = 0;
+
+            for (const [uid, st] of userStates.entries()) {
+                if (!st) continue;
+                const stateStr = typeof st === 'object' ? st.state : st;
+                if (!pendingSet.has(stateStr)) continue;
+
+                const ts = typeof st === 'object'
+                    ? Number(st.lastMessageTime || st.lastUpdated || st.updatedAt || st.timestamp || st.mutedAt || 0)
+                    : 0;
+                const isBareDuplicate = !String(uid).includes('@') && userStates.has(`${uid}@c.us`);
+                const isExpiredGeneral = !ts || (purgeNow - ts) > MAX_PENDING_AGE_MS;
+                const isExpiredPayment = stateStr === 'awaiting_payment_confirmation' && (purgeNow - ts) > MAX_PAYMENT_AGE_MS;
+
+                if (isBareDuplicate || isExpiredGeneral || isExpiredPayment) {
+                    const baseObj = (typeof st === 'object' && st) ? { ...st } : {};
+                    userStates.set(uid, {
+                        ...baseObj,
+                        state: 'resolved',
+                        assignedAgent: null,
+                        resolvedAt: purgeNow,
+                        purgedReason: 'stale_auto_purge'
+                    });
+                    purgedCount++;
+                } else {
+                    remainingPending++;
+                }
+            }
+
+            if (purgedCount > 0) {
+                const serialized = JSON.stringify(Object.fromEntries(userStates), null, 2);
+                if (purgedCount >= 20) {
+                    try {
+                        fs.writeFileSync(path.join(__dirname, 'user_states.backup_pre_purge.json'), data, 'utf8');
+                    } catch (_) {}
+                }
+                const tmpFile = `${USER_STATES_FILE}.tmp`;
+                fs.writeFileSync(tmpFile, serialized, 'utf8');
+                fs.renameSync(tmpFile, USER_STATES_FILE);
+                console.log(`🧹 [Stale Purge] ${purgedCount} tickets obsoletos marcados como 'resolved' (restantes pendientes recientes: ${remainingPending}).`);
+            }
+        }
     }
 } catch (e) {
     console.error("[System] Error cargando user_states.json:", e.message);
@@ -2094,11 +2144,20 @@ async function updateAiTicketsClassification() {
         const ticketsToClassify = [];
         const currentActivePhones = new Set();
 
+        const MAX_CLASSIFY_AGE_MS = 48 * 60 * 60 * 1000;
+        const MAX_PAYMENT_CLASSIFY_AGE_MS = 4 * 60 * 60 * 1000;
+
         for (const [userId, state] of userStates.entries()) {
             if (!state) continue;
             const stateStr = typeof state === 'object' ? state.state : state;
             const pendingStates = ['waiting_human', 'awaiting_payment_confirmation', 'waiting_admin_confirmation'];
             if (!pendingStates.includes(stateStr)) continue;
+
+            const stateTs = typeof state === 'object'
+                ? Number(state.lastMessageTime || state.lastUpdated || state.updatedAt || state.timestamp || state.mutedAt || 0)
+                : 0;
+            if (!stateTs || (now - stateTs) > MAX_CLASSIFY_AGE_MS) continue;
+            if (stateStr === 'awaiting_payment_confirmation' && (now - stateTs) > MAX_PAYMENT_CLASSIFY_AGE_MS) continue;
 
             const phone = userId.replace('@c.us', '');
             currentActivePhones.add(phone);
