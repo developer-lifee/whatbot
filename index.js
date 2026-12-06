@@ -5661,8 +5661,27 @@ client.on('qr', (qr) => {
 // Auto-recargador de código QR si expira en WhatsApp Web (WhatsApp Web detiene la rotación y muestra botón de recargar tras ~120s)
 setInterval(async () => {
     try {
+        if (!client || !client.pupPage) return;
+
+        if (currentWhatsappStatus === 'DISCONNECTED' || currentWhatsappStatus === 'QR_READY') {
+            const domQr = await client.pupPage.evaluate(() => {
+                if (document.querySelector('#pane-side')) return null;
+                const el = document.querySelector('div[data-ref]');
+                return el ? el.getAttribute('data-ref') : null;
+            }).catch(() => null);
+
+            if (domQr && domQr.length > 20 && domQr !== latestQrCode) {
+                console.log('📲 [QR DOM Sync] QR detectado directamente en WhatsApp Web. Publicando al panel...');
+                latestQrCode = domQr;
+                latestQrTimestamp = Date.now();
+                latestPairingCode = null;
+                currentWhatsappStatus = 'QR_READY';
+                broadcastSseEvent('status', { status: currentWhatsappStatus, qr: domQr });
+            }
+        }
+
         // Si el estado ya no es QR_READY (ej: AUTHENTICATED, SYNCING, CONNECTED), no tocar absolutamente nada
-        if (currentWhatsappStatus !== 'QR_READY' || !client || !client.pupPage) return;
+        if (currentWhatsappStatus !== 'QR_READY') return;
 
         const ageSeconds = Math.floor((Date.now() - latestQrTimestamp) / 1000);
         // Esperar al menos 90 segundos antes de buscar botón de recarga caducado
