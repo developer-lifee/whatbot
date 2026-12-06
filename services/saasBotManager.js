@@ -1349,7 +1349,7 @@ async function transcribeIncomingVoiceMessage(tenantId, msg) {
     const { transcribeAudioWithGemini } = require('../aiService');
     const transcript = await withTimeout(
       transcribeAudioWithGemini({ data: media.data, mimeType: cleanMime }),
-      38000,
+      65000,
       'Timeout transcribiendo nota de voz'
     );
     const cleanTranscript = String(transcript || '').trim();

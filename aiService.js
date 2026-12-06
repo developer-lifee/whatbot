@@ -1,6 +1,11 @@
 const { getJsDateFromExcel, getTodayInBogota, getPlatformKnowledge, getWisdomKnowledge, getSupportKnowledge } = require('./apiService');
 const fs = require('fs');
 const path = require('path');
+const { execFile } = require('child_process');
+const util = require('util');
+const execFileAsync = util.promisify(execFile);
+
+let agyAudioInFlight = 0;
 
 let cachedSystemPrompt = null;
 let lastPromptFetchTime = 0;
@@ -801,7 +806,92 @@ async function callDeepSeek(prompt, systemInstruction = "Eres un asistente de so
 }
 
 /**
- * Transcribe un archivo de audio o nota de voz (PTT) de WhatsApp usando Gemini Multimodal.
+ * Último respaldo local para transcribir notas de voz usando Antigravity CLI (agy) con nice -n 10
+ * cuando todos los intentos por HTTP contra la API de Gemini fallan o agotan timeout.
+ * @param {object} mediaData { data: base64, mimeType: string }
+ * @returns {Promise<string>}
+ */
+async function transcribeAudioWithAgyCli(mediaData, options = {}) {
+  if (!mediaData || !mediaData.data) return "";
+  if (agyAudioInFlight >= 1) {
+    console.warn("[Audio CLI Fallback] ⚠️ Ya hay una transcripción CLI en curso; omitiendo para proteger CPU.");
+    return "";
+  }
+
+  const agyBin = fs.existsSync('/usr/local/bin/agy')
+    ? '/usr/local/bin/agy'
+    : (fs.existsSync('/root/.local/bin/agy') ? '/root/.local/bin/agy' : null);
+  if (!agyBin) return "";
+
+  const cleanMime = String(mediaData.mimeType || "audio/ogg").split(';')[0].trim().toLowerCase();
+  let ext = 'ogg';
+  if (cleanMime.includes('mpeg') || cleanMime.includes('mp3')) ext = 'mp3';
+  else if (cleanMime.includes('mp4') || cleanMime.includes('m4a')) ext = 'm4a';
+  else if (cleanMime.includes('wav')) ext = 'wav';
+  else if (cleanMime.includes('webm')) ext = 'webm';
+  else if (cleanMime.includes('ogg') || cleanMime.includes('opus')) ext = 'ogg';
+
+  const tmpDir = path.join(__dirname, 'uploads', 'tmp_voice');
+  const tmpFile = path.join(tmpDir, `voice_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.${ext}`);
+
+  agyAudioInFlight++;
+  try {
+    fs.mkdirSync(tmpDir, { recursive: true });
+    fs.writeFileSync(tmpFile, Buffer.from(mediaData.data, 'base64'));
+
+    const cliPrompt = `Lee el archivo de audio en ${tmpFile} usando tu herramienta de lectura de archivos y devuelve UNICAMENTE la transcripción literal en español de lo que dice el cliente, sin comentarios, sin comillas y sin introducciones. Si no hay voz o solo hay silencio/ruido ininteligible, responde exactamente: [inaudible].`;
+    const cliModels = ['gemini-4-hydrogen-low', 'gemini-3.8-flash-medium'];
+    const useNice = process.platform === 'linux' && fs.existsSync('/usr/bin/nice');
+
+    for (const cliModel of cliModels) {
+      try {
+        const agyArgs = [
+          '-p', cliPrompt,
+          '--model', cliModel,
+          '--output-format', 'json',
+          '--print-timeout', '25s',
+          '--disable-slash-commands',
+          '--dangerously-skip-permissions'
+        ];
+        const execBin = useNice ? '/usr/bin/nice' : agyBin;
+        const execArgs = useNice ? ['-n', '10', agyBin, ...agyArgs] : agyArgs;
+        const { stdout } = await execFileAsync(execBin, execArgs, {
+          cwd: __dirname,
+          encoding: 'utf8',
+          timeout: 28000,
+          maxBuffer: 5 * 1024 * 1024,
+          env: { ...process.env, PATH: `/usr/local/bin:/root/.local/bin:${process.env.PATH || ''}` }
+        });
+
+        const trimmedOut = String(stdout || '').trim();
+        if (!trimmedOut) continue;
+        const parsed = JSON.parse(trimmedOut);
+        if (parsed && parsed.status === 'SUCCESS' && typeof parsed.response === 'string') {
+          const cleanResp = parsed.response.trim();
+          if (!cleanResp || cleanResp.toLowerCase().includes('[inaudible]')) {
+            return "";
+          }
+          console.log(`[Audio CLI Fallback] ✅ Audio transcrito con agy (${cliModel}, nice -n 10)`);
+          return cleanResp;
+        }
+      } catch (cliErr) {
+        console.warn(`[Audio CLI Fallback] ⚠️ Fallo con modelo ${cliModel}:`, String(cliErr.message || cliErr).split('\n')[0]);
+      }
+    }
+    return "";
+  } catch (err) {
+    console.warn("[Audio CLI Fallback] ⚠️ Error preparando archivo temporal de audio:", err.message);
+    return "";
+  } finally {
+    try {
+      if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
+    } catch (_) {}
+    agyAudioInFlight = Math.max(0, agyAudioInFlight - 1);
+  }
+}
+
+/**
+ * Transcribe una nota de voz de WhatsApp en español usando Gemini API (y agy CLI como último respaldo).
  * @param {object} mediaData { data: base64, mimeType: string }
  * @returns {Promise<string>} Texto transcrito de la voz
  */
@@ -810,6 +900,7 @@ async function transcribeAudioWithGemini(mediaData) {
   const cleanMime = (mediaData.mimeType || "audio/ogg").split(';')[0].trim();
   const prompt = "Escucha atentamente este audio / nota de voz de WhatsApp en español y transcribe con total exactitud cada palabra dicha por el cliente. Devuelve ÚNICAMENTE la transcripción literal de lo que dijo, sin comentarios, sin comillas and sin introducciones como 'El usuario dice:'. Si no hay voz o solo hay silencio/ruido ininteligible, responde: [inaudible].";
 
+  let explicitInaudible = false;
   try {
     const text = await callGemini(
       prompt,
@@ -823,14 +914,20 @@ async function transcribeAudioWithGemini(mediaData) {
         bypassMediaCooldown: true
       }
     );
-    if (!text || text.toLowerCase().includes("[inaudible]")) {
+    if (text && text.toLowerCase().includes("[inaudible]")) {
+      explicitInaudible = true;
       return "";
     }
-    return text.trim();
+    if (text && text.trim()) {
+      return text.trim();
+    }
   } catch (err) {
     console.error("❌ Error transcribiendo nota de voz con Gemini:", err.message);
-    return "";
   }
+
+  if (explicitInaudible) return "";
+  console.warn("⚠️ [Audio STT] API HTTP de Gemini falló o devolvió vacío; intentando último respaldo con agy CLI (nice -n 10)...");
+  return await transcribeAudioWithAgyCli({ data: mediaData.data, mimeType: cleanMime });
 }
 
 /**
@@ -2600,6 +2697,7 @@ module.exports = {
   describeImageWithGemini,
   callDeepSeek,
   transcribeAudioWithGemini,
+  transcribeAudioWithAgyCli,
   analyzeRenewalModification,
   cleanWhatsAppFormatting
 };
