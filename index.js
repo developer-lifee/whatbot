@@ -329,15 +329,38 @@ try {
 /**
  * Guarda los estados actuales en el disco de forma atómica y segura.
  */
-function saveUserStates() {
+let _saveUserStatesTimer = null;
+let _isSavingUserStates = false;
+let _pendingSaveUserStates = false;
+
+async function _flushUserStatesToDisk() {
+    if (_isSavingUserStates) {
+        _pendingSaveUserStates = true;
+        return;
+    }
+    _isSavingUserStates = true;
     try {
         const obj = Object.fromEntries(userStates);
-        const tmpFile = `${USER_STATES_FILE}.tmp`;
-        fs.writeFileSync(tmpFile, JSON.stringify(obj, null, 2), 'utf8');
-        fs.renameSync(tmpFile, USER_STATES_FILE);
+        const tmpFile = `${USER_STATES_FILE}.${process.pid}.tmp`;
+        await fs.promises.writeFile(tmpFile, JSON.stringify(obj), 'utf8');
+        await fs.promises.rename(tmpFile, USER_STATES_FILE);
     } catch (e) {
         console.error("[System] Error guardando user_states.json:", e.message);
+    } finally {
+        _isSavingUserStates = false;
+        if (_pendingSaveUserStates) {
+            _pendingSaveUserStates = false;
+            setImmediate(_flushUserStatesToDisk);
+        }
     }
+}
+
+function saveUserStates() {
+    if (_saveUserStatesTimer) return;
+    _saveUserStatesTimer = setTimeout(() => {
+        _saveUserStatesTimer = null;
+        _flushUserStatesToDisk();
+    }, 1000);
 }
 
 /**
@@ -1122,12 +1145,34 @@ app.get('/api/public/recommended-combo', async (req, res) => {
 
 // Admin Dashboard Endpoints
 app.get('/api/admin/clients', async (req, res) => {
+    const localCachePath = require('path').join(__dirname, 'excel_cache.json');
+    const readClientsFallback = () => {
+        if (!fs.existsSync(localCachePath)) return null;
+        try {
+            const parsed = JSON.parse(fs.readFileSync(localCachePath, 'utf8'));
+            return Array.isArray(parsed) ? parsed : null;
+        } catch (_) {
+            return null;
+        }
+    };
     try {
         const { fetchCustomersData } = require('./apiService');
         const force = req.query.force === 'true';
-        const clients = await fetchCustomersData(3, 2000, force);
+        let timeoutId;
+        const clients = await Promise.race([
+            fetchCustomersData(3, 2000, force),
+            new Promise((_, reject) => {
+                timeoutId = setTimeout(() => reject(new Error('Timeout consultando clientes (5000ms)')), 5000);
+            })
+        ]);
+        clearTimeout(timeoutId);
         res.json(clients);
     } catch (e) {
+        const fallback = readClientsFallback();
+        if (fallback) {
+            console.warn(`[Admin Clients] Sirviendo excel_cache.json por fallback (${e.message})`);
+            return res.json(fallback);
+        }
         res.status(500).json({ error: e.message });
     }
 });
@@ -4439,7 +4484,18 @@ function broadcastSseEvent(type, data) {
     });
 }
 
+let _lastEventLoopTick = Date.now();
+setInterval(() => {
+    const now = Date.now();
+    const lag = now - _lastEventLoopTick - 5000;
+    _lastEventLoopTick = now;
+    if (lag > 2000) {
+        console.warn(`[EventLoop Watchdog] ⚠️ Bloqueo detectado en ${PROCESS_ROLE}: lag de ${lag}ms`);
+    }
+}, 5000).unref();
+
 app.get('/api/whatsapp/status', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
     res.json({
         status: currentWhatsappStatus,
         qr: latestQrCode,

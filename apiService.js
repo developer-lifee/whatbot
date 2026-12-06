@@ -347,15 +347,27 @@ async function fetchRawData(retries = 3, delay = 2000, force = false) {
 
   const localCachePath = path.join(__dirname, 'excel_cache.json');
 
-  // Circuit breaker: si Microsoft Graph y Azure acaban de fallar, servir excel_cache.json al instante (<5ms)
-  if (!force && now < excelOutageUntil && fs.existsSync(localCachePath)) {
+  const readLocalCacheFallback = async () => {
+    if (!fs.existsSync(localCachePath)) return null;
     try {
-      const cachedData = fs.readFileSync(localCachePath, 'utf8');
-      const data = sanitizeCustomersList(JSON.parse(cachedData));
-      rawDataCache = data;
-      rawDataCacheTime = now;
-      return data;
-    } catch (e) {}
+      const cachedData = await fs.promises.readFile(localCachePath, 'utf8');
+      const parsed = JSON.parse(cachedData);
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        const data = sanitizeCustomersList(parsed);
+        rawDataCache = data;
+        rawDataCacheTime = Date.now();
+        return data;
+      }
+    } catch (cacheError) {
+      console.error('[API Service] Error cargando excel_cache.json:', cacheError.message);
+    }
+    return null;
+  };
+
+  // Circuit breaker: si Microsoft Graph y Azure acaban de fallar, servir excel_cache.json al instante (<5ms)
+  if (!force && now < excelOutageUntil) {
+    const cached = await readLocalCacheFallback();
+    if (cached) return cached;
   }
   
   if (global.activeRawDataPromise) {
@@ -363,10 +375,17 @@ async function fetchRawData(retries = 3, delay = 2000, force = false) {
   }
   
   global.activeRawDataPromise = (async () => {
-    // 0. Fuente principal: MariaDB (inventory_slots)
+    // 0. Fuente principal: MariaDB (inventory_slots) con timeout estricto de 3.5s
     if (USE_MARIADB_INVENTORY) {
+      let dbTimer;
       try {
-        let dbRows = await getAllInventorySlots();
+        let dbRows = await Promise.race([
+          getAllInventorySlots(),
+          new Promise((_, reject) => {
+            dbTimer = setTimeout(() => reject(new Error('Timeout consultando MariaDB inventory_slots (3500ms)')), 3500);
+          })
+        ]);
+        clearTimeout(dbTimer);
         if (Array.isArray(dbRows) && dbRows.length > 0) {
           dbRows = sanitizeCustomersList(dbRows);
           rawDataCache = dbRows;
@@ -375,7 +394,15 @@ async function fetchRawData(retries = 3, delay = 2000, force = false) {
           return dbRows;
         }
       } catch (dbErr) {
-        console.warn('[API Service] Fallback temporal desde MariaDB inventory_slots hacia Graph:', dbErr.message);
+        clearTimeout(dbTimer);
+        console.warn('[API Service] Fallback rápido desde MariaDB inventory_slots:', dbErr.message);
+        if (!force) {
+          const fastFallback = await readLocalCacheFallback();
+          if (fastFallback) {
+            excelOutageUntil = Date.now() + 30000;
+            return fastFallback;
+          }
+        }
       }
     }
 
@@ -385,65 +412,48 @@ async function fetchRawData(retries = 3, delay = 2000, force = false) {
       if (Array.isArray(directData) && directData.length > 0) {
         excelOutageUntil = 0;
         directData = sanitizeCustomersList(directData);
-        try {
-          fs.writeFileSync(localCachePath, JSON.stringify(directData, null, 2), 'utf8');
-        } catch (err) {
+        fs.promises.writeFile(localCachePath, JSON.stringify(directData, null, 2), 'utf8').catch((err) => {
           console.error('[API Service] Error guardando cache de excel:', err.message);
-        }
+        });
         rawDataCache = directData;
         rawDataCacheTime = Date.now();
         syncPendingExcelUpdates().catch(() => {});
         return directData;
       }
     } catch (graphErr) {
-      console.warn('[API Service] Fallo lectura directa MS Graph, intentando Azure API...', graphErr.message);
+      console.warn('[API Service] Fallo lectura directa MS Graph:', graphErr.message);
     }
 
-    // 2. Si falla Graph directo, intentar Azure API con reintentos acotados
-    const effectiveRetries = Math.min(retries, 2);
-    const effectiveDelay = Math.min(delay, 1000);
-    for (let i = 0; i < effectiveRetries; i++) {
-      try {
-        const response = await fetch(AZURE_API_URL, { signal: AbortSignal.timeout(5000) });
-        if (!response.ok) throw new Error(`HTTP Error! Status: ${response.status}`);
-        
-        const json = await response.json();
-        const data = sanitizeCustomersList(json.data || []);
-        excelOutageUntil = 0;
-        
-        try {
-          fs.writeFileSync(localCachePath, JSON.stringify(data, null, 2), 'utf8');
-        } catch (err) {
-          console.error('[API Service] Error guardando cache de excel:', err.message);
-        }
-        
-        rawDataCache = data;
-        rawDataCacheTime = Date.now();
-        syncPendingExcelUpdates().catch(() => {});
-        return data;
-        
-      } catch (error) {
-        if (i === effectiveRetries - 1) {
-          console.error(`[API Service] Error al obtener datos (Intento final ${i + 1}/${effectiveRetries}):`, error.message);
-          console.warn('[API Service] La API de Azure no responde. Activando circuit breaker (2 min) y fallback a excel_cache.json...');
-          excelOutageUntil = Date.now() + EXCEL_OUTAGE_COOLDOWN_MS;
-          try {
-            if (fs.existsSync(localCachePath)) {
-              const cachedData = fs.readFileSync(localCachePath, 'utf8');
-              const data = sanitizeCustomersList(JSON.parse(cachedData));
-              rawDataCache = data;
-              rawDataCacheTime = Date.now();
-              return data;
-            }
-          } catch (cacheError) {
-            console.error('[API Service] Error crítico cargando excel_cache.json:', cacheError.message);
-          }
-          throw error;
-        } else {
-          console.warn(`[API Service] Advertencia al obtener datos (Intento ${i + 1}/${effectiveRetries}):`, error.message);
-        }
-        await new Promise(res => setTimeout(res, effectiveDelay));
-      }
+    // Si Graph falló y tenemos caché local, servir de inmediato sin encadenar reintentos lentos
+    const immediateCache = await readLocalCacheFallback();
+    if (immediateCache && !force) {
+      excelOutageUntil = Date.now() + EXCEL_OUTAGE_COOLDOWN_MS;
+      return immediateCache;
+    }
+
+    // 2. Fallback único a Azure API (sin reintentos encadenados para no colgar peticiones)
+    try {
+      const response = await fetch(AZURE_API_URL, { signal: AbortSignal.timeout(4000) });
+      if (!response.ok) throw new Error(`HTTP Error! Status: ${response.status}`);
+
+      const json = await response.json();
+      const data = sanitizeCustomersList(json.data || []);
+      excelOutageUntil = 0;
+
+      fs.promises.writeFile(localCachePath, JSON.stringify(data, null, 2), 'utf8').catch((err) => {
+        console.error('[API Service] Error guardando cache de excel:', err.message);
+      });
+
+      rawDataCache = data;
+      rawDataCacheTime = Date.now();
+      syncPendingExcelUpdates().catch(() => {});
+      return data;
+    } catch (error) {
+      console.error('[API Service] Error al obtener datos desde Azure API:', error.message);
+      excelOutageUntil = Date.now() + EXCEL_OUTAGE_COOLDOWN_MS;
+      const fallbackData = immediateCache || await readLocalCacheFallback();
+      if (fallbackData) return fallbackData;
+      throw error;
     }
   })();
 
