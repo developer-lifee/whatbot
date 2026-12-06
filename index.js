@@ -4527,6 +4527,8 @@ app.post('/api/admin/chat-messages/edit', express.json(), async (req, res) => {
 
 let currentWhatsappStatus = 'DISCONNECTED'; // DISCONNECTED, CONNECTING, QR_READY, PAIRING_CODE_READY, CONNECTED
 let latestQrCode = null;
+let latestQrDataUrl = null;
+const QRCodeImage = require('qrcode');
 let latestQrTimestamp = 0;
 let qrReadyHeartbeatCount = 0;
 let latestPairingCode = null;
@@ -4558,6 +4560,7 @@ app.get('/api/whatsapp/status', (req, res) => {
     res.json({
         status: currentWhatsappStatus,
         qr: latestQrCode,
+        qrDataUrl: latestQrCode ? latestQrDataUrl : null,
         pairingCode: latestPairingCode
     });
 });
@@ -4688,6 +4691,7 @@ app.get('/api/whatsapp/status-stream', (req, res) => {
     const initialState = {
         status: currentWhatsappStatus,
         qr: latestQrCode,
+        qrDataUrl: latestQrCode ? latestQrDataUrl : null,
         pairingCode: latestPairingCode
     };
     res.write(`event: status\n`);
@@ -5651,17 +5655,43 @@ async function tryAutoRestoreSessionOnUnexpectedQr() {
     }
 }
 
-// Generar QR para conexión
-client.on('qr', (qr) => {
-    if (qr === latestQrCode) return;
+// Generar y publicar QR normalizado (sin prefijo wa.me) + imagen DataURL local instantánea
+async function publishFreshQr(rawQr, { printTerminal = false, source = 'wwebjs' } = {}) {
+    const cleanQr = String(rawQr || '').replace(/^https?:\/\/wa\.me\/settings\/linked_devices#/i, '').trim();
+    if (!cleanQr || cleanQr === latestQrCode) return false;
     latestQrTimestamp = Date.now();
-    qrcode.generate(qr, { small: true });
-    latestQrCode = qr;
+    latestQrCode = cleanQr;
     latestPairingCode = null;
     currentWhatsappStatus = 'QR_READY';
-    broadcastSseEvent('status', { status: currentWhatsappStatus, qr: qr });
-    notifyExternalSessionAlert('QR_READY - Se requiere escanear QR').catch(() => {});
-    tryAutoRestoreSessionOnUnexpectedQr().catch(() => {});
+    if (printTerminal) {
+        qrcode.generate(cleanQr, { small: true });
+    }
+    try {
+        latestQrDataUrl = await QRCodeImage.toDataURL(cleanQr, {
+            width: 320,
+            margin: 2,
+            errorCorrectionLevel: 'M'
+        });
+    } catch (qrErr) {
+        console.warn(`[QR Image] Error generando DataURL (${source}):`, qrErr.message);
+        latestQrDataUrl = null;
+    }
+    broadcastSseEvent('status', {
+        status: currentWhatsappStatus,
+        qr: cleanQr,
+        qrDataUrl: latestQrDataUrl
+    });
+    return true;
+}
+
+// Generar QR para conexión
+client.on('qr', (qr) => {
+    publishFreshQr(qr, { printTerminal: true, source: 'wwebjs' }).then((published) => {
+        if (published) {
+            notifyExternalSessionAlert('QR_READY - Se requiere escanear QR').catch(() => {});
+            tryAutoRestoreSessionOnUnexpectedQr().catch(() => {});
+        }
+    }).catch(() => {});
 });
 
 // Auto-recargador de código QR si expira en WhatsApp Web (WhatsApp Web detiene la rotación y muestra botón de recargar tras ~120s)
@@ -5676,13 +5706,10 @@ setInterval(async () => {
                 return el ? el.getAttribute('data-ref') : null;
             }).catch(() => null);
 
-            if (domQr && domQr.length > 20 && domQr !== latestQrCode) {
+            const cleanDomQr = domQr ? domQr.replace(/^https?:\/\/wa\.me\/settings\/linked_devices#/i, '').trim() : null;
+            if (cleanDomQr && cleanDomQr.length > 20 && cleanDomQr !== latestQrCode) {
                 console.log('📲 [QR DOM Sync] QR detectado directamente en WhatsApp Web. Publicando al panel...');
-                latestQrCode = domQr;
-                latestQrTimestamp = Date.now();
-                latestPairingCode = null;
-                currentWhatsappStatus = 'QR_READY';
-                broadcastSseEvent('status', { status: currentWhatsappStatus, qr: domQr });
+                await publishFreshQr(cleanDomQr, { printTerminal: false, source: 'dom-sync' });
             }
         }
 
