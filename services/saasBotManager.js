@@ -1349,7 +1349,7 @@ async function transcribeIncomingVoiceMessage(tenantId, msg) {
     const { transcribeAudioWithGemini } = require('../aiService');
     const transcript = await withTimeout(
       transcribeAudioWithGemini({ data: media.data, mimeType: cleanMime }),
-      20000,
+      38000,
       'Timeout transcribiendo nota de voz'
     );
     const cleanTranscript = String(transcript || '').trim();
@@ -1563,7 +1563,7 @@ async function processHumanTenantBatch(tenantId, remoteJid, batchItems) {
   const sendTargetJid = canonicalToReplyJidCache.get(`${Number(tenantId)}:${remoteJid}`) || remoteJid;
 
   if (voiceFailedOnly) {
-    const fallbackReply = 'Recibí tu nota de voz, pero en este momento no pude escucharla ni procesarla con claridad. ¿Me podrías escribir por aquí qué necesitas para ayudarte de una vez?';
+    const fallbackReply = 'Disculpa, es que no me carga el audio. ¿Será que me lo puede volver a enviar, por favor?';
     await sleep(randomBetween(1200, 2200));
     await sendHumanText(sess.client, sendTargetJid, fallbackReply);
     const histKey = `${tenantId}:${remoteJid}`;

@@ -528,7 +528,7 @@ async function callGemini(prompt, systemInstruction = "Eres un asistente de sopo
     }
   }
 
-  if ((hasMedia && Date.now() < geminiMediaCooldownUntil) || (!hasMedia && Date.now() < geminiGlobalCooldownUntil)) {
+  if ((hasMedia && !options.bypassMediaCooldown && Date.now() < geminiMediaCooldownUntil) || (!hasMedia && Date.now() < geminiGlobalCooldownUntil)) {
     console.log('[Gemini Fast-Failover] Cooldown activo por 429/503 reciente, usando respaldo directo...');
     if (!hasMedia && options.skipDeepSeekPrimary) {
       if (process.env.OPENAI_API_KEY) {
@@ -574,7 +574,9 @@ async function callGemini(prompt, systemInstruction = "Eres un asistente de sopo
   let lastError = null;
   let consecutiveTransientErrors = 0;
   let abortGeminiLoop = false;
-  const modelsToTry = hasMedia ? MODELS.slice(0, 2) : MODELS.slice(0, 3);
+  const mediaModelsLimit = Number(options.mediaModelsLimit) > 0 ? Number(options.mediaModelsLimit) : 2;
+  const transientAbortThreshold = Number(options.transientAbortThreshold) > 0 ? Number(options.transientAbortThreshold) : 2;
+  const modelsToTry = hasMedia ? MODELS.slice(0, mediaModelsLimit) : MODELS.slice(0, 3);
 
   for (const modelName of modelsToTry) {
     if (abortGeminiLoop) break;
@@ -590,8 +592,8 @@ async function callGemini(prompt, systemInstruction = "Eres un asistente de sopo
 
       try {
         const API_URL = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent`;
-        // Timeout adaptativo: 25s para imágenes/OCR multimodal, 12s para texto
-        const geminiTimeoutMs = hasMedia ? 25000 : 12000;
+        // Timeout adaptativo: 25s para imágenes/OCR multimodal (o configurable en audio), 12s para texto
+        const geminiTimeoutMs = hasMedia ? (Number(options.mediaTimeoutMs) > 0 ? Number(options.mediaTimeoutMs) : 25000) : 12000;
         const response = await fetch(`${API_URL}?key=${activeKey}`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -604,7 +606,7 @@ async function callGemini(prompt, systemInstruction = "Eres un asistente de sopo
           console.warn(`⚠️ [Gemini API] Error ${response.status} en intento ${attempt}/${attempts} (${modelName}). Aplicando backoff y rotando clave...`);
           rotateGeminiKey();
           consecutiveTransientErrors++;
-          if (consecutiveTransientErrors >= 2) {
+          if (consecutiveTransientErrors >= transientAbortThreshold) {
             geminiGlobalCooldownUntil = Date.now() + GEMINI_MEDIA_COOLDOWN_MS;
             if (hasMedia) {
               geminiMediaCooldownUntil = Date.now() + GEMINI_MEDIA_COOLDOWN_MS;
@@ -662,7 +664,7 @@ async function callGemini(prompt, systemInstruction = "Eres un asistente de sopo
         lastError = err;
         rotateGeminiKey();
         consecutiveTransientErrors++;
-        if (consecutiveTransientErrors >= 2) {
+        if (consecutiveTransientErrors >= transientAbortThreshold) {
           geminiGlobalCooldownUntil = Date.now() + GEMINI_MEDIA_COOLDOWN_MS;
           if (hasMedia) {
             geminiMediaCooldownUntil = Date.now() + GEMINI_MEDIA_COOLDOWN_MS;
@@ -813,7 +815,13 @@ async function transcribeAudioWithGemini(mediaData) {
       prompt,
       "Eres un transcriptor de notas de voz de WhatsApp en español extremadamente fiel y exacto.",
       false,
-      { data: mediaData.data, mimeType: cleanMime }
+      { data: mediaData.data, mimeType: cleanMime },
+      {
+        mediaTimeoutMs: 11000,
+        mediaModelsLimit: 3,
+        transientAbortThreshold: 3,
+        bypassMediaCooldown: true
+      }
     );
     if (!text || text.toLowerCase().includes("[inaudible]")) {
       return "";
