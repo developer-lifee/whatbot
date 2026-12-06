@@ -381,8 +381,9 @@ async function getLiveAdminContext({ query = '', agentName = '', agentEmail = ''
  * @param {boolean} [param0.isAuthenticatedTeam]
  * @param {Array} [param0.history] 
  */
-async function processAdminAssistantQuery({ query, activeTab = 'home', agentName = 'Asesor', agentEmail = '', agentRole = '', isAuthenticatedTeam = false, history = [], waClient = null }) {
-    if (isAuthenticatedTeam) {
+async function processAdminAssistantQuery({ query, activeTab = 'home', agentName = 'Asesor', agentEmail = '', agentRole = '', isAuthenticatedTeam = false, history = [], images = [], waClient = null }) {
+    const hasAttachedImages = Array.isArray(images) && images.length > 0;
+    if (isAuthenticatedTeam && !hasAttachedImages) {
         try {
             const { tryExecuteAdminAction } = require('./services/adminAssistantActions');
             const actionResult = await tryExecuteAdminAction({
@@ -466,7 +467,8 @@ REGLAS DE RESPUESTA:
 4. Formatea tu respuesta con Markdown enriquecido, emojis elegantes, viñetas claras y negritas.
 5. Siempre sé resolutivo, claro y profesional.
 6. Si un miembro del equipo autenticado pregunta por la contraseña de un correo, clave de aplicación (App Password), servidor IMAP/SMTP o datos de recuperación, responde exactamente con la información registrada en la Bóveda Privada de Correos (recordando brevemente que es información confidencial interna del equipo).
-7. Tienes capacidad real de EJECUCIÓN DIRECTA sobre TODOS los módulos del panel cuando el equipo te lo pide: (a) Contabilidad y Renovaciones maestras (guardar en account_renewals, caja y Excel), (b) Labores/Tareas (crear, asignar a asesores, listar pendientes y completar), (c) Flujo de Caja (registrar ingresos/gastos manuales), (d) Base de Datos de clientes (consultar servicios/claves, cambiar vencimientos, editar campos/contraseñas y cortar servicios dejando casilla virgen), (e) Stock y Disponibilidad en tiempo real, (f) Dispositivos IA de Claude/GPT (consultar sesiones y resetear a 0/3), (g) Bóveda Cifrada de Correos AES-256 (consultar y guardar claves), (h) Recordatorios automáticos de WhatsApp, (i) Campaña Win-Back (estado, pausar, reanudar, ajustar ritmo/plantilla), (j) Bots SaaS /mi-bot (estado de Kromex y resolver tickets), y (k) Envío de WhatsApp a clientes (quejas recientes, cuentas afectadas o números puntuales con vista previa y confirmación obligatoria "sí, enviar").`;
+7. Tienes capacidad real de EJECUCIÓN DIRECTA sobre TODOS los módulos del panel cuando el equipo te lo pide: (a) Contabilidad y Renovaciones maestras (guardar en account_renewals, caja y Excel), (b) Labores/Tareas (crear, asignar a asesores, listar pendientes y completar), (c) Flujo de Caja (registrar ingresos/gastos manuales), (d) Base de Datos de clientes (consultar servicios/claves, cambiar vencimientos, editar campos/contraseñas y cortar servicios dejando casilla virgen), (e) Stock y Disponibilidad en tiempo real, (f) Dispositivos IA de Claude/GPT (consultar sesiones y resetear a 0/3), (g) Bóveda Cifrada de Correos AES-256 (consultar y guardar claves), (h) Recordatorios automáticos de WhatsApp, (i) Campaña Win-Back (estado, pausar, reanudar, ajustar ritmo/plantilla), (j) Bots SaaS /mi-bot (estado de Kromex y resolver tickets), y (k) Envío de WhatsApp a clientes (quejas recientes, cuentas afectadas o números puntuales con vista previa y confirmación obligatoria "sí, enviar").
+8. PROHIBIDO generar imágenes, banners o archivos gráficos (nunca invoques herramientas de generación de imágenes ni devuelvas enlaces file://). Si te piden generar una imagen, indica brevemente que este chat es solo para soporte operativo y análisis de imágenes adjuntas. Cuando el asesor adjunte una o más imágenes (capturas de pantalla, comprobantes, errores), analízalas directamente y responde con precisión.`;
 
     try {
         const { callPanelCliWithFallback } = require('./services/adminAssistantActions');
@@ -475,8 +477,12 @@ REGLAS DE RESPUESTA:
               history.slice(-6).map(m => `${(m.role === 'user' || m.sender === 'user') ? 'Asesor' : 'Asistente'}: ${String(m.text || m.content || '').trim()}`).join('\n') +
               '\n\n'
             : '';
-        const prompt = `${historyContext}Pregunta actual del Asesor: "${query}"\n\nResponde ahora de forma directa y ejecutiva con base en la información suministrada:`;
-        const responseText = await callPanelCliWithFallback(prompt, systemPrompt, { expectJson: false, timeoutMs: 60000 });
+        const prompt = `${historyContext}Pregunta actual del Asesor: "${query}"${hasAttachedImages ? `\n\n[El asesor adjuntó ${images.length} imagen(es) para que las analices directamente.]` : ''}\n\nResponde ahora de forma directa y ejecutiva con base en la información suministrada:`;
+        const responseText = await callPanelCliWithFallback(prompt, systemPrompt, {
+            expectJson: false,
+            timeoutMs: hasAttachedImages ? 75000 : 60000,
+            images
+        });
 
         if (responseText && responseText.trim()) {
             // Determine relevant interactive buttons based on query context

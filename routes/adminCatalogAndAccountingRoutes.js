@@ -1348,21 +1348,37 @@ app.get('/api/admin/gpt-accounts', (req, res) => {
     }
 });
 
-app.post('/api/admin/ai-assistant/query', express.json(), async (req, res) => {
+app.post('/api/admin/ai-assistant/query', express.json({ limit: '15mb' }), async (req, res) => {
     try {
-        const { query, activeTab, agentName, agentEmail, history } = req.body;
-        if (!query) return res.status(400).json({ success: false, message: 'Falta la consulta (query)' });
+        const { query, activeTab, agentName, agentEmail, history, images } = req.body;
+        const sanitizedImages = Array.isArray(images)
+            ? images
+                .filter(img => img && typeof img.data === 'string' && typeof img.mimeType === 'string' && /^image\/(png|jpeg|jpg|webp|gif)$/i.test(img.mimeType.trim()))
+                .slice(0, 3)
+                .map(img => ({
+                    data: img.data.replace(/^data:image\/[a-z0-9.+-]+;base64,/i, '').trim(),
+                    mimeType: img.mimeType.trim().toLowerCase() === 'image/jpg' ? 'image/jpeg' : img.mimeType.trim().toLowerCase(),
+                    name: typeof img.name === 'string' ? img.name.slice(0, 80) : 'adjunto.jpg'
+                }))
+                .filter(img => img.data.length > 0 && img.data.length <= 6000000)
+            : [];
+
+        const effectiveQuery = String(query || '').trim() || (sanitizedImages.length > 0 ? 'Analiza la imagen adjunta y dime qué observas o cómo proceder.' : '');
+        if (!effectiveQuery && sanitizedImages.length === 0) {
+            return res.status(400).json({ success: false, message: 'Falta la consulta (query) o imagen adjunta' });
+        }
 
         const teamSession = verifyTeamRequest(req);
         const { processAdminAssistantQuery } = require('../adminAssistantService');
         const response = await processAdminAssistantQuery({
-            query,
+            query: effectiveQuery,
             activeTab,
             agentName: teamSession?.fullname || agentName,
             agentEmail: teamSession?.email || agentEmail,
             agentRole: teamSession?.role || '',
             isAuthenticatedTeam: Boolean(teamSession),
             history,
+            images: sanitizedImages,
             waClient: typeof getClient === 'function' ? getClient() : null
         });
         res.json(response);

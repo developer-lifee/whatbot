@@ -1,3 +1,6 @@
+const fs = require('fs');
+const path = require('path');
+const os = require('os');
 const { pool } = require('../database');
 const { logAdminAction } = require('../auditService');
 const {
@@ -64,14 +67,30 @@ function parseJsonSafe(raw) {
  * Invoca Antigravity CLI (callAgyCli) como motor principal del Asistente del Panel,
  * con protección de tamaño para argv y fallback automático a Gemini HTTP.
  */
-async function callPanelCliWithFallback(prompt, systemInstruction, { expectJson = false, timeoutMs = 45000 } = {}) {
+async function callPanelCliWithFallback(prompt, systemInstruction, { expectJson = false, timeoutMs = 45000, images = [] } = {}) {
   const { callAgyCli, extractJsonFromAgyOutput } = require('../cliAgentService');
   const { callGemini } = require('../aiService');
+  const validImages = Array.isArray(images) ? images.filter(img => img && img.data && img.mimeType) : [];
   const totalLen = String(prompt || '').length + String(systemInstruction || '').length;
 
   if (totalLen < 85000) {
+    const tempPaths = [];
     try {
-      const cliRaw = await callAgyCli(prompt, systemInstruction, null, { timeoutMs });
+      let cliPrompt = prompt;
+      let effectiveTimeout = timeoutMs;
+      if (validImages.length > 0) {
+        validImages.forEach((img, idx) => {
+          const rawExt = String(img.mimeType.split('/')[1] || 'jpg').toLowerCase().replace(/[^a-z0-9]/g, '');
+          const ext = rawExt === 'jpeg' ? 'jpg' : (rawExt || 'jpg');
+          const tmpFile = path.join(os.tmpdir(), `sheerit_panel_img_${Date.now()}_${Math.random().toString(36).slice(2, 7)}_${idx}.${ext}`);
+          fs.writeFileSync(tmpFile, Buffer.from(img.data, 'base64'));
+          tempPaths.push(tmpFile);
+        });
+        cliPrompt = `${prompt}\n\n[IMÁGENES ADJUNTAS POR EL ASESOR]: Usa tu herramienta de lectura de archivos (read_file) para inspeccionar directamente estas rutas antes de responder: ${tempPaths.join(', ')}. NO generes imágenes nuevas ni devuelvas rutas file:// en tu respuesta.`;
+        effectiveTimeout = Math.max(timeoutMs, 75000);
+      }
+
+      const cliRaw = await callAgyCli(cliPrompt, systemInstruction, null, { timeoutMs: effectiveTimeout });
       if (cliRaw && cliRaw.trim()) {
         if (expectJson) {
           const parsed = extractJsonFromAgyOutput(cliRaw) || parseJsonSafe(cliRaw);
@@ -88,12 +107,20 @@ async function callPanelCliWithFallback(prompt, systemInstruction, { expectJson 
       }
     } catch (cliErr) {
       console.warn('[AdminAssistant] callAgyCli falló, usando fallback a Gemini:', cliErr.message);
+    } finally {
+      for (const p of tempPaths) {
+        try { if (fs.existsSync(p)) fs.unlinkSync(p); } catch (_) {}
+      }
     }
   } else {
     console.warn(`[AdminAssistant] Prompt excede límite seguro para CLI (${totalLen} chars), usando fallback a Gemini.`);
   }
 
-  const raw = await callGemini(prompt, systemInstruction, expectJson);
+  const mediaData = validImages.map(img => ({
+    data: img.data,
+    mimeType: img.mimeType === 'image/jpg' ? 'image/jpeg' : img.mimeType
+  }));
+  const raw = await callGemini(prompt, systemInstruction, expectJson, mediaData.length > 0 ? mediaData : null);
   if (expectJson) {
     return parseJsonSafe(raw);
   }
