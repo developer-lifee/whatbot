@@ -7802,7 +7802,7 @@ async function baseProcessIncomingMessage(messages) {
                     } else {
                         console.log(`[Bot Demo WhatsApp] 🤖 Mensaje de lead ${lead.phone} (${lead.botName}): "${message.body}". Créditos restantes: ${lead.remaining}`);
 
-                        const { callGemini } = require('./aiService');
+                        const { callDeepSeek } = require('./aiService');
                         const systemInstruction = `Eres el bot de WhatsApp configurado para la prueba gratuita de "${lead.botName}".
 Tipo de bot: ${lead.botType}.
 Instrucciones del negocio / usuario:
@@ -7815,8 +7815,8 @@ REGLAS:
                         let reply = null;
                         try {
                             reply = await Promise.race([
-                                callGemini(`Cliente: ${message.body}\nBot:`, systemInstruction, false),
-                                new Promise((_, reject) => setTimeout(() => reject(new Error('Timeout Gemini')), 8500))
+                                callDeepSeek(`Cliente: ${message.body}\nBot:`, systemInstruction, false),
+                                new Promise((_, reject) => setTimeout(() => reject(new Error('Timeout DeepSeek/IA')), 8500))
                             ]);
                         } catch (e) {
                             reply = `¡Hola! Con gusto te colaboro en ${lead.botName}. ¿En qué producto o servicio te gustaría que te asesoremos hoy?`;

@@ -504,11 +504,38 @@ function summarizeSupportKnowledge(supportData) {
  * @returns {Promise<string>}
  */
 let geminiMediaCooldownUntil = 0;
+let geminiGlobalCooldownUntil = 0;
 const GEMINI_MEDIA_COOLDOWN_MS = 90 * 1000;
 
-async function callGemini(prompt, systemInstruction = "Eres un asistente de soporte y ventas amable y profesional de Sheerit, un servicio de cuentas de streaming. Tu tono es servicial, claro y directo. Siempre buscas ayudar al cliente a completar su compra o resolver su duda.", isJson = true, mediaData = null) {
-  if (mediaData && Date.now() < geminiMediaCooldownUntil) {
-    console.log('[Gemini Media Fast-Failover] Cooldown activo por 429 reciente, usando respaldo multimodal directo...');
+async function callGemini(prompt, systemInstruction = "Eres un asistente de soporte y ventas amable y profesional de Sheerit, un servicio de cuentas de streaming. Tu tono es servicial, claro y directo. Siempre buscas ayudar al cliente a completar su compra o resolver su duda.", isJson = true, mediaData = null, options = {}) {
+  const hasMedia = Array.isArray(mediaData)
+    ? mediaData.some(m => m && m.data && m.mimeType)
+    : Boolean(mediaData && mediaData.data && mediaData.mimeType);
+
+  if (!hasMedia && !options.skipDeepSeekPrimary) {
+    const now = Date.now();
+    const canUseDeepSeek = Boolean(DEEPSEEK_API_KEY) && (!isDeepSeekDisabled || now >= deepSeekDisableUntil);
+    if (canUseDeepSeek) {
+      if (isDeepSeekDisabled) {
+        console.log("🔄 [Auto-Recovery] Retomando DeepSeek como motor principal de texto.");
+        isDeepSeekDisabled = false;
+      }
+      try {
+        return await executeDirectDeepSeek(prompt, systemInstruction, isJson);
+      } catch (dsErr) {
+        console.warn(`⚠️ [Text AI Failover] DeepSeek falló (${dsErr.message}), usando Gemini como respaldo...`);
+      }
+    }
+  }
+
+  if ((hasMedia && Date.now() < geminiMediaCooldownUntil) || (!hasMedia && Date.now() < geminiGlobalCooldownUntil)) {
+    console.log('[Gemini Fast-Failover] Cooldown activo por 429/503 reciente, usando respaldo directo...');
+    if (!hasMedia && options.skipDeepSeekPrimary) {
+      if (process.env.OPENAI_API_KEY) {
+        return await callOpenAIFallback(prompt, systemInstruction, isJson, mediaData);
+      }
+      throw new Error('Gemini en cooldown rápido (429/503) y DeepSeek ya intentado');
+    }
     return await callFallbackVisionOrText(prompt, systemInstruction, isJson, mediaData);
   }
 
@@ -545,9 +572,9 @@ async function callGemini(prompt, systemInstruction = "Eres un asistente de sopo
   }
 
   let lastError = null;
-  let consecutive429 = 0;
+  let consecutiveTransientErrors = 0;
   let abortGeminiLoop = false;
-  const modelsToTry = mediaData ? MODELS.slice(0, 2) : MODELS;
+  const modelsToTry = hasMedia ? MODELS.slice(0, 2) : MODELS.slice(0, 3);
 
   for (const modelName of modelsToTry) {
     if (abortGeminiLoop) break;
@@ -563,8 +590,8 @@ async function callGemini(prompt, systemInstruction = "Eres un asistente de sopo
 
       try {
         const API_URL = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent`;
-        // Timeout adaptativo: 25s para imágenes/OCR multimodal, 20s para texto
-        const geminiTimeoutMs = mediaData ? 25000 : 20000;
+        // Timeout adaptativo: 25s para imágenes/OCR multimodal, 12s para texto
+        const geminiTimeoutMs = hasMedia ? 25000 : 12000;
         const response = await fetch(`${API_URL}?key=${activeKey}`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -576,15 +603,15 @@ async function callGemini(prompt, systemInstruction = "Eres un asistente de sopo
         if (response.status === 429 || response.status === 503 || response.status === 502 || response.status === 504) {
           console.warn(`⚠️ [Gemini API] Error ${response.status} en intento ${attempt}/${attempts} (${modelName}). Aplicando backoff y rotando clave...`);
           rotateGeminiKey();
-          if (response.status === 429) {
-            consecutive429++;
-            if (consecutive429 >= 2) {
-              if (mediaData) {
-                geminiMediaCooldownUntil = Date.now() + GEMINI_MEDIA_COOLDOWN_MS;
-              }
-              abortGeminiLoop = true;
-              break;
+          consecutiveTransientErrors++;
+          if (consecutiveTransientErrors >= 2) {
+            geminiGlobalCooldownUntil = Date.now() + GEMINI_MEDIA_COOLDOWN_MS;
+            if (hasMedia) {
+              geminiMediaCooldownUntil = Date.now() + GEMINI_MEDIA_COOLDOWN_MS;
             }
+            console.warn(`⚡ [Gemini Fast-Failover] ${consecutiveTransientErrors} errores transitorios consecutivos (${response.status}). Activando cooldown 90s y saltando a respaldo...`);
+            abortGeminiLoop = true;
+            break;
           }
           if (attempt < attempts) {
             const backoffTime = Math.pow(2, attempt) * 1000 + Math.random() * 1000;
@@ -622,6 +649,7 @@ async function callGemini(prompt, systemInstruction = "Eres un asistente de sopo
         const data = await response.json();
         const text = data.candidates?.[0]?.content?.parts?.[0]?.text;
         geminiMediaCooldownUntil = 0;
+        geminiGlobalCooldownUntil = 0;
 
         if (!text) {
           return isJson ? "{}" : "";
@@ -633,6 +661,16 @@ async function callGemini(prompt, systemInstruction = "Eres un asistente de sopo
         console.warn(`⚠️ [Gemini API] Error/Timeout (${modelName} intento ${attempt}/${attempts}): ${err.message}.`);
         lastError = err;
         rotateGeminiKey();
+        consecutiveTransientErrors++;
+        if (consecutiveTransientErrors >= 2) {
+          geminiGlobalCooldownUntil = Date.now() + GEMINI_MEDIA_COOLDOWN_MS;
+          if (hasMedia) {
+            geminiMediaCooldownUntil = Date.now() + GEMINI_MEDIA_COOLDOWN_MS;
+          }
+          console.warn(`⚡ [Gemini Fast-Failover] ${consecutiveTransientErrors} errores transitorios consecutivos (timeout/red). Activando cooldown 90s y saltando a respaldo...`);
+          abortGeminiLoop = true;
+          break;
+        }
         if (attempt < attempts) {
           const backoffTime = Math.pow(2, attempt) * 1000 + Math.random() * 1000;
           await new Promise(r => setTimeout(r, backoffTime));
@@ -643,6 +681,16 @@ async function callGemini(prompt, systemInstruction = "Eres un asistente de sopo
 
   // Si todos los modelos de Gemini fallaron, intentamos el fallback a OpenAI/DeepSeek
   console.warn("🚨 Todos los modelos y claves de Gemini fallaron. Intentando fallback a OpenAI/DeepSeek...");
+  if (!hasMedia && options.skipDeepSeekPrimary) {
+    if (process.env.OPENAI_API_KEY) {
+      try {
+        return await callOpenAIFallback(prompt, systemInstruction, isJson, mediaData);
+      } catch (openAiErr) {
+        console.error("🚨 OpenAI fallback también falló:", openAiErr.message);
+      }
+    }
+    throw lastError || new Error("Gemini falló tras intento previo con DeepSeek");
+  }
   try {
     return await callFallbackVisionOrText(prompt, systemInstruction, isJson, mediaData);
   } catch (fallbackErr) {
@@ -743,7 +791,7 @@ async function callDeepSeek(prompt, systemInstruction = "Eres un asistente de so
 
   // Fallback si DeepSeek fallara momentáneamente
   try {
-    return await callGemini(prompt, systemInstruction, isJson);
+    return await callGemini(prompt, systemInstruction, isJson, null, { skipDeepSeekPrimary: true });
   } catch (geminiError) {
     console.error("❌ Ambos motores fallaron:", geminiError.message);
     throw geminiError;
