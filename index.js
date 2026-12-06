@@ -10534,6 +10534,9 @@ REGLAS:
                         state: 'awaiting_netflix_operator_post_payment',
                         paymentMethod: check.bank || stateData.paymentMethod || 'Transferencia',
                         checkAmount: check.amount || stateData.total || null,
+                        transactionReference: (typeof receiptCheck !== 'undefined' && receiptCheck && receiptCheck.ref) || check.transactionReference || stateData.transactionReference || null,
+                        receiptDate: (typeof receiptCheck !== 'undefined' && receiptCheck && receiptCheck.receiptDateISO) || check.receiptDate || stateData.receiptDate || null,
+                        payerName: check.payerName || (typeof foundName !== 'undefined' ? foundName : null) || stateData.payerName || null,
                         leftoverAmount: leftoverAmount,
                         isRenewal: stateData.isRenewal === true,
                         timestamp: Date.now()
@@ -12581,11 +12584,20 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
 
             // Si tenemos un matchId de Gmail precargado o auto-validación por llave/OCR, autovalidar y entregar credenciales inmediatamente!
             const retryAmount = st.checkAmount || st.total || null;
+            const retryReceiptMeta = {
+                reference: st.transactionReference || null,
+                receiptDateISO: st.receiptDate || null,
+                bank: st.paymentMethod || null,
+                payerName: st.payerName || st.nombre || null
+            };
+            const retryToleranceMinutes = st.timestamp
+                ? Math.max(60, Math.min(240, Math.ceil((Date.now() - st.timestamp) / 60000) + 30))
+                : 120;
             let activeMatchId = st.gmailMatchId || null;
             if (!activeMatchId && retryAmount) {
                 try {
                     const { findMatchingPayment } = require('./gmailService');
-                    const lateMatch = await findMatchingPayment(retryAmount, 60, userId);
+                    const lateMatch = await findMatchingPayment(retryAmount, retryToleranceMinutes, userId, retryReceiptMeta);
                     if (lateMatch && lateMatch.id) activeMatchId = lateMatch.id;
                 } catch (e) { }
             }
@@ -12627,7 +12639,7 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
                             if (!currSt || currSt.state !== 'awaiting_payment_confirmation') return;
 
                             const { findMatchingPayment } = require('./gmailService');
-                            const match = await findMatchingPayment(retryAmount, 60, userId);
+                            const match = await findMatchingPayment(retryAmount, retryToleranceMinutes, userId, retryReceiptMeta);
                             if (match && match.id) {
                                 console.log(`[PAYMENT AUTO-RETRY NETFLIX] 🎉 ¡Pago encontrado en Gmail tras ${delayMs / 1000}s para ${userId}!`);
                                 const valRes = await executePaymentValidation(
