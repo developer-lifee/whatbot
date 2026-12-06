@@ -7378,9 +7378,34 @@ async function baseProcessIncomingMessage(messages) {
     if (!foundName) {
         try {
             const { searchContactByPhone } = require('./googleContactsService');
-            foundName = await searchContactByPhone(userId).catch(() => null);
+            foundName = await searchContactByPhone(realPhone || userId).catch(() => null);
         } catch (err) {
             console.warn('[Google Contacts Bypass] Error al buscar contacto:', err.message);
+        }
+
+        // Fallback: buscar nombre en userStates o en la tabla customers de MariaDB
+        if (!foundName) {
+            const memState = userStates.get(userId) || (realPhone ? userStates.get(`${realPhone}@c.us`) : null);
+            if (memState && memState.nombre && memState.nombre !== 'Cliente') {
+                foundName = memState.nombre;
+            }
+        }
+        if (!foundName && realPhone) {
+            try {
+                const { pool } = require('./database');
+                const cleanDigits = String(realPhone).replace(/\D/g, '');
+                if (cleanDigits.length >= 10) {
+                    const [custRows] = await pool.query(
+                        'SELECT fullname FROM customers WHERE phone = ? OR RIGHT(phone, 10) = ? LIMIT 1',
+                        [cleanDigits, cleanDigits.slice(-10)]
+                    );
+                    if (custRows && custRows.length > 0 && custRows[0].fullname) {
+                        foundName = custRows[0].fullname;
+                    }
+                }
+            } catch (dbErr) {
+                console.warn('[Database] Error buscando nombre en customers:', dbErr.message);
+            }
         }
 
         // Si aún no hay nombre, buscar en la base de datos de Excel por el número
@@ -11616,7 +11641,8 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
                     ...(currentStateData.lastHumanInteraction ? { lastHumanInteraction: currentStateData.lastHumanInteraction } : {}),
                     ...(currentStateData.agent ? { agent: currentStateData.agent } : {})
                 } : {};
-                userStates.set(userId, { ...preservedCartData, ...prevAdvisorMeta, state: detection.recoveredState, nombre: foundName, ...metadata });
+                const recoveredName = foundName || (preservedCartData && preservedCartData.nombre) || (currentStateData && currentStateData.nombre) || null;
+                userStates.set(userId, { ...preservedCartData, ...prevAdvisorMeta, state: detection.recoveredState, nombre: recoveredName, ...metadata });
 
                 if (detection.recoveredState === 'waiting_human') {
                     // Si la intención es soporte o compra con frustración y NO hay asesor humano activo reciente, NO nos quedamos callados.
