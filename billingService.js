@@ -108,7 +108,7 @@ async function safeSend(message, text, userId = null, clientInstance = null) {
 
     // Si el cliente escribió desde un hilo @lid, responder PRIMERO al mismo @lid (evita hilos fantasma @c.us que no aparecen en el chat del cliente)
     const isIncomingLid = Boolean(message && message.from && String(message.from).includes('@lid'));
-    const botNum = (activeClient && activeClient.info && activeClient.info.wid) ? activeClient.info.wid.user : '3107946794';
+    const botNum = (activeClient && activeClient.info && activeClient.info.wid) ? activeClient.info.wid.user : '3118587974';
     const orderedJids = isIncomingLid
         ? [lidJid, realPhoneJid, (userId && userId.includes('@c.us')) ? userId : null]
         : [realPhoneJid, lidJid, (userId && userId.includes('@c.us')) ? userId : null];
