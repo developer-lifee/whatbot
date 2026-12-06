@@ -52,6 +52,7 @@ async function scheduleDailyCobros(client, userStates, pendingConfirmations, gro
                 const fakeMessage = {
                     from: groupId,
                     body: '@bot cobros automáticos',
+                    isScheduledCron: true,
                     _client: client,
                     reply: async (text) => {
                         try {

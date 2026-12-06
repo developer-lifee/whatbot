@@ -1766,6 +1766,22 @@ function saveBillingSentTodaySet(todayIso, phoneSet) {
   }
 }
 
+function hasClientBeenBilledToday(phone, userStates, todayIso, sentTodaySet) {
+  const p10 = normalizePhone10(phone);
+  if (!p10) return false;
+  if (sentTodaySet && sentTodaySet.has(p10)) return true;
+  if (userStates) {
+    const dest = `${String(phone).replace(/\D/g, '')}@c.us`;
+    const stObj = userStates.get(dest);
+    if (stObj && typeof stObj === 'object' && stObj.state === 'awaiting_payment_confirmation' && stObj.timestamp) {
+      if (getBogotaTodayIso(stObj.timestamp) === todayIso) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 /**
  * Función auxiliar para enviar mensajes de cobro de forma masiva con delay anti-spam.
  */
@@ -1799,20 +1815,9 @@ async function sendBulkCharges(client, records, requesterId = null, userStates =
     const dest = r.phone + '@c.us';
     const p10 = normalizePhone10(r.phone);
 
-    if (!forceResend && p10) {
-      let alreadyBilledToday = sentTodaySet.has(p10);
-      if (!alreadyBilledToday && userStates) {
-        const stObj = userStates.get(dest);
-        if (stObj && typeof stObj === 'object' && stObj.state === 'awaiting_payment_confirmation' && stObj.timestamp) {
-          if (getBogotaTodayIso(stObj.timestamp) === todayIso) {
-            alreadyBilledToday = true;
-          }
-        }
-      }
-      if (alreadyBilledToday) {
-        console.log(`⏭️ [Auto-Billing] Omitido ${r.phone}: ya recibió aviso de cobro hoy (${todayIso}).`);
-        continue;
-      }
+    if (!forceResend && hasClientBeenBilledToday(r.phone, userStates, todayIso, sentTodaySet)) {
+      console.log(`⏭️ [Auto-Billing] Omitido ${r.phone}: ya recibió aviso de cobro hoy (${todayIso}).`);
+      continue;
     }
     
     let vencimientoTxt = "tu suscripción está próxima a renovarse o ya venció";
@@ -2144,30 +2149,44 @@ async function handleCobrosParser(message, userId, userStates, pendingConfirmati
   await safeSend(message, report, userId);
 }
 
-async function handleAwaitingCobrosConfirmation(message, userId, userStates, pendingConfirmations) {
+async function handleAwaitingCobrosConfirmation(message, userId, userStates, pendingConfirmations, client = null) {
+  const activeClient = client || (message && message._client) || null;
   const text = (message.body || '').toLowerCase().trim();
   const pendingData = pendingConfirmations.get(userId);
 
+  const clearConfirmState = () => {
+    pendingConfirmations.delete(userId);
+    if (userStates && userStates.get(userId)?.state === 'awaiting_cobros_confirmation') {
+      userStates.delete(userId);
+    }
+  };
+
   if (!pendingData) {
-    await safeSend(message, '🤖 No hay cobros pendientes para confirmar.', userId);
+    clearConfirmState();
+    await safeSend(message, '🤖 No hay cobros pendientes para confirmar.', userId, activeClient);
     return;
   }
 
-  if (text.includes('confirmar') || text === 'si' || text === 'sí') {
+  const isForceOption = text === '2' || /\b(forzar|force|repetir|reintentar|todos)\b/i.test(text);
+  const isConfirmOption = isForceOption || text === '1' || text.includes('confirmar') || text === 'si' || text === 'sí';
+  const isCancelOption = text.includes('cancelar') || text === 'no';
+
+  if (isConfirmOption) {
     const { records } = pendingData;
-    pendingConfirmations.delete(userId);
-    const forceResend = /\b(forzar|force|repetir|reintentar)\b/i.test(text);
+    clearConfirmState();
+    const forceResend = isForceOption;
 
-    await safeSend(message, `🚀 *Iniciando envío de ${records.length} cobros confirmados...*${forceResend ? ' _(modo forzado)_' : ''}`, userId);
+    const modeLabel = forceResend ? ' _(re-cobrando a TODOS por 2ª vez hoy)_' : ' _(solo pendientes de hoy, sin repetir)_';
+    await safeSend(message, `🚀 *Iniciando envío de cobros confirmados...*${modeLabel}`, userId, activeClient);
 
-    const exitosos = await sendBulkCharges(message._client, records, userId, userStates, { forceResend });
+    const exitosos = await sendBulkCharges(activeClient, records, userId, userStates, { forceResend });
 
-    await safeSend(message, `🤖 He finalizado el proceso.\n- Total: ${records.length}\n- Enviados con éxito: ${exitosos}\n- Fallidos / omitidos: ${records.length - exitosos}`, userId);
-  } else if (text.includes('cancelar') || text === 'no') {
-    pendingConfirmations.delete(userId);
-    await safeSend(message, '🤖 Operación cancelada. No se enviaron cobros.', userId);
+    await safeSend(message, `🤖 He finalizado el proceso.\n- Lista evaluada: ${records.length}\n- Enviados con éxito: ${exitosos}\n- Omitidos (ya cobrados hoy) / fallidos: ${records.length - exitosos}`, userId, activeClient);
+  } else if (isCancelOption) {
+    clearConfirmState();
+    await safeSend(message, '🤖 Operación cancelada. No se enviaron cobros.', userId, activeClient);
   } else {
-    await safeSend(message, '🤖 Por favor responde *@bot confirmar cobros* para proceder o *@bot cancelar cobros* para anular.', userId);
+    await safeSend(message, '🤖 Responde *1* para cobrar solo a los pendientes, *2* para volver a cobrar a todos hoy, o *cancelar* para anular.', userId, activeClient);
   }
 }
 
@@ -2329,11 +2348,39 @@ async function handleAutoCobros(message, userId, userStates, pendingConfirmation
       return;
     }
 
+    const forceResend = /\b(forzar|force|repetir)\b/i.test(String(message?.body || ''));
+    if (!forceResend && !message?.isScheduledCron && toCharge.length > 0 && pendingConfirmations) {
+      const todayIso = getBogotaTodayIso();
+      const sentTodaySet = loadBillingSentTodaySet(todayIso);
+      const alreadyBilledCount = toCharge.filter(r => hasClientBeenBilledToday(r.phone, userStates, todayIso, sentTodaySet)).length;
+      if (alreadyBilledCount > 0) {
+        const pendingCount = toCharge.length - alreadyBilledCount;
+        pendingConfirmations.set(userId, {
+          timestamp: Date.now(),
+          records: toCharge,
+          alreadyBilledCount,
+          pendingCount
+        });
+        if (userStates) {
+          userStates.set(userId, { state: 'awaiting_cobros_confirmation', timestamp: Date.now() });
+        }
+        const promptMsg = `⚠️ *YA SE ENVIARON COBROS HOY (${todayIso})*\n\n` +
+          `De **${toCharge.length}** cliente(s) en la lista de cobro:\n` +
+          `• Ya cobrados hoy: **${alreadyBilledCount}**\n` +
+          `• Pendientes por cobrar hoy: **${pendingCount}**\n\n` +
+          `¿Qué deseas hacer?\n` +
+          `1️⃣ Responde *1* (o \`@bot confirmar cobros\`) → Cobrar **solo a los ${pendingCount} pendiente(s)** (sin repetir).\n` +
+          `2️⃣ Responde *2* (o \`@bot confirmar cobros forzar\`) → Volver a cobrar a **TODOS (${toCharge.length})** por segunda vez hoy.\n` +
+          `❌ Responde *@bot cancelar cobros* para cancelar.`;
+        await safeSend(message, promptMsg, userId, client);
+        return;
+      }
+    }
+
     // AVISAR QUE INICIAMOS
     await safeSend(message, `🤖 *PROCESO AUTOMÁTICO DE COBROS INICIADO*\n\nHe encontrado ${toCharge.length} para cobrar, ${toSuspend.length} para corte inminente, ${toReview.length} para revisión y ${toNotify.length} con pagos/actividad pendiente. Procedo con el envío...`, userId, client);
 
     // EJECUCIÓN DIRECTA
-    const forceResend = /\b(forzar|force|repetir)\b/i.test(String(message?.body || ''));
     let exitosos = 0;
     if (toCharge.length > 0) {
         exitosos = await sendBulkCharges(client || message._client, toCharge, userId, userStates, { forceResend });
