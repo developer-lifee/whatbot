@@ -1,53 +1,40 @@
 [
   {
     "id": 24,
-    "name": "Bot de WhatsApp IA (Autogestión)",
+    "name": "Bot Personal de WhatsApp IA",
     "image": "/plataform/whatsapp.svg",
     "price": 10000,
     "characteristics": [
-      "Prueba gratuita en vivo de 20 mensajes",
-      "Modos: Pareja/Novia, Recordatorios, Negocio y Cine",
-      "Mensajes programables ilimitados + cuota de IA"
+      "Recordatorios y mensajes programados en tu WhatsApp",
+      "Asistente personal IA y respuesta a charlas aburridas",
+      "100% autoservicio en solo texto • Prueba gratis de 20 mensajes"
     ],
     "plans": [
       {
         "id": 2401,
-        "name": "Plan Starter WhatsApp (50 Mensajes IA)",
+        "name": "Plan Personal Esencial (150 Mensajes IA)",
         "price": 10000,
         "isPersonalEmail": false,
         "characteristics": [
-          "50 Mensajes con IA al mes",
-          "Mensajes programables ilimitados (menús y bienvenida)",
-          "1 Número de WhatsApp conectado",
-          "Prueba gratis previa de 20 mensajes incluida"
+          "Recordatorios automáticos directo en tu WhatsApp",
+          "Mensajes programados (avisos, cumpleaños, pareja)",
+          "Contesta charlas aburridas o contactos puntuales por ti",
+          "150 Mensajes IA al mes (solo texto • 100% autoservicio)"
         ],
-        "detalles": "Tu bot de WhatsApp listo para responder preguntas, recordar tareas o mensajes a tu pareja."
+        "detalles": "Tu asistente personal en tu propio WhatsApp para recordatorios, mensajes programados y responder charlas repetitivas o aburridas automáticamente (solo texto, 100% autoservicio)."
       },
       {
         "id": 2402,
-        "name": "Plan Pro Asistente IA (500 Mensajes IA)",
-        "price": 30000,
+        "name": "Plan Personal Plus (400 Mensajes IA)",
+        "price": 20000,
         "isPersonalEmail": false,
         "characteristics": [
-          "500 Mensajes con IA al mes",
-          "Catálogo interactivo de productos y fotos",
-          "Transcripción de notas de voz",
-          "Prioridad 24/7 sin caídas"
+          "Todo lo del Plan Esencial + 400 Mensajes IA al mes",
+          "Asistente personal 24/7 (agenda, notas y borradores)",
+          "Reglas personalizadas por contacto o chat",
+          "Mensajes programados recurrentes ilimitados (solo texto)"
         ],
-        "detalles": "Para negocios y personas con flujo constante de mensajes y atención automatizada."
-      },
-      {
-        "id": 2403,
-        "name": "Plan Scale & Alto Volumen (2.000 Mensajes IA)",
-        "price": 60000,
-        "isPersonalEmail": false,
-        "characteristics": [
-          "2.000 Mensajes con IA al mes",
-          "Sincronización con bases de datos Excel / SQL",
-          "Panel multiagente Sheerit colaborativo",
-          "Soporte prioritario directo"
-        ],
-        "detalles": "Para alto volumen y operaciones que requieren atención 24/7 sin límites."
+        "detalles": "Ideal para uso diario intensivo como asistente personal en WhatsApp: agenda, recordatorios recurrentes, mensajes programados y respuestas con tu estilo (solo texto). ¿Buscas bot para tu negocio o tienda? Visita sheerit.co/software."
       }
     ]
   },
