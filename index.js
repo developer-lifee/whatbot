@@ -7868,17 +7868,24 @@ REGLAS:
         // es algo que el bot puede resolver solo (credenciales, código 2FA, etc.)
         // Si la intención es claramente resoluble, el bot responde aunque haya un asesor activo.
         let isBotSolvable = false;
-        try {
-            const { detectInitialIntent } = require('./aiService');
-            const quickHist = await getChatHistoryText(message, 5);
-            const quickDetection = await detectInitialIntent(message.body || '', quickHist, null, []);
-            const solvableByBot = ['credenciales', 'codigo', 'pagar', 'renovar'];
-            if (quickDetection && solvableByBot.includes(quickDetection.intent)) {
-                isBotSolvable = true;
-                console.log(`[BOT MUTE BYPASS] IA detectó intención resoluble '${quickDetection.intent}' para @${userId}. Permitiendo respuesta del bot aunque haya asesor activo.`);
+        const isNonAudioMedia = Boolean(message.hasMedia && message.type !== 'ptt' && message.type !== 'audio');
+        if (isNonAudioMedia) {
+            isBotSolvable = true;
+            console.log(`[BOT MUTE BYPASS] Imagen/media detectada para @${userId}. Permitiendo análisis visual del bot aunque haya asesor activo.`);
+        } else {
+            try {
+                const { detectInitialIntent } = require('./aiService');
+                const quickHist = await getChatHistoryText(message, 5);
+                const quickDetection = await detectInitialIntent(message.body || '', quickHist, null, []);
+                const solvableByBot = ['credenciales', 'codigo', 'pagar', 'renovar'];
+                const isHogarSupport = quickDetection && quickDetection.intent === 'soporte' && /(hogar|household|\btv\b|televisor|pantalla|actualizar|vota|bota|saca|tu tv esta lista)/i.test(message.body || '');
+                if ((quickDetection && solvableByBot.includes(quickDetection.intent)) || isHogarSupport) {
+                    isBotSolvable = true;
+                    console.log(`[BOT MUTE BYPASS] IA detectó intención resoluble '${quickDetection.intent}' para @${userId}. Permitiendo respuesta del bot aunque haya asesor activo.`);
+                }
+            } catch (e) {
+                console.warn('[BOT MUTE BYPASS] Error en detección de intención rápida:', e.message);
             }
-        } catch (e) {
-            console.warn('[BOT MUTE BYPASS] Error en detección de intención rápida:', e.message);
         }
 
         if (!isBotSolvable) {
@@ -11442,7 +11449,7 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
                 return;
             }
 
-            if (isHogarLockDetected && message.hasMedia) {
+            if (isHogarLockDetected) {
                 let platHogar = (detection.detectedPlatform || '').toLowerCase();
                 if (!platHogar) {
                     if (lowerInputHogar.includes('disney')) platHogar = 'disney';
