@@ -1,0 +1,1393 @@
+const express = require('express');
+const crypto = require('crypto');
+const { pool } = require('../database');
+const { hashPassword, verifyAgentPassword, signSessionToken, verifySessionToken } = require('../authService');
+
+const CLAUDE_MODELS = [
+  {
+    id: 'claude-sonnet-4-6',
+    name: 'Claude Sonnet 4.6',
+    badge: 'Recomendado',
+    description: 'Equilibrio ideal de inteligencia, velocidad, visión y Artifacts',
+    inputUsdPerM: 3.0,
+    outputUsdPerM: 15.0,
+    supportsVision: true,
+    supportsThinking: true
+  },
+  {
+    id: 'claude-haiku-4-5-20251001',
+    name: 'Claude Haiku 4.5',
+    badge: 'Ultra rápido',
+    description: 'Respuestas instantáneas para consultas diarias y resúmenes',
+    inputUsdPerM: 0.8,
+    outputUsdPerM: 4.0,
+    supportsVision: true,
+    supportsThinking: true
+  },
+  {
+    id: 'claude-opus-4-6',
+    name: 'Claude Opus 4.6',
+    badge: 'Máxima potencia',
+    description: 'Razonamiento profundo, arquitectura compleja y análisis avanzado',
+    inputUsdPerM: 15.0,
+    outputUsdPerM: 75.0,
+    supportsVision: true,
+    supportsThinking: true
+  }
+];
+
+const MODEL_MAP = new Map(CLAUDE_MODELS.map((m) => [m.id, m]));
+const DEFAULT_CLAUDE_MODEL = 'claude-sonnet-4-6';
+const USD_TO_COP = 4200;
+
+const THINKING_BUDGETS = {
+  off: 0,
+  low: 1024,
+  medium: 3072,
+  high: 6144
+};
+
+let tablesReadyPromise = null;
+async function ensureClaudeWorkspaceTables() {
+  if (tablesReadyPromise) return tablesReadyPromise;
+  tablesReadyPromise = (async () => {
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS claude_workspace_users (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        username VARCHAR(120) NOT NULL UNIQUE,
+        display_name VARCHAR(120) NOT NULL,
+        phone VARCHAR(32) NULL,
+        password_hash VARCHAR(255) NOT NULL,
+        plan_name VARCHAR(80) NOT NULL DEFAULT 'Claude Pro 60K',
+        monthly_price INT NOT NULL DEFAULT 60000,
+        status ENUM('active','suspended','expired') NOT NULL DEFAULT 'active',
+        expires_at DATETIME NULL,
+        daily_message_limit INT NOT NULL DEFAULT 80,
+        monthly_token_budget INT NOT NULL DEFAULT 2000000,
+        allowed_models JSON NULL,
+        max_concurrent_sessions INT NOT NULL DEFAULT 2,
+        token_version INT NOT NULL DEFAULT 1,
+        notes TEXT NULL,
+        created_by VARCHAR(120) NULL,
+        last_login_at DATETIME NULL,
+        last_login_ip VARCHAR(64) NULL,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+    `);
+
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS claude_workspace_sessions (
+        id BIGINT AUTO_INCREMENT PRIMARY KEY,
+        user_id INT NOT NULL,
+        session_jti VARCHAR(64) NOT NULL UNIQUE,
+        ip_address VARCHAR(64) NULL,
+        user_agent VARCHAR(255) NULL,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        last_seen_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        revoked_at DATETIME NULL,
+        INDEX idx_cws_user_revoked (user_id, revoked_at),
+        FOREIGN KEY (user_id) REFERENCES claude_workspace_users(id) ON DELETE CASCADE
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+    `);
+
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS claude_workspace_conversations (
+        id VARCHAR(64) PRIMARY KEY,
+        user_id INT NOT NULL,
+        title VARCHAR(200) NOT NULL DEFAULT 'Nuevo chat',
+        model VARCHAR(80) NOT NULL DEFAULT 'claude-sonnet-4-6',
+        system_prompt TEXT NULL,
+        pinned TINYINT(1) NOT NULL DEFAULT 0,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+        INDEX idx_cwc_user (user_id, updated_at),
+        FOREIGN KEY (user_id) REFERENCES claude_workspace_users(id) ON DELETE CASCADE
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+    `);
+
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS claude_workspace_messages (
+        id BIGINT AUTO_INCREMENT PRIMARY KEY,
+        conversation_id VARCHAR(64) NOT NULL,
+        user_id INT NOT NULL,
+        role ENUM('user','assistant') NOT NULL,
+        content LONGTEXT NOT NULL,
+        thinking LONGTEXT NULL,
+        attachments_meta JSON NULL,
+        model VARCHAR(80) NULL,
+        input_tokens INT NOT NULL DEFAULT 0,
+        output_tokens INT NOT NULL DEFAULT 0,
+        cost_usd DECIMAL(10,6) NOT NULL DEFAULT 0,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        INDEX idx_cwm_conv (conversation_id, id),
+        FOREIGN KEY (conversation_id) REFERENCES claude_workspace_conversations(id) ON DELETE CASCADE,
+        FOREIGN KEY (user_id) REFERENCES claude_workspace_users(id) ON DELETE CASCADE
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+    `);
+
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS claude_workspace_usage_logs (
+        id BIGINT AUTO_INCREMENT PRIMARY KEY,
+        user_id INT NOT NULL,
+        conversation_id VARCHAR(64) NULL,
+        model VARCHAR(80) NOT NULL,
+        input_tokens INT NOT NULL DEFAULT 0,
+        output_tokens INT NOT NULL DEFAULT 0,
+        cache_read_tokens INT NOT NULL DEFAULT 0,
+        cost_usd DECIMAL(10,6) NOT NULL DEFAULT 0,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        INDEX idx_cwul_user_date (user_id, created_at),
+        FOREIGN KEY (user_id) REFERENCES claude_workspace_users(id) ON DELETE CASCADE
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+    `);
+  })().catch((err) => {
+    tablesReadyPromise = null;
+    throw err;
+  });
+  return tablesReadyPromise;
+}
+
+// --- Cifrado AES-256-GCM para Anthropic API Key en system_configs ---
+function getAesKey() {
+  const secret = process.env.CLAUDE_KEY_ENCRYPTION_SECRET || process.env.ADMIN_SESSION_SECRET || 'sheerit-admin-session-secret-2026';
+  return crypto.createHash('sha256').update(String(secret)).digest();
+}
+
+function encryptSecret(plainText) {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', getAesKey(), iv);
+  const encrypted = Buffer.concat([cipher.update(String(plainText), 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `${iv.toString('hex')}:${tag.toString('hex')}:${encrypted.toString('hex')}`;
+}
+
+function decryptSecret(payload) {
+  if (!payload || typeof payload !== 'string') return null;
+  const parts = payload.split(':');
+  if (parts.length !== 3) return null;
+  try {
+    const iv = Buffer.from(parts[0], 'hex');
+    const tag = Buffer.from(parts[1], 'hex');
+    const enc = Buffer.from(parts[2], 'hex');
+    const decipher = crypto.createDecipheriv('aes-256-gcm', getAesKey(), iv);
+    decipher.setAuthTag(tag);
+    return Buffer.concat([decipher.update(enc), decipher.final()]).toString('utf8');
+  } catch {
+    return null;
+  }
+}
+
+function maskApiKey(key) {
+  if (!key || typeof key !== 'string') return '';
+  const trimmed = key.trim();
+  if (trimmed.length <= 12) return 'sk-ant-****';
+  return `${trimmed.slice(0, 10)}...${trimmed.slice(-4)}`;
+}
+
+async function getSystemConfigValue(key) {
+  const [rows] = await pool.query('SELECT cfg_value FROM system_configs WHERE cfg_key = ? LIMIT 1', [key]);
+  return rows && rows.length > 0 ? rows[0].cfg_value : null;
+}
+
+async function setSystemConfigValue(key, val) {
+  await pool.query(
+    'INSERT INTO system_configs (cfg_key, cfg_value) VALUES (?, ?) ON DUPLICATE KEY UPDATE cfg_value = VALUES(cfg_value)',
+    [key, String(val)]
+  );
+}
+
+async function resolveAnthropicApiKey() {
+  try {
+    const enc = await getSystemConfigValue('claude_workspace_api_key_enc');
+    if (enc) {
+      const dec = decryptSecret(enc);
+      if (dec && dec.trim()) {
+        return { key: dec.trim(), source: 'db' };
+      }
+    }
+  } catch {
+    // fallback to env
+  }
+  const envKey = String(process.env.ANTHROPIC_API_KEY || '').trim();
+  if (envKey) return { key: envKey, source: 'env' };
+  return { key: null, source: 'none' };
+}
+
+async function getDefaultClaudeModel() {
+  try {
+    const val = await getSystemConfigValue('claude_workspace_default_model');
+    if (val && MODEL_MAP.has(val.trim())) return val.trim();
+  } catch {
+    // ignore
+  }
+  return DEFAULT_CLAUDE_MODEL;
+}
+
+// --- Helpers de Auth & Rate Limit ---
+const loginFailures = new Map(); // key: ip:username -> { count, resetAt }
+const LOGIN_MAX_ATTEMPTS = 8;
+const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+
+function checkLoginRateLimit(ip, username) {
+  const now = Date.now();
+  const key = `${ip}:${username}`;
+  const rec = loginFailures.get(key);
+  if (!rec || now > rec.resetAt) return { blocked: false, retryMinutes: 0 };
+  if (rec.count >= LOGIN_MAX_ATTEMPTS) {
+    return { blocked: true, retryMinutes: Math.max(1, Math.ceil((rec.resetAt - now) / 60000)) };
+  }
+  return { blocked: false, retryMinutes: 0 };
+}
+
+function recordLoginFailure(ip, username) {
+  const now = Date.now();
+  const key = `${ip}:${username}`;
+  const rec = loginFailures.get(key);
+  if (!rec || now > rec.resetAt) {
+    loginFailures.set(key, { count: 1, resetAt: now + LOGIN_WINDOW_MS });
+  } else {
+    rec.count += 1;
+    loginFailures.set(key, rec);
+  }
+  if (loginFailures.size > 5000) {
+    for (const [k, v] of loginFailures.entries()) {
+      if (now > v.resetAt) loginFailures.delete(k);
+    }
+  }
+}
+
+function clearLoginFailure(ip, username) {
+  loginFailures.delete(`${ip}:${username}`);
+}
+
+function getClientIp(req) {
+  let ip = String(req.headers['x-forwarded-for'] || req.socket?.remoteAddress || '').split(',')[0].trim();
+  if (ip.startsWith('::ffff:')) ip = ip.slice(7);
+  return ip.slice(0, 64);
+}
+
+function parseBearerToken(req) {
+  const authHeader = String(req.headers.authorization || '');
+  if (authHeader.startsWith('Bearer ')) return authHeader.slice(7).trim();
+  const xToken = String(req.headers['x-agent-token'] || '').trim();
+  if (xToken) return xToken;
+  return '';
+}
+
+function requireAdminAgent(req, res, next) {
+  const token = parseBearerToken(req);
+  const payload = verifySessionToken(token);
+  if (!payload || payload.scope === 'claude_workspace' || payload.scope === 'saas_bot' || !payload.email) {
+    return res.status(401).json({ success: false, message: 'Sesión de administrador requerida.' });
+  }
+  req.adminAgent = payload;
+  next();
+}
+
+async function requireClaudeUser(req, res, next) {
+  try {
+    await ensureClaudeWorkspaceTables();
+    const token = parseBearerToken(req);
+    const payload = verifySessionToken(token);
+    if (!payload || payload.scope !== 'claude_workspace' || !payload.uid || !payload.jti) {
+      return res.status(401).json({ success: false, message: 'Sesión inválida o expirada. Inicia sesión nuevamente.' });
+    }
+
+    const [userRows] = await pool.query('SELECT * FROM claude_workspace_users WHERE id = ? LIMIT 1', [Number(payload.uid)]);
+    if (!userRows || userRows.length === 0) {
+      return res.status(401).json({ success: false, message: 'Usuario no encontrado.' });
+    }
+    const user = userRows[0];
+
+    if (Number(user.token_version) !== Number(payload.ver)) {
+      return res.status(401).json({ success: false, message: 'Tu sesión fue cerrada por seguridad o cambio de clave.' });
+    }
+    if (user.status === 'suspended') {
+      return res.status(403).json({ success: false, message: 'Tu acceso está suspendido temporalmente. Contacta a Sheerit.' });
+    }
+    if (user.expires_at && new Date(user.expires_at).getTime() < Date.now()) {
+      if (user.status !== 'expired') {
+        await pool.query("UPDATE claude_workspace_users SET status = 'expired' WHERE id = ?", [user.id]).catch(() => {});
+      }
+      return res.status(403).json({ success: false, message: 'Tu plan ha vencido. Renuévalo en Sheerit para continuar.' });
+    }
+    if (user.status === 'expired') {
+      return res.status(403).json({ success: false, message: 'Tu plan ha vencido. Renuévalo en Sheerit para continuar.' });
+    }
+
+    const [sessRows] = await pool.query(
+      'SELECT id, revoked_at FROM claude_workspace_sessions WHERE session_jti = ? AND user_id = ? LIMIT 1',
+      [String(payload.jti), user.id]
+    );
+    if (!sessRows || sessRows.length === 0 || sessRows[0].revoked_at) {
+      return res.status(401).json({ success: false, message: 'Sesión cerrada o superó el límite de dispositivos conectados.' });
+    }
+
+    pool.query('UPDATE claude_workspace_sessions SET last_seen_at = NOW() WHERE id = ?', [sessRows[0].id]).catch(() => {});
+    req.claudeUser = user;
+    req.claudeSessionJti = String(payload.jti);
+    next();
+  } catch (err) {
+    console.error('[Claude Workspace Auth Error]:', err.message);
+    res.status(500).json({ success: false, message: 'Error interno validando sesión.' });
+  }
+}
+
+function parseAllowedModels(raw) {
+  let list = [];
+  if (Array.isArray(raw)) {
+    list = raw;
+  } else if (typeof raw === 'string' && raw.trim()) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) list = parsed;
+    } catch {
+      list = [];
+    }
+  }
+  const valid = list.filter((id) => MODEL_MAP.has(id));
+  return valid.length > 0 ? valid : CLAUDE_MODELS.map((m) => m.id);
+}
+
+async function getUserQuotaSnapshot(user) {
+  const [todayRows] = await pool.query(
+    `SELECT COUNT(*) AS msg_count
+     FROM claude_workspace_usage_logs
+     WHERE user_id = ? AND DATE(CONVERT_TZ(created_at, '+00:00', '-05:00')) = DATE(CONVERT_TZ(NOW(), '+00:00', '-05:00'))`,
+    [user.id]
+  );
+  const [monthRows] = await pool.query(
+    `SELECT
+       COALESCE(SUM(input_tokens + output_tokens), 0) AS total_tokens,
+       COALESCE(SUM(cost_usd), 0) AS cost_usd,
+       COUNT(*) AS total_requests
+     FROM claude_workspace_usage_logs
+     WHERE user_id = ?
+       AND YEAR(CONVERT_TZ(created_at, '+00:00', '-05:00')) = YEAR(CONVERT_TZ(NOW(), '+00:00', '-05:00'))
+       AND MONTH(CONVERT_TZ(created_at, '+00:00', '-05:00')) = MONTH(CONVERT_TZ(NOW(), '+00:00', '-05:00'))`,
+    [user.id]
+  );
+
+  const messagesToday = Number(todayRows?.[0]?.msg_count || 0);
+  const tokensMonth = Number(monthRows?.[0]?.total_tokens || 0);
+  const costMonthUsd = Number(monthRows?.[0]?.cost_usd || 0);
+  const requestsMonth = Number(monthRows?.[0]?.total_requests || 0);
+  const dailyLimit = Number(user.daily_message_limit || 80);
+  const monthlyBudget = Number(user.monthly_token_budget || 2000000);
+
+  return {
+    messagesToday,
+    dailyLimit,
+    messagesRemainingToday: Math.max(0, dailyLimit - messagesToday),
+    tokensMonth,
+    monthlyTokenBudget: monthlyBudget,
+    tokensRemainingMonth: Math.max(0, monthlyBudget - tokensMonth),
+    costMonthUsd: Number(costMonthUsd.toFixed(4)),
+    costMonthCop: Math.round(costMonthUsd * USD_TO_COP),
+    requestsMonth
+  };
+}
+
+function sanitizeUserForClient(user, quota, defaultModel) {
+  const allowedIds = parseAllowedModels(user.allowed_models);
+  return {
+    id: user.id,
+    username: user.username,
+    displayName: user.display_name,
+    phone: user.phone || null,
+    planName: user.plan_name,
+    status: user.status,
+    expiresAt: user.expires_at,
+    maxConcurrentSessions: Number(user.max_concurrent_sessions || 2),
+    allowedModels: CLAUDE_MODELS.filter((m) => allowedIds.includes(m.id)),
+    defaultModel: allowedIds.includes(defaultModel) ? defaultModel : allowedIds[0],
+    quota
+  };
+}
+
+function generateStrongPassword(length = 12) {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789@#';
+  const bytes = crypto.randomBytes(length);
+  return Array.from(bytes, (b) => chars[b % chars.length]).join('');
+}
+
+function computeCostUsd(modelId, inputTokens, outputTokens, cacheReadTokens = 0) {
+  const info = MODEL_MAP.get(modelId) || MODEL_MAP.get(DEFAULT_CLAUDE_MODEL);
+  const normalInput = Math.max(0, Number(inputTokens || 0));
+  const cachedInput = Math.max(0, Number(cacheReadTokens || 0));
+  const out = Math.max(0, Number(outputTokens || 0));
+  const cost =
+    (normalInput * info.inputUsdPerM + cachedInput * info.inputUsdPerM * 0.1 + out * info.outputUsdPerM) / 1_000_000;
+  return Number(cost.toFixed(6));
+}
+
+function buildClaudeSystemPrompt({ customPrompt = '', verbosity = 'balanced', styleProfile = null }) {
+  const parts = [
+    'Eres Claude, un asistente de IA útil, honesto y claro dentro del entorno Sheerit Workspace.',
+    'Responde siempre en el idioma en el que te escriba el usuario (por defecto español claro y natural).',
+    'Cuando entregues código completo, componentes HTML/SVG o documentos extensos, colócalos dentro de bloques Markdown con su lenguaje explícito (```html, ```svg, ```tsx, ```python, etc.) para que el usuario pueda previsualizarlos en Artifacts.'
+  ];
+
+  if (verbosity === 'concise') {
+    parts.push('Extensión preferida: CONCISA. Ve directo al grano sin rodeos ni rellenos innecesarios.');
+  } else if (verbosity === 'detailed') {
+    parts.push('Extensión preferida: DETALLADA. Desarrolla explicaciones profundas, pasos completos, ejemplos y casos borde.');
+  } else {
+    parts.push('Extensión preferida: EQUILIBRADA. Explica con claridad y buen contexto sin ser excesivamente largo.');
+  }
+
+  if (styleProfile && typeof styleProfile === 'object') {
+    const tone = String(styleProfile.tone || '').trim().slice(0, 180);
+    const connectors = String(styleProfile.connectors || '').trim().slice(0, 180);
+    const sample = String(styleProfile.sample || '').trim().slice(0, 600);
+    if (tone || connectors || sample) {
+      parts.push(
+        'Perfil de estilo de redacción solicitado por el usuario:' +
+        (tone ? `\n- Tono: ${tone}` : '') +
+        (connectors ? `\n- Conectores o muletillas preferidas: ${connectors}` : '') +
+        (sample ? `\n- Muestra de referencia:\n"""\n${sample}\n"""` : '')
+      );
+    }
+  }
+
+  if (customPrompt && String(customPrompt).trim()) {
+    parts.push(`Instrucciones personalizadas del usuario:\n${String(customPrompt).trim().slice(0, 3000)}`);
+  }
+
+  return parts.join('\n\n');
+}
+
+function buildAnthropicContentParts(text, attachments = []) {
+  const blocks = [];
+  const safeAtts = Array.isArray(attachments) ? attachments.slice(0, 6) : [];
+  const textExtras = [];
+
+  for (const att of safeAtts) {
+    if (!att || !att.dataUrl) continue;
+    const rawUrl = String(att.dataUrl);
+    const match = rawUrl.match(/^data:([^;]+);base64,(.+)$/i);
+    if (!match) continue;
+    const mimeType = match[1].toLowerCase().trim();
+    const base64Data = match[2];
+    const name = String(att.name || 'archivo').slice(0, 120);
+
+    if (['image/jpeg', 'image/png', 'image/gif', 'image/webp'].includes(mimeType)) {
+      blocks.push({
+        type: 'image',
+        source: {
+          type: 'base64',
+          media_type: mimeType,
+          data: base64Data
+        }
+      });
+    } else if (mimeType === 'application/pdf') {
+      blocks.push({
+        type: 'document',
+        source: {
+          type: 'base64',
+          media_type: 'application/pdf',
+          data: base64Data
+        }
+      });
+    } else if (
+      mimeType.startsWith('text/') ||
+      mimeType.includes('json') ||
+      mimeType.includes('xml') ||
+      mimeType.includes('javascript') ||
+      mimeType.includes('csv') ||
+      /\.(txt|md|csv|json|js|jsx|ts|tsx|py|html|css|sql|yml|yaml|xml|env|log)$/i.test(name)
+    ) {
+      try {
+        const decoded = Buffer.from(base64Data, 'base64').toString('utf8').slice(0, 40000);
+        textExtras.push(`--- Archivo adjunto: ${name} ---\n${decoded}\n--- Fin de ${name} ---`);
+      } catch {
+        textExtras.push(`[Adjunto ${name}: no se pudo decodificar como texto]`);
+      }
+    } else {
+      textExtras.push(`[Adjunto ${name} (${mimeType}) no soportado directamente por el visor de documentos]`);
+    }
+  }
+
+  const combinedText = [String(text || '').trim(), ...textExtras].filter(Boolean).join('\n\n');
+  blocks.push({ type: 'text', text: combinedText || 'Analiza los archivos adjuntos.' });
+  return blocks;
+}
+
+function registerClaudeWorkspaceRoutes(app) {
+  ensureClaudeWorkspaceTables().catch((err) => {
+    console.warn('[Claude Workspace] Error inicializando tablas:', err.message);
+  });
+
+  // ==========================================
+  // 1. RUTAS ADMIN (/api/admin/claude-workspace/*)
+  // ==========================================
+
+  app.get('/api/admin/claude-workspace/config', requireAdminAgent, async (req, res) => {
+    try {
+      await ensureClaudeWorkspaceTables();
+      const { key, source } = await resolveAnthropicApiKey();
+      const defaultModel = await getDefaultClaudeModel();
+      res.json({
+        success: true,
+        configured: Boolean(key),
+        maskedKey: key ? maskApiKey(key) : null,
+        source,
+        defaultModel,
+        models: CLAUDE_MODELS
+      });
+    } catch (err) {
+      res.status(500).json({ success: false, message: err.message });
+    }
+  });
+
+  app.post('/api/admin/claude-workspace/config', express.json(), requireAdminAgent, async (req, res) => {
+    try {
+      await ensureClaudeWorkspaceTables();
+      const { apiKey, defaultModel, clearDbKey } = req.body || {};
+
+      if (clearDbKey) {
+        await pool.query("DELETE FROM system_configs WHERE cfg_key = 'claude_workspace_api_key_enc'");
+      } else if (typeof apiKey === 'string' && apiKey.trim()) {
+        const cleanKey = apiKey.trim();
+        if (!cleanKey.startsWith('sk-ant-') || cleanKey.length < 20) {
+          return res.status(400).json({
+            success: false,
+            message: 'La llave de Anthropic debe comenzar por sk-ant- y tener longitud válida.'
+          });
+        }
+        await setSystemConfigValue('claude_workspace_api_key_enc', encryptSecret(cleanKey));
+      }
+
+      if (defaultModel && MODEL_MAP.has(String(defaultModel).trim())) {
+        await setSystemConfigValue('claude_workspace_default_model', String(defaultModel).trim());
+      }
+
+      const resolved = await resolveAnthropicApiKey();
+      const activeDefault = await getDefaultClaudeModel();
+      res.json({
+        success: true,
+        configured: Boolean(resolved.key),
+        maskedKey: resolved.key ? maskApiKey(resolved.key) : null,
+        source: resolved.source,
+        defaultModel: activeDefault
+      });
+    } catch (err) {
+      res.status(500).json({ success: false, message: err.message });
+    }
+  });
+
+  app.get('/api/admin/claude-workspace/users', requireAdminAgent, async (req, res) => {
+    try {
+      await ensureClaudeWorkspaceTables();
+      const [users] = await pool.query(`
+        SELECT
+          u.id, u.username, u.display_name, u.phone, u.plan_name, u.monthly_price,
+          u.status, u.expires_at, u.daily_message_limit, u.monthly_token_budget,
+          u.allowed_models, u.max_concurrent_sessions, u.notes, u.created_by,
+          u.last_login_at, u.last_login_ip, u.created_at,
+          (
+            SELECT COUNT(*) FROM claude_workspace_usage_logs l
+            WHERE l.user_id = u.id
+              AND DATE(CONVERT_TZ(l.created_at, '+00:00', '-05:00')) = DATE(CONVERT_TZ(NOW(), '+00:00', '-05:00'))
+          ) AS messages_today,
+          (
+            SELECT COALESCE(SUM(l.input_tokens + l.output_tokens), 0) FROM claude_workspace_usage_logs l
+            WHERE l.user_id = u.id
+              AND YEAR(CONVERT_TZ(l.created_at, '+00:00', '-05:00')) = YEAR(CONVERT_TZ(NOW(), '+00:00', '-05:00'))
+              AND MONTH(CONVERT_TZ(l.created_at, '+00:00', '-05:00')) = MONTH(CONVERT_TZ(NOW(), '+00:00', '-05:00'))
+          ) AS tokens_month,
+          (
+            SELECT COALESCE(SUM(l.cost_usd), 0) FROM claude_workspace_usage_logs l
+            WHERE l.user_id = u.id
+              AND YEAR(CONVERT_TZ(l.created_at, '+00:00', '-05:00')) = YEAR(CONVERT_TZ(NOW(), '+00:00', '-05:00'))
+              AND MONTH(CONVERT_TZ(l.created_at, '+00:00', '-05:00')) = MONTH(CONVERT_TZ(NOW(), '+00:00', '-05:00'))
+          ) AS cost_month_usd,
+          (
+            SELECT COUNT(*) FROM claude_workspace_sessions s
+            WHERE s.user_id = u.id AND s.revoked_at IS NULL
+          ) AS active_sessions
+        FROM claude_workspace_users u
+        ORDER BY u.id DESC
+      `);
+
+      const formatted = (users || []).map((u) => {
+        const costUsd = Number(u.cost_month_usd || 0);
+        return {
+          ...u,
+          allowed_models: parseAllowedModels(u.allowed_models),
+          messages_today: Number(u.messages_today || 0),
+          tokens_month: Number(u.tokens_month || 0),
+          cost_month_usd: Number(costUsd.toFixed(4)),
+          cost_month_cop: Math.round(costUsd * USD_TO_COP),
+          active_sessions: Number(u.active_sessions || 0)
+        };
+      });
+
+      const summary = formatted.reduce(
+        (acc, u) => {
+          if (u.status === 'active') {
+            acc.activeUsers += 1;
+            acc.monthlyRevenueCop += Number(u.monthly_price || 0);
+          }
+          acc.messagesToday += u.messages_today;
+          acc.tokensMonth += u.tokens_month;
+          acc.costMonthUsd += u.cost_month_usd;
+          acc.costMonthCop += u.cost_month_cop;
+          return acc;
+        },
+        { totalUsers: formatted.length, activeUsers: 0, messagesToday: 0, tokensMonth: 0, costMonthUsd: 0, costMonthCop: 0, monthlyRevenueCop: 0 }
+      );
+      summary.costMonthUsd = Number(summary.costMonthUsd.toFixed(4));
+
+      res.json({ success: true, users: formatted, summary, models: CLAUDE_MODELS });
+    } catch (err) {
+      res.status(500).json({ success: false, message: err.message });
+    }
+  });
+
+  app.post('/api/admin/claude-workspace/users', express.json(), requireAdminAgent, async (req, res) => {
+    try {
+      await ensureClaudeWorkspaceTables();
+      const {
+        username,
+        displayName,
+        phone = null,
+        password = '',
+        planName = 'Claude Pro 60K',
+        monthlyPrice = 60000,
+        days = 30,
+        dailyMessageLimit = 80,
+        monthlyTokenBudget = 2000000,
+        maxConcurrentSessions = 2,
+        allowedModels = null,
+        notes = ''
+      } = req.body || {};
+
+      const cleanUsername = String(username || '').trim().toLowerCase().replace(/\s+/g, '');
+      const cleanDisplay = String(displayName || '').trim();
+      if (!cleanUsername || cleanUsername.length < 3) {
+        return res.status(400).json({ success: false, message: 'El usuario o correo debe tener al menos 3 caracteres.' });
+      }
+      if (!cleanDisplay) {
+        return res.status(400).json({ success: false, message: 'El nombre visible del cliente es obligatorio.' });
+      }
+
+      const [dup] = await pool.query('SELECT id FROM claude_workspace_users WHERE username = ? LIMIT 1', [cleanUsername]);
+      if (dup && dup.length > 0) {
+        return res.status(409).json({ success: false, message: `Ya existe un usuario con "${cleanUsername}".` });
+      }
+
+      const plainPassword = String(password || '').trim() || generateStrongPassword(12);
+      if (plainPassword.length < 6) {
+        return res.status(400).json({ success: false, message: 'La contraseña debe tener al menos 6 caracteres.' });
+      }
+      const passwordHash = await hashPassword(plainPassword);
+      const safeDays = Math.max(1, Math.min(3650, parseInt(days, 10) || 30));
+      const expiresAt = new Date(Date.now() + safeDays * 86400000);
+      const validModels = parseAllowedModels(allowedModels);
+
+      const [ins] = await pool.query(
+        `INSERT INTO claude_workspace_users
+         (username, display_name, phone, password_hash, plan_name, monthly_price, status, expires_at,
+          daily_message_limit, monthly_token_budget, allowed_models, max_concurrent_sessions, notes, created_by)
+         VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          cleanUsername,
+          cleanDisplay.slice(0, 120),
+          phone ? String(phone).trim().slice(0, 32) : null,
+          passwordHash,
+          String(planName || 'Claude Pro 60K').slice(0, 80),
+          Math.max(0, parseInt(monthlyPrice, 10) || 60000),
+          expiresAt,
+          Math.max(1, parseInt(dailyMessageLimit, 10) || 80),
+          Math.max(10000, parseInt(monthlyTokenBudget, 10) || 2000000),
+          JSON.stringify(validModels),
+          Math.max(1, Math.min(10, parseInt(maxConcurrentSessions, 10) || 2)),
+          notes ? String(notes).trim().slice(0, 1000) : null,
+          req.adminAgent.email || req.adminAgent.name || 'Admin'
+        ]
+      );
+
+      res.json({
+        success: true,
+        userId: ins.insertId,
+        credentials: {
+          url: 'https://sheerit.co/claude',
+          username: cleanUsername,
+          displayName: cleanDisplay,
+          password: plainPassword,
+          expiresAt: expiresAt.toISOString(),
+          planName: String(planName || 'Claude Pro 60K')
+        }
+      });
+    } catch (err) {
+      res.status(500).json({ success: false, message: err.message });
+    }
+  });
+
+  app.patch('/api/admin/claude-workspace/users/:id', express.json(), requireAdminAgent, async (req, res) => {
+    try {
+      await ensureClaudeWorkspaceTables();
+      const id = Number(req.params.id);
+      if (!id) return res.status(400).json({ success: false, message: 'ID inválido.' });
+
+      const [rows] = await pool.query('SELECT * FROM claude_workspace_users WHERE id = ? LIMIT 1', [id]);
+      if (!rows || rows.length === 0) return res.status(404).json({ success: false, message: 'Usuario no encontrado.' });
+      const current = rows[0];
+
+      const body = req.body || {};
+      const sets = [];
+      const params = [];
+
+      if (body.displayName !== undefined) {
+        sets.push('display_name = ?');
+        params.push(String(body.displayName || current.display_name).trim().slice(0, 120));
+      }
+      if (body.phone !== undefined) {
+        sets.push('phone = ?');
+        params.push(body.phone ? String(body.phone).trim().slice(0, 32) : null);
+      }
+      if (body.planName !== undefined) {
+        sets.push('plan_name = ?');
+        params.push(String(body.planName || 'Claude Pro 60K').slice(0, 80));
+      }
+      if (body.monthlyPrice !== undefined) {
+        sets.push('monthly_price = ?');
+        params.push(Math.max(0, parseInt(body.monthlyPrice, 10) || 0));
+      }
+      if (body.status && ['active', 'suspended', 'expired'].includes(body.status)) {
+        sets.push('status = ?');
+        params.push(body.status);
+      }
+      if (body.extendDays !== undefined) {
+        const extraDays = parseInt(body.extendDays, 10) || 30;
+        const baseMs = current.expires_at && new Date(current.expires_at).getTime() > Date.now()
+          ? new Date(current.expires_at).getTime()
+          : Date.now();
+        sets.push('expires_at = ?', "status = 'active'");
+        params.push(new Date(baseMs + extraDays * 86400000));
+      } else if (body.expiresAt !== undefined) {
+        sets.push('expires_at = ?');
+        params.push(body.expiresAt ? new Date(body.expiresAt) : null);
+      }
+      if (body.dailyMessageLimit !== undefined) {
+        sets.push('daily_message_limit = ?');
+        params.push(Math.max(1, parseInt(body.dailyMessageLimit, 10) || 80));
+      }
+      if (body.monthlyTokenBudget !== undefined) {
+        sets.push('monthly_token_budget = ?');
+        params.push(Math.max(10000, parseInt(body.monthlyTokenBudget, 10) || 2000000));
+      }
+      if (body.maxConcurrentSessions !== undefined) {
+        sets.push('max_concurrent_sessions = ?');
+        params.push(Math.max(1, Math.min(10, parseInt(body.maxConcurrentSessions, 10) || 2)));
+      }
+      if (body.allowedModels !== undefined) {
+        sets.push('allowed_models = ?');
+        params.push(JSON.stringify(parseAllowedModels(body.allowedModels)));
+      }
+      if (body.notes !== undefined) {
+        sets.push('notes = ?');
+        params.push(body.notes ? String(body.notes).trim().slice(0, 1000) : null);
+      }
+
+      let rotatedPassword = null;
+      if (body.newPassword !== undefined || body.resetPassword === true) {
+        rotatedPassword = (typeof body.newPassword === 'string' && body.newPassword.trim().length >= 6)
+          ? body.newPassword.trim()
+          : generateStrongPassword(12);
+        const newHash = await hashPassword(rotatedPassword);
+        sets.push('password_hash = ?', 'token_version = token_version + 1');
+        params.push(newHash);
+        await pool.query('UPDATE claude_workspace_sessions SET revoked_at = NOW() WHERE user_id = ? AND revoked_at IS NULL', [id]);
+      }
+
+      if (sets.length > 0) {
+        params.push(id);
+        await pool.query(`UPDATE claude_workspace_users SET ${sets.join(', ')} WHERE id = ?`, params);
+      }
+
+      res.json({
+        success: true,
+        rotatedPassword
+      });
+    } catch (err) {
+      res.status(500).json({ success: false, message: err.message });
+    }
+  });
+
+  app.post('/api/admin/claude-workspace/users/:id/revoke-sessions', requireAdminAgent, async (req, res) => {
+    try {
+      await ensureClaudeWorkspaceTables();
+      const id = Number(req.params.id);
+      if (!id) return res.status(400).json({ success: false, message: 'ID inválido.' });
+
+      await pool.query('UPDATE claude_workspace_users SET token_version = token_version + 1 WHERE id = ?', [id]);
+      const [upd] = await pool.query(
+        'UPDATE claude_workspace_sessions SET revoked_at = NOW() WHERE user_id = ? AND revoked_at IS NULL',
+        [id]
+      );
+      res.json({ success: true, revokedCount: upd.affectedRows || 0 });
+    } catch (err) {
+      res.status(500).json({ success: false, message: err.message });
+    }
+  });
+
+  app.delete('/api/admin/claude-workspace/users/:id', requireAdminAgent, async (req, res) => {
+    try {
+      await ensureClaudeWorkspaceTables();
+      const id = Number(req.params.id);
+      if (!id) return res.status(400).json({ success: false, message: 'ID inválido.' });
+      await pool.query('DELETE FROM claude_workspace_users WHERE id = ?', [id]);
+      res.json({ success: true });
+    } catch (err) {
+      res.status(500).json({ success: false, message: err.message });
+    }
+  });
+
+  // ==========================================
+  // 2. RUTAS CLIENTE (/api/claude-workspace/*)
+  // ==========================================
+
+  app.post('/api/claude-workspace/login', express.json(), async (req, res) => {
+    try {
+      await ensureClaudeWorkspaceTables();
+      const ip = getClientIp(req);
+      const cleanUsername = String(req.body?.username || '').trim().toLowerCase().replace(/\s+/g, '');
+      const cleanPassword = String(req.body?.password || '').trim();
+
+      if (!cleanUsername || !cleanPassword) {
+        return res.status(400).json({ success: false, message: 'Ingresa tu usuario/correo y contraseña.' });
+      }
+
+      const rateCheck = checkLoginRateLimit(ip, cleanUsername);
+      if (rateCheck.blocked) {
+        return res.status(429).json({
+          success: false,
+          message: `Demasiados intentos fallidos. Por seguridad espera ${rateCheck.retryMinutes} minuto(s) e intenta de nuevo.`
+        });
+      }
+
+      const [rows] = await pool.query('SELECT * FROM claude_workspace_users WHERE username = ? LIMIT 1', [cleanUsername]);
+      if (!rows || rows.length === 0) {
+        recordLoginFailure(ip, cleanUsername);
+        return res.status(401).json({ success: false, message: 'Usuario o contraseña incorrectos.' });
+      }
+      const user = rows[0];
+
+      const passCheck = await verifyAgentPassword(cleanPassword, user.password_hash);
+      if (!passCheck.valid) {
+        recordLoginFailure(ip, cleanUsername);
+        return res.status(401).json({ success: false, message: 'Usuario o contraseña incorrectos.' });
+      }
+
+      if (user.status === 'suspended') {
+        return res.status(403).json({ success: false, message: 'Tu acceso está suspendido. Escríbenos por WhatsApp para reactivarlo.' });
+      }
+      if (user.expires_at && new Date(user.expires_at).getTime() < Date.now()) {
+        await pool.query("UPDATE claude_workspace_users SET status = 'expired' WHERE id = ?", [user.id]).catch(() => {});
+        return res.status(403).json({ success: false, message: 'Tu suscripción venció. Renuévala en Sheerit para seguir usando Claude.' });
+      }
+      if (user.status === 'expired') {
+        return res.status(403).json({ success: false, message: 'Tu suscripción está vencida. Renuévala en Sheerit.' });
+      }
+
+      clearLoginFailure(ip, cleanUsername);
+
+      const sessionJti = crypto.randomBytes(18).toString('hex');
+      const ua = String(req.headers['user-agent'] || '').slice(0, 250);
+      await pool.query(
+        'INSERT INTO claude_workspace_sessions (user_id, session_jti, ip_address, user_agent) VALUES (?, ?, ?, ?)',
+        [user.id, sessionJti, ip, ua]
+      );
+
+      // Control de sesiones simultáneas: revocar las más antiguas si excede max_concurrent_sessions
+      const maxSessions = Math.max(1, Number(user.max_concurrent_sessions || 2));
+      const [activeSess] = await pool.query(
+        'SELECT id FROM claude_workspace_sessions WHERE user_id = ? AND revoked_at IS NULL ORDER BY id DESC',
+        [user.id]
+      );
+      if (activeSess && activeSess.length > maxSessions) {
+        const toRevokeIds = activeSess.slice(maxSessions).map((s) => s.id);
+        if (toRevokeIds.length > 0) {
+          await pool.query('UPDATE claude_workspace_sessions SET revoked_at = NOW() WHERE id IN (?)', [toRevokeIds]);
+        }
+      }
+
+      await pool.query('UPDATE claude_workspace_users SET last_login_at = NOW(), last_login_ip = ? WHERE id = ?', [ip, user.id]);
+
+      const token = signSessionToken({
+        scope: 'claude_workspace',
+        uid: user.id,
+        username: user.username,
+        ver: Number(user.token_version || 1),
+        jti: sessionJti
+      });
+
+      const quota = await getUserQuotaSnapshot(user);
+      const defaultModel = await getDefaultClaudeModel();
+      res.json({
+        success: true,
+        token,
+        user: sanitizeUserForClient(user, quota, defaultModel)
+      });
+    } catch (err) {
+      console.error('[Claude Workspace Login Error]:', err.message);
+      res.status(500).json({ success: false, message: 'Error al iniciar sesión.' });
+    }
+  });
+
+  app.get('/api/claude-workspace/me', requireClaudeUser, async (req, res) => {
+    try {
+      const quota = await getUserQuotaSnapshot(req.claudeUser);
+      const defaultModel = await getDefaultClaudeModel();
+      const apiCfg = await resolveAnthropicApiKey();
+      res.json({
+        success: true,
+        apiConfigured: Boolean(apiCfg.key),
+        user: sanitizeUserForClient(req.claudeUser, quota, defaultModel)
+      });
+    } catch (err) {
+      res.status(500).json({ success: false, message: err.message });
+    }
+  });
+
+  app.post('/api/claude-workspace/logout', requireClaudeUser, async (req, res) => {
+    try {
+      await pool.query(
+        'UPDATE claude_workspace_sessions SET revoked_at = NOW() WHERE session_jti = ? AND user_id = ?',
+        [req.claudeSessionJti, req.claudeUser.id]
+      );
+      res.json({ success: true });
+    } catch (err) {
+      res.status(500).json({ success: false, message: err.message });
+    }
+  });
+
+  app.post('/api/claude-workspace/change-password', express.json(), requireClaudeUser, async (req, res) => {
+    try {
+      const { currentPassword, newPassword } = req.body || {};
+      const cleanNew = String(newPassword || '').trim();
+      if (!currentPassword || cleanNew.length < 6) {
+        return res.status(400).json({ success: false, message: 'Ingresa tu contraseña actual y una nueva de mínimo 6 caracteres.' });
+      }
+      const check = await verifyAgentPassword(currentPassword, req.claudeUser.password_hash);
+      if (!check.valid) {
+        return res.status(401).json({ success: false, message: 'La contraseña actual no coincide.' });
+      }
+      const newHash = await hashPassword(cleanNew);
+      await pool.query(
+        'UPDATE claude_workspace_users SET password_hash = ?, token_version = token_version + 1 WHERE id = ?',
+        [newHash, req.claudeUser.id]
+      );
+      await pool.query(
+        'UPDATE claude_workspace_sessions SET revoked_at = NOW() WHERE user_id = ? AND session_jti != ? AND revoked_at IS NULL',
+        [req.claudeUser.id, req.claudeSessionJti]
+      );
+      const nextVer = Number(req.claudeUser.token_version || 1) + 1;
+      const newToken = signSessionToken({
+        scope: 'claude_workspace',
+        uid: req.claudeUser.id,
+        username: req.claudeUser.username,
+        ver: nextVer,
+        jti: req.claudeSessionJti
+      });
+      res.json({ success: true, token: newToken });
+    } catch (err) {
+      res.status(500).json({ success: false, message: err.message });
+    }
+  });
+
+  // --- Conversaciones ---
+  app.get('/api/claude-workspace/conversations', requireClaudeUser, async (req, res) => {
+    try {
+      const [rows] = await pool.query(
+        `SELECT id, title, model, system_prompt, pinned, created_at, updated_at
+         FROM claude_workspace_conversations
+         WHERE user_id = ?
+         ORDER BY pinned DESC, updated_at DESC
+         LIMIT 100`,
+        [req.claudeUser.id]
+      );
+      res.json({ success: true, conversations: rows || [] });
+    } catch (err) {
+      res.status(500).json({ success: false, message: err.message });
+    }
+  });
+
+  app.post('/api/claude-workspace/conversations', express.json(), requireClaudeUser, async (req, res) => {
+    try {
+      const defaultModel = await getDefaultClaudeModel();
+      const allowed = parseAllowedModels(req.claudeUser.allowed_models);
+      const requestedModel = String(req.body?.model || '').trim();
+      const model = allowed.includes(requestedModel) ? requestedModel : (allowed.includes(defaultModel) ? defaultModel : allowed[0]);
+      const id = `cw_${Date.now().toString(36)}_${crypto.randomBytes(5).toString('hex')}`;
+      const title = String(req.body?.title || 'Nuevo chat').trim().slice(0, 200) || 'Nuevo chat';
+      const systemPrompt = req.body?.systemPrompt ? String(req.body.systemPrompt).slice(0, 3000) : null;
+
+      await pool.query(
+        'INSERT INTO claude_workspace_conversations (id, user_id, title, model, system_prompt) VALUES (?, ?, ?, ?, ?)',
+        [id, req.claudeUser.id, title, model, systemPrompt]
+      );
+      res.json({
+        success: true,
+        conversation: { id, title, model, system_prompt: systemPrompt, pinned: 0 }
+      });
+    } catch (err) {
+      res.status(500).json({ success: false, message: err.message });
+    }
+  });
+
+  app.get('/api/claude-workspace/conversations/:id', requireClaudeUser, async (req, res) => {
+    try {
+      const convId = String(req.params.id || '').trim();
+      const [cRows] = await pool.query(
+        'SELECT id, title, model, system_prompt, pinned, created_at, updated_at FROM claude_workspace_conversations WHERE id = ? AND user_id = ? LIMIT 1',
+        [convId, req.claudeUser.id]
+      );
+      if (!cRows || cRows.length === 0) {
+        return res.status(404).json({ success: false, message: 'Conversación no encontrada.' });
+      }
+      const [mRows] = await pool.query(
+        `SELECT id, role, content, thinking, attachments_meta, model, input_tokens, output_tokens, created_at
+         FROM claude_workspace_messages
+         WHERE conversation_id = ? AND user_id = ?
+         ORDER BY id ASC`,
+        [convId, req.claudeUser.id]
+      );
+      const messages = (mRows || []).map((m) => {
+        let parsedAtts = [];
+        if (m.attachments_meta) {
+          try {
+            parsedAtts = typeof m.attachments_meta === 'string' ? JSON.parse(m.attachments_meta) : m.attachments_meta;
+          } catch {
+            parsedAtts = [];
+          }
+        }
+        return { ...m, attachments: parsedAtts };
+      });
+      res.json({ success: true, conversation: cRows[0], messages });
+    } catch (err) {
+      res.status(500).json({ success: false, message: err.message });
+    }
+  });
+
+  app.patch('/api/claude-workspace/conversations/:id', express.json(), requireClaudeUser, async (req, res) => {
+    try {
+      const convId = String(req.params.id || '').trim();
+      const { title, pinned, model, systemPrompt } = req.body || {};
+      const sets = [];
+      const params = [];
+
+      if (title !== undefined) {
+        sets.push('title = ?');
+        params.push(String(title || 'Sin título').trim().slice(0, 200));
+      }
+      if (pinned !== undefined) {
+        sets.push('pinned = ?');
+        params.push(pinned ? 1 : 0);
+      }
+      if (model !== undefined && MODEL_MAP.has(String(model))) {
+        const allowed = parseAllowedModels(req.claudeUser.allowed_models);
+        if (allowed.includes(String(model))) {
+          sets.push('model = ?');
+          params.push(String(model));
+        }
+      }
+      if (systemPrompt !== undefined) {
+        sets.push('system_prompt = ?');
+        params.push(systemPrompt ? String(systemPrompt).slice(0, 3000) : null);
+      }
+
+      if (sets.length > 0) {
+        params.push(convId, req.claudeUser.id);
+        await pool.query(`UPDATE claude_workspace_conversations SET ${sets.join(', ')} WHERE id = ? AND user_id = ?`, params);
+      }
+      res.json({ success: true });
+    } catch (err) {
+      res.status(500).json({ success: false, message: err.message });
+    }
+  });
+
+  app.delete('/api/claude-workspace/conversations/:id', requireClaudeUser, async (req, res) => {
+    try {
+      const convId = String(req.params.id || '').trim();
+      await pool.query('DELETE FROM claude_workspace_conversations WHERE id = ? AND user_id = ?', [convId, req.claudeUser.id]);
+      res.json({ success: true });
+    } catch (err) {
+      res.status(500).json({ success: false, message: err.message });
+    }
+  });
+
+  // --- Chat Streaming SSE con Anthropic ---
+  app.post('/api/claude-workspace/chat', express.json({ limit: '20mb' }), requireClaudeUser, async (req, res) => {
+    let sseStarted = false;
+    const sendSse = (obj) => {
+      if (!res.writableEnded) {
+        res.write(`data: ${JSON.stringify(obj)}\n\n`);
+      }
+    };
+
+    try {
+      const user = req.claudeUser;
+      const quotaBefore = await getUserQuotaSnapshot(user);
+
+      if (quotaBefore.messagesRemainingToday <= 0) {
+        return res.status(429).json({
+          success: false,
+          message: `Alcanzaste tu límite diario de ${quotaBefore.dailyLimit} mensajes. Se restablece a medianoche.`
+        });
+      }
+      if (quotaBefore.tokensRemainingMonth <= 0) {
+        return res.status(429).json({
+          success: false,
+          message: 'Alcanzaste tu presupuesto mensual de tokens. Escríbenos por WhatsApp si deseas ampliarlo.'
+        });
+      }
+
+      const apiCfg = await resolveAnthropicApiKey();
+      if (!apiCfg.key) {
+        return res.status(503).json({
+          success: false,
+          message: 'El motor Claude aún no tiene configurada la API Key de Anthropic en el servidor. Pide al administrador guardarla en el panel.'
+        });
+      }
+
+      const {
+        conversationId: rawConvId,
+        message = '',
+        model: reqModel = '',
+        thinking_level: thinkingLevel = 'off',
+        verbosity = 'balanced',
+        style_profile: styleProfile = null,
+        system_prompt: reqSystemPrompt = '',
+        attachments = []
+      } = req.body || {};
+
+      const cleanText = String(message || '').trim();
+      const safeAttachments = Array.isArray(attachments) ? attachments : [];
+      if (!cleanText && safeAttachments.length === 0) {
+        return res.status(400).json({ success: false, message: 'Escribe un mensaje o adjunta un archivo.' });
+      }
+
+      const allowedModels = parseAllowedModels(user.allowed_models);
+      const defaultModel = await getDefaultClaudeModel();
+      const activeModel = allowedModels.includes(reqModel)
+        ? reqModel
+        : (allowedModels.includes(defaultModel) ? defaultModel : allowedModels[0]);
+
+      let convId = rawConvId ? String(rawConvId).trim() : '';
+      let existingConv = null;
+
+      if (convId) {
+        const [cRows] = await pool.query(
+          'SELECT id, title, model, system_prompt FROM claude_workspace_conversations WHERE id = ? AND user_id = ? LIMIT 1',
+          [convId, user.id]
+        );
+        if (cRows && cRows.length > 0) existingConv = cRows[0];
+        else convId = '';
+      }
+
+      const autoTitleBase = cleanText
+        ? cleanText.replace(/\s+/g, ' ').slice(0, 56) + (cleanText.length > 56 ? '…' : '')
+        : (safeAttachments[0]?.name || 'Archivo adjunto');
+
+      if (!convId) {
+        convId = `cw_${Date.now().toString(36)}_${crypto.randomBytes(5).toString('hex')}`;
+        await pool.query(
+          'INSERT INTO claude_workspace_conversations (id, user_id, title, model, system_prompt) VALUES (?, ?, ?, ?, ?)',
+          [convId, user.id, autoTitleBase || 'Nuevo chat', activeModel, reqSystemPrompt ? String(reqSystemPrompt).slice(0, 3000) : null]
+        );
+        existingConv = { id: convId, title: autoTitleBase || 'Nuevo chat', model: activeModel, system_prompt: reqSystemPrompt || null };
+      } else if (existingConv.title === 'Nuevo chat' && autoTitleBase) {
+        await pool.query('UPDATE claude_workspace_conversations SET title = ?, model = ? WHERE id = ?', [autoTitleBase, activeModel, convId]);
+        existingConv.title = autoTitleBase;
+      } else {
+        await pool.query('UPDATE claude_workspace_conversations SET model = ?, updated_at = NOW() WHERE id = ?', [activeModel, convId]);
+      }
+
+      // Cargar últimos 20 mensajes de historial para contexto real multi-turno
+      const [histRows] = await pool.query(
+        'SELECT role, content FROM claude_workspace_messages WHERE conversation_id = ? AND user_id = ? ORDER BY id DESC LIMIT 20',
+        [convId, user.id]
+      );
+      const historyMsgs = (histRows || []).reverse().map((m) => ({
+        role: m.role === 'assistant' ? 'assistant' : 'user',
+        content: String(m.content || '')
+      }));
+
+      const userContentBlocks = buildAnthropicContentParts(cleanText, safeAttachments);
+      const anthropicMessages = [
+        ...historyMsgs,
+        { role: 'user', content: userContentBlocks }
+      ];
+
+      const attMeta = safeAttachments.map((a) => ({
+        name: String(a.name || 'archivo').slice(0, 120),
+        type: String(a.type || '').slice(0, 80),
+        size: Number(a.size || 0)
+      }));
+
+      // Guardar mensaje del usuario antes de iniciar streaming
+      await pool.query(
+        'INSERT INTO claude_workspace_messages (conversation_id, user_id, role, content, attachments_meta, model) VALUES (?, ?, ?, ?, ?, ?)',
+        [convId, user.id, 'user', cleanText || `[Adjunto: ${attMeta.map((x) => x.name).join(', ')}]`, JSON.stringify(attMeta), activeModel]
+      );
+
+      // Iniciar SSE
+      res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('Connection', 'keep-alive');
+      res.setHeader('X-Accel-Buffering', 'no');
+      if (typeof res.flushHeaders === 'function') res.flushHeaders();
+      sseStarted = true;
+
+      sendSse({ type: 'meta', conversationId: convId, title: existingConv.title, model: activeModel });
+
+      const systemPrompt = buildClaudeSystemPrompt({
+        customPrompt: reqSystemPrompt || existingConv.system_prompt || '',
+        verbosity,
+        styleProfile
+      });
+
+      const budget = THINKING_BUDGETS[thinkingLevel] || 0;
+      const modelMeta = MODEL_MAP.get(activeModel);
+      const useThinking = budget > 0 && Boolean(modelMeta?.supportsThinking);
+      const maxTokens = useThinking ? budget + 4096 : 4096;
+
+      const anthropicPayload = {
+        model: activeModel,
+        max_tokens: maxTokens,
+        stream: true,
+        system: systemPrompt,
+        messages: anthropicMessages
+      };
+      if (useThinking) {
+        anthropicPayload.thinking = { type: 'enabled', budget_tokens: budget };
+      }
+
+      const abortController = new AbortController();
+      req.on('close', () => {
+        if (!res.writableEnded) abortController.abort();
+      });
+
+      const upstream = await fetch('https://api.anthropic.com/v1/messages', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-api-key': apiCfg.key,
+          'anthropic-version': '2023-06-01'
+        },
+        body: JSON.stringify(anthropicPayload),
+        signal: abortController.signal
+      });
+
+      if (!upstream.ok) {
+        const errTxt = await upstream.text();
+        let friendlyErr = `Anthropic respondió HTTP ${upstream.status}`;
+        try {
+          const parsedErr = JSON.parse(errTxt);
+          friendlyErr = parsedErr?.error?.message || friendlyErr;
+        } catch {
+          // keep default
+        }
+        sendSse({ type: 'error', error: friendlyErr });
+        return res.end();
+      }
+
+      const reader = upstream.body.getReader();
+      const decoder = new TextDecoder('utf-8');
+      let lineBuffer = '';
+      let assistantText = '';
+      let assistantThinking = '';
+      let inputTokens = 0;
+      let outputTokens = 0;
+      let cacheReadTokens = 0;
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        lineBuffer += decoder.decode(value, { stream: true });
+        const lines = lineBuffer.split('\n');
+        lineBuffer = lines.pop() || '';
+
+        for (const rawLine of lines) {
+          const line = rawLine.trim();
+          if (!line.startsWith('data:')) continue;
+          const payloadStr = line.slice(5).trim();
+          if (!payloadStr || payloadStr === '[DONE]') continue;
+
+          try {
+            const evt = JSON.parse(payloadStr);
+            if (evt.type === 'message_start' && evt.message?.usage) {
+              inputTokens = Number(evt.message.usage.input_tokens || 0);
+              cacheReadTokens = Number(evt.message.usage.cache_read_input_tokens || 0);
+            } else if (evt.type === 'content_block_delta' && evt.delta) {
+              if (evt.delta.type === 'thinking_delta' && evt.delta.thinking) {
+                assistantThinking += evt.delta.thinking;
+                sendSse({ type: 'thinking', delta: evt.delta.thinking });
+              } else if (evt.delta.type === 'text_delta' && evt.delta.text) {
+                assistantText += evt.delta.text;
+                sendSse({ type: 'token', delta: evt.delta.text });
+              }
+            } else if (evt.type === 'message_delta' && evt.usage) {
+              outputTokens = Number(evt.usage.output_tokens || outputTokens);
+            } else if (evt.type === 'error') {
+              sendSse({ type: 'error', error: evt.error?.message || 'Error durante la respuesta de Claude.' });
+            }
+          } catch {
+            // ignorar evento malformado parcial
+          }
+        }
+      }
+
+      const costUsd = computeCostUsd(activeModel, inputTokens, outputTokens, cacheReadTokens);
+
+      if (assistantText.trim() || assistantThinking.trim()) {
+        await pool.query(
+          `INSERT INTO claude_workspace_messages
+           (conversation_id, user_id, role, content, thinking, model, input_tokens, output_tokens, cost_usd)
+           VALUES (?, ?, 'assistant', ?, ?, ?, ?, ?, ?)`,
+          [convId, user.id, assistantText, assistantThinking || null, activeModel, inputTokens, outputTokens, costUsd]
+        );
+        await pool.query(
+          `INSERT INTO claude_workspace_usage_logs
+           (user_id, conversation_id, model, input_tokens, output_tokens, cache_read_tokens, cost_usd)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          [user.id, convId, activeModel, inputTokens, outputTokens, cacheReadTokens, costUsd]
+        );
+        await pool.query('UPDATE claude_workspace_conversations SET updated_at = NOW() WHERE id = ?', [convId]);
+      }
+
+      const quotaAfter = await getUserQuotaSnapshot(user);
+      sendSse({
+        type: 'done',
+        conversationId: convId,
+        usage: { inputTokens, outputTokens, costUsd },
+        quota: quotaAfter
+      });
+      res.end();
+    } catch (err) {
+      if (err.name === 'AbortError') {
+        if (sseStarted && !res.writableEnded) res.end();
+        return;
+      }
+      console.error('[Claude Workspace Chat Error]:', err.message);
+      if (sseStarted) {
+        sendSse({ type: 'error', error: err.message || 'Error inesperado procesando la solicitud.' });
+        if (!res.writableEnded) res.end();
+      } else {
+        res.status(500).json({ success: false, message: err.message });
+      }
+    }
+  });
+}
+
+module.exports = {
+  registerClaudeWorkspaceRoutes,
+  ensureClaudeWorkspaceTables,
+  CLAUDE_MODELS,
+  encryptSecret,
+  decryptSecret
+};

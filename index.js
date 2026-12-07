@@ -2065,6 +2065,7 @@ const { registerAdminCatalogAndAccountingRoutes, checkAccountAutomationStatus } 
 const { registerAdminAgentsAndPayrollRoutes, runRpaRecipe } = require('./routes/adminAgentsAndPayrollRoutes');
 const { registerClientPortalRoutes, DEMO_ACCOUNTS_LIST, isDemoClientPhone, ADMIN_DEMO_RECIPIENT_PHONE } = require('./routes/clientPortalRoutes');
 const { registerSaasBotRoutes } = require('./routes/saasBotRoutes');
+const { registerClaudeWorkspaceRoutes } = require('./routes/claudeWorkspaceRoutes');
 
 const routeContext = {
     getClient: () => (typeof client !== 'undefined' ? client : null),
@@ -5179,6 +5180,9 @@ registerClientPortalRoutes(app, routeContext);
 
 // Rutas SaaS Bot Multi-Tenant (QR propio, generador IA, Ajustes de Mejora y ElevenLabs TTS)
 registerSaasBotRoutes(app, routeContext);
+
+// Rutas Claude Workspace ($60k/mes: login con BD, sesiones, streaming Anthropic y API Key cifrada)
+registerClaudeWorkspaceRoutes(app);
 
 async function ensureClientReady() {
     if (!client || !client.pupPage) return false;
