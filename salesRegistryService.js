@@ -520,6 +520,87 @@ async function recordNewSale(userId, userState, paymentMethod, overrideMonths = 
                 itemMonths = 3;
             }
 
+            // 0. CASO CLAUDE PERSONAL (ESPACIO PRIVADO - sheerit.co/claude): Provisión automática en MariaDB
+            const isClaudePersonalItem = lowerName.includes('claude') && (
+                lowerName.includes('personal') ||
+                lowerName.includes('privad') ||
+                lowerName.includes('espacio') ||
+                lowerName.includes('workspace') ||
+                planName.toLowerCase().includes('personal') ||
+                planName.toLowerCase().includes('privad') ||
+                (itemPriceNum === 60000 && !lowerName.includes('max'))
+            );
+
+            if (isClaudePersonalItem) {
+                const { provisionClaudeWorkspaceAccount } = require('./routes/claudeWorkspaceRoutes');
+                const claudeMonths = Math.max(1, itemMonths || 1);
+                const totalItemsCount = Math.max(1, expandedItems.length);
+                let claudeTotalPrice = itemPriceNum > 0
+                    ? itemPriceNum
+                    : (Number(userState.total) > 0 ? Math.round(Number(userState.total) / totalItemsCount) : 60000 * claudeMonths);
+                const claudeMonthlyUnit = Math.max(0, Math.round(claudeTotalPrice / claudeMonths));
+
+                const provisioned = await provisionClaudeWorkspaceAccount({
+                    phone,
+                    displayName: name || userState.nombre || 'Cliente Sheerit',
+                    months: claudeMonths,
+                    monthlyPrice: claudeMonthlyUnit || 60000,
+                    paymentMethod,
+                    notes: `Auto (${paymentMethod}): ${name}`,
+                    createdBy: userState.isAdminPanelSale ? 'Admin Panel' : 'Bot Auto'
+                });
+
+                if (paymentMethod !== 'Bold Pagos' && !String(paymentMethod).toLowerCase().includes('bold') && claudeTotalPrice > 0) {
+                    try {
+                        const { addCashFlowEntry } = require('./accountingService');
+                        await addCashFlowEntry('income', 'CLAUDE PERSONAL', claudeTotalPrice, `${provisioned.isRenewal ? 'Renovación' : 'Venta'} confirmada (${paymentMethod}): ${name}`, new Date(), true);
+                    } catch (cashErr) {
+                        console.warn('[Sales Registry] Error registrando flujo de caja Claude Personal:', cashErr.message);
+                    }
+                }
+
+                try {
+                    const { logValidatedPayment } = require('./paymentLogService');
+                    await logValidatedPayment({
+                        phone,
+                        user_id: userId,
+                        client_name: name,
+                        payment_type: provisioned.isRenewal ? 'renewal' : 'new_sale',
+                        platform: 'CLAUDE PERSONAL (ESPACIO PRIVADO)',
+                        account_email: provisioned.username,
+                        excel_row: null,
+                        amount: claudeTotalPrice,
+                        duration_months: claudeMonths,
+                        payment_method: paymentMethod,
+                        bank: userState.ocrBank || null,
+                        destination_key: userState.ocrDestinationKey || null,
+                        destination_name: userState.ocrDestinationName || null,
+                        transaction_reference: userState.ocrReference || null,
+                        receipt_date: userState.ocrReceiptDate || null,
+                        gmail_match_id: userState.gmailMatchId || null,
+                        new_expiration: provisioned.expiresIso,
+                        auto_validated_by_key: !!userState.autoValidatedByKey,
+                        details: userState.ocrExtractedDetails || `Claude Workspace ID #${provisioned.userId}`
+                    });
+                } catch (logErr) {
+                    console.warn('[Sales Registry] Error registrando pago Claude Personal en validated_payments_log:', logErr.message);
+                }
+
+                results.push({
+                    name: 'CLAUDE PERSONAL (ESPACIO PRIVADO)',
+                    status: 'success',
+                    type: provisioned.isRenewal ? 'renewal' : 'new_sale',
+                    isRenewal: provisioned.isRenewal,
+                    isClaudeWorkspace: true,
+                    claudeUserId: provisioned.userId,
+                    correo: provisioned.username,
+                    contraseña: provisioned.password || '(Tu contraseña actual)',
+                    accessUrl: provisioned.url,
+                    vencimiento: provisioned.expiresIso
+                });
+                continue;
+            }
+
             // 1. CASO RENOVACIÓN: Ya tenemos la fila
             let targetRow = null;
             let excelRow = null;

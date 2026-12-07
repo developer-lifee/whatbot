@@ -36,6 +36,10 @@ function normalizeStreamingName(name) {
     }
     if (clean.toLowerCase().includes('claude')) {
         const lower = clean.toLowerCase();
+        // 0. Claude Personal / Espacio Privado ($60.000 - $70k en créditos)
+        if (/personal|privad|espacio\s*privado|workspace|60\s*k|60\.?000/i.test(lower)) {
+            return 'claude_personal';
+        }
         // Si viene con formato 'Combo - Plan Específico', tomar la parte después del guión
         const specificPart = lower.includes('-') ? lower.split('-').slice(1).join('-') : lower;
         const withoutDecimals = specificPart.replace(/\b[0-9]+\.[0-9]+x\b/gi, '');
@@ -213,6 +217,14 @@ async function getPlatformAvailability(platformName, options = {}) {
             immediate: false,
             available: false,
             reason: config[configKey].reason || "Deshabilitado manualmente por administración."
+        };
+    }
+
+    if (targetNormalized === 'claude_personal') {
+        return {
+            immediate: true,
+            available: true,
+            reason: null
         };
     }
     

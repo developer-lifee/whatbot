@@ -1532,9 +1532,147 @@ function registerClaudeWorkspaceRoutes(app) {
   });
 }
 
+/**
+ * Crea o renueva automáticamente un usuario privado en Claude Workspace
+ * al aprobarse un pago de Claude Personal (Espacio Privado).
+ */
+async function provisionClaudeWorkspaceAccount({
+  phone = '',
+  displayName = '',
+  months = 1,
+  monthlyPrice = 60000,
+  paymentMethod = 'Auto',
+  notes = '',
+  createdBy = 'Bot Auto'
+} = {}) {
+  await ensureClaudeWorkspaceTables();
+
+  const safeMonths = Math.max(1, Math.min(36, parseInt(months, 10) || 1));
+  const safePrice = Math.max(0, parseInt(monthlyPrice, 10) || 60000);
+  const cleanDigits = String(phone || '').replace(/\D/g, '');
+  const last10 = cleanDigits.length >= 10 ? cleanDigits.slice(-10) : cleanDigits;
+  const normalizedPhone = last10.length === 10 && !cleanDigits.startsWith('57')
+    ? `57${last10}`
+    : (cleanDigits || null);
+
+  if (last10.length >= 7) {
+    const [existingRows] = await pool.query(
+      "SELECT * FROM claude_workspace_users WHERE REPLACE(REPLACE(COALESCE(phone, ''), ' ', ''), '+', '') LIKE ? ORDER BY id DESC LIMIT 1",
+      [`%${last10}`]
+    );
+    if (existingRows && existingRows.length > 0) {
+      const existing = existingRows[0];
+      const baseMs = existing.expires_at && new Date(existing.expires_at).getTime() > Date.now()
+        ? new Date(existing.expires_at).getTime()
+        : Date.now();
+      const newExpiresAt = new Date(baseMs + safeMonths * 30 * 86400000);
+      const stamp = new Date().toISOString().slice(0, 10);
+      const appendNote = `Renovado auto (${paymentMethod}) ${stamp}`;
+      const mergedNotes = [existing.notes, notes || appendNote].filter(Boolean).join(' | ').slice(0, 1000);
+
+      await pool.query(
+        `UPDATE claude_workspace_users
+         SET expires_at = ?, status = 'active', daily_message_limit = GREATEST(daily_message_limit, 300),
+             notes = ?, updated_at = NOW()
+         WHERE id = ?`,
+        [newExpiresAt, mergedNotes, existing.id]
+      );
+
+      return {
+        isRenewal: true,
+        userId: existing.id,
+        username: existing.username,
+        password: null,
+        displayName: existing.display_name,
+        url: 'https://sheerit.co/claude',
+        expiresAt: newExpiresAt.toISOString(),
+        expiresIso: newExpiresAt.toISOString().slice(0, 10),
+        monthlyBudgetUsd: resolveUserMonthlyBudgetUsd(existing)
+      };
+    }
+  }
+
+  const rawDisplay = String(displayName || '').trim();
+  const isNumericDisplay = !rawDisplay || /^[\d\s+\-()]+$/.test(rawDisplay);
+  const cleanDisplay = isNumericDisplay ? 'Cliente Sheerit' : rawDisplay.slice(0, 120);
+
+  const tokens = cleanDisplay
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean)
+    .slice(0, 2);
+
+  let baseUsername = tokens.join('.').slice(0, 40);
+  if (!baseUsername || baseUsername.length < 3 || /^\d+$/.test(baseUsername)) {
+    const tail = last10 ? last10.slice(-4) : String(Math.floor(1000 + Math.random() * 9000));
+    baseUsername = `claude.${tail}`;
+  }
+
+  let finalUsername = baseUsername;
+  const candidates = [baseUsername];
+  if (last10 && last10.length >= 4) {
+    candidates.push(`${baseUsername}.${last10.slice(-4)}`.slice(0, 60));
+  }
+  for (let n = 2; n <= 50; n += 1) {
+    candidates.push(`${baseUsername}${n}`.slice(0, 60));
+  }
+  for (const cand of candidates) {
+    const [dup] = await pool.query('SELECT id FROM claude_workspace_users WHERE username = ? LIMIT 1', [cand]);
+    if (!dup || dup.length === 0) {
+      finalUsername = cand;
+      break;
+    }
+  }
+
+  const plainPassword = generateStrongPassword(12);
+  const passwordHash = await hashPassword(plainPassword);
+  const expiresAt = new Date(Date.now() + safeMonths * 30 * 86400000);
+  const resolvedBudgetUsd = safePrice <= 60000
+    ? DEFAULT_MONTHLY_BUDGET_USD
+    : Number((safePrice / USD_TO_COP).toFixed(2));
+  const defaultModels = JSON.stringify(['claude-sonnet-5-5', 'claude-haiku-5-5']);
+  const finalNotes = (notes || `Auto (${paymentMethod}) - ${new Date().toISOString().slice(0, 10)}`).slice(0, 1000);
+
+  const [ins] = await pool.query(
+    `INSERT INTO claude_workspace_users
+     (username, display_name, phone, password_hash, plan_name, monthly_price, status, expires_at,
+      daily_message_limit, monthly_token_budget, monthly_budget_usd, allowed_models, max_concurrent_sessions, notes, created_by)
+     VALUES (?, ?, ?, ?, 'Claude Personal 60K', ?, 'active', ?, 300, 2000000, ?, ?, 2, ?, ?)`,
+    [
+      finalUsername,
+      cleanDisplay,
+      normalizedPhone ? normalizedPhone.slice(0, 32) : null,
+      passwordHash,
+      safePrice,
+      expiresAt,
+      resolvedBudgetUsd,
+      defaultModels,
+      finalNotes,
+      String(createdBy || 'Bot Auto').slice(0, 120)
+    ]
+  );
+
+  return {
+    isRenewal: false,
+    userId: ins.insertId,
+    username: finalUsername,
+    password: plainPassword,
+    displayName: cleanDisplay,
+    url: 'https://sheerit.co/claude',
+    expiresAt: expiresAt.toISOString(),
+    expiresIso: expiresAt.toISOString().slice(0, 10),
+    monthlyBudgetUsd: resolvedBudgetUsd
+  };
+}
+
 module.exports = {
   registerClaudeWorkspaceRoutes,
   ensureClaudeWorkspaceTables,
+  provisionClaudeWorkspaceAccount,
   CLAUDE_MODELS,
   encryptSecret,
   decryptSecret
