@@ -198,7 +198,7 @@ async function getPlatformAvailability(platformName, options = {}) {
     if (!configKey) {
         configKey = Object.keys(config).find(key => {
             const kLower = key.toLowerCase().trim();
-            // Evitar que claves de planes específicos de Spotify (ej. 'Spotify Cuenta Nueva o Renovación') bloqueen consultas genéricas u otros planes
+            // Evitar que claves de planes específicos de Spotify (ej. 'Spotify Cuenta Sheerit (Nuestro Correo)') bloqueen consultas genéricas u otros planes
             if (kLower.includes('spotify') && kLower !== 'spotify' && normalizedQuery === 'spotify') {
                 return false;
             }

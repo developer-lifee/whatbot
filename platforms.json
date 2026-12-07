@@ -451,15 +451,15 @@
     "plans": [
       {
         "id": 1001,
-        "name": "Cuenta Nueva o Renovación",
+        "name": "Cuenta Sheerit (Nuestro Correo)",
         "price": 8000,
         "isPersonalEmail": false,
         "characteristics": [
-          "Cuenta proporcionada por nosotros",
-          "Uso personal, no compartida",
-          "Cuenta estable"
+          "Correo y clave proporcionados por Sheerit",
+          "Uso 100% personal, no compartida",
+          "Cuenta estable y renovable"
         ],
-        "detalles": "Se entrega una cuenta nueva o se renueva una cuenta que ya te hayamos proporcionado antes."
+        "detalles": "Te entregamos una cuenta de Spotify con correo y clave proporcionados por Sheerit (uso 100% personal, no compartida)."
       },
       {
         "id": 1002,
