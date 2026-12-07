@@ -57,6 +57,44 @@ const CLAUDE_MODELS = [
 const MODEL_MAP = new Map(CLAUDE_MODELS.map((m) => [m.id, m]));
 const DEFAULT_CLAUDE_MODEL = 'claude-sonnet-5-5';
 const USD_TO_COP = 4200;
+const AVG_TURN_INPUT_TOKENS = 2000;
+const AVG_TURN_OUTPUT_TOKENS = 600;
+
+function resolveUserMonthlyBudgetUsd(user) {
+  const explicitUsd = Number(user?.monthly_budget_usd || 0);
+  if (Number.isFinite(explicitUsd) && explicitUsd > 0) {
+    return Number(explicitUsd.toFixed(2));
+  }
+  const priceCop = Number(user?.monthly_price || 0);
+  const effectiveCop = priceCop > 0 ? priceCop : 60000;
+  return Number((effectiveCop / USD_TO_COP).toFixed(2));
+}
+
+function buildModelEstimates(remainingUsd, fullBudgetUsd) {
+  const costs = CLAUDE_MODELS.map((m) => {
+    const avgCostPerMsgUsd =
+      (AVG_TURN_INPUT_TOKENS / 1000000) * m.inputUsdPerM +
+      (AVG_TURN_OUTPUT_TOKENS / 1000000) * m.outputUsdPerM;
+    return avgCostPerMsgUsd > 0 ? avgCostPerMsgUsd : 0.001;
+  });
+  const minCost = Math.min(...costs);
+
+  return CLAUDE_MODELS.map((m, idx) => {
+    const safePerMsg = costs[idx];
+    const estimatedMsgsRemaining = Math.max(0, Math.floor(Math.max(0, remainingUsd) / safePerMsg));
+    const estimatedMsgsFullPlan = Math.max(0, Math.floor(Math.max(0, fullBudgetUsd) / safePerMsg));
+    return {
+      modelId: m.id,
+      name: m.name,
+      badge: m.badge || '',
+      avgCostPerMsgUsd: Number(safePerMsg.toFixed(5)),
+      avgCostPerMsgCop: Math.max(1, Math.round(safePerMsg * USD_TO_COP)),
+      estimatedMsgsRemaining,
+      estimatedMsgsFullPlan,
+      relativeMultiplier: minCost > 0 ? Number((safePerMsg / minCost).toFixed(1)) : 1
+    };
+  });
+}
 
 const THINKING_BUDGETS = {
   off: 0,
@@ -80,8 +118,9 @@ async function ensureClaudeWorkspaceTables() {
         monthly_price INT NOT NULL DEFAULT 60000,
         status ENUM('active','suspended','expired') NOT NULL DEFAULT 'active',
         expires_at DATETIME NULL,
-        daily_message_limit INT NOT NULL DEFAULT 80,
+        daily_message_limit INT NOT NULL DEFAULT 300,
         monthly_token_budget INT NOT NULL DEFAULT 2000000,
+        monthly_budget_usd DECIMAL(10,4) NULL,
         allowed_models JSON NULL,
         max_concurrent_sessions INT NOT NULL DEFAULT 2,
         token_version INT NOT NULL DEFAULT 1,
@@ -93,6 +132,16 @@ async function ensureClaudeWorkspaceTables() {
         updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
     `);
+
+    try {
+      await pool.query(
+        'ALTER TABLE claude_workspace_users ADD COLUMN monthly_budget_usd DECIMAL(10,4) NULL AFTER monthly_token_budget'
+      );
+    } catch (alterErr) {
+      if (alterErr?.code !== 'ER_DUP_FIELDNAME') {
+        console.warn('[ClaudeWorkspace] Aviso migración monthly_budget_usd:', alterErr.message);
+      }
+    }
 
     await pool.query(`
       CREATE TABLE IF NOT EXISTS claude_workspace_sessions (
@@ -365,7 +414,7 @@ function parseAllowedModels(raw) {
     }
   }
   const valid = list.filter((id) => MODEL_MAP.has(id));
-  return valid.length > 0 ? valid : ['claude-sonnet-5-5', 'claude-haiku-5-5'];
+  return valid.length > 0 ? valid : CLAUDE_MODELS.map((m) => m.id);
 }
 
 async function getUserQuotaSnapshot(user) {
@@ -391,8 +440,16 @@ async function getUserQuotaSnapshot(user) {
   const tokensMonth = Number(monthRows?.[0]?.total_tokens || 0);
   const costMonthUsd = Number(monthRows?.[0]?.cost_usd || 0);
   const requestsMonth = Number(monthRows?.[0]?.total_requests || 0);
-  const dailyLimit = Number(user.daily_message_limit || 80);
+  const dailyLimit = Number(user.daily_message_limit || 300);
   const monthlyBudget = Number(user.monthly_token_budget || 2000000);
+  const monthlyBudgetUsd = resolveUserMonthlyBudgetUsd(user);
+  const monthlyBudgetCop = Math.round(monthlyBudgetUsd * USD_TO_COP);
+  const remainingBudgetUsd = Math.max(0, Number((monthlyBudgetUsd - costMonthUsd).toFixed(4)));
+  const remainingBudgetCop = Math.max(0, Math.round(remainingBudgetUsd * USD_TO_COP));
+  const budgetUsedPct = monthlyBudgetUsd > 0
+    ? Math.min(100, Math.round((costMonthUsd / monthlyBudgetUsd) * 1000) / 10)
+    : 0;
+  const modelEstimates = buildModelEstimates(remainingBudgetUsd, monthlyBudgetUsd);
 
   return {
     messagesToday,
@@ -403,7 +460,14 @@ async function getUserQuotaSnapshot(user) {
     tokensRemainingMonth: Math.max(0, monthlyBudget - tokensMonth),
     costMonthUsd: Number(costMonthUsd.toFixed(4)),
     costMonthCop: Math.round(costMonthUsd * USD_TO_COP),
-    requestsMonth
+    monthlyBudgetUsd,
+    monthlyBudgetCop,
+    remainingBudgetUsd,
+    remainingBudgetCop,
+    budgetUsedPct,
+    usdToCop: USD_TO_COP,
+    requestsMonth,
+    modelEstimates
   };
 }
 
@@ -601,7 +665,7 @@ function registerClaudeWorkspaceRoutes(app) {
       const [users] = await pool.query(`
         SELECT
           u.id, u.username, u.display_name, u.phone, u.plan_name, u.monthly_price,
-          u.status, u.expires_at, u.daily_message_limit, u.monthly_token_budget,
+          u.status, u.expires_at, u.daily_message_limit, u.monthly_token_budget, u.monthly_budget_usd,
           u.allowed_models, u.max_concurrent_sessions, u.notes, u.created_by,
           u.last_login_at, u.last_login_ip, u.created_at,
           (
@@ -631,6 +695,11 @@ function registerClaudeWorkspaceRoutes(app) {
 
       const formatted = (users || []).map((u) => {
         const costUsd = Number(u.cost_month_usd || 0);
+        const monthlyBudgetUsd = resolveUserMonthlyBudgetUsd(u);
+        const remainingBudgetUsd = Math.max(0, Number((monthlyBudgetUsd - costUsd).toFixed(4)));
+        const budgetUsedPct = monthlyBudgetUsd > 0
+          ? Math.min(100, Math.round((costUsd / monthlyBudgetUsd) * 1000) / 10)
+          : 0;
         return {
           ...u,
           allowed_models: parseAllowedModels(u.allowed_models),
@@ -638,6 +707,11 @@ function registerClaudeWorkspaceRoutes(app) {
           tokens_month: Number(u.tokens_month || 0),
           cost_month_usd: Number(costUsd.toFixed(4)),
           cost_month_cop: Math.round(costUsd * USD_TO_COP),
+          monthly_budget_usd: monthlyBudgetUsd,
+          monthly_budget_cop: Math.round(monthlyBudgetUsd * USD_TO_COP),
+          remaining_budget_usd: remainingBudgetUsd,
+          remaining_budget_cop: Math.max(0, Math.round(remainingBudgetUsd * USD_TO_COP)),
+          budget_used_pct: budgetUsedPct,
           active_sessions: Number(u.active_sessions || 0)
         };
       });
@@ -675,8 +749,9 @@ function registerClaudeWorkspaceRoutes(app) {
         planName = 'Claude Pro 60K',
         monthlyPrice = 60000,
         days = 30,
-        dailyMessageLimit = 80,
+        dailyMessageLimit = 300,
         monthlyTokenBudget = 2000000,
+        monthlyBudgetUsd = null,
         maxConcurrentSessions = 2,
         allowedModels = null,
         notes = ''
@@ -704,22 +779,28 @@ function registerClaudeWorkspaceRoutes(app) {
       const safeDays = Math.max(1, Math.min(3650, parseInt(days, 10) || 30));
       const expiresAt = new Date(Date.now() + safeDays * 86400000);
       const validModels = parseAllowedModels(allowedModels);
+      const safeMonthlyPrice = Math.max(0, parseInt(monthlyPrice, 10) || 60000);
+      const parsedBudgetUsd = Number(monthlyBudgetUsd);
+      const resolvedBudgetUsd = Number.isFinite(parsedBudgetUsd) && parsedBudgetUsd > 0
+        ? Number(parsedBudgetUsd.toFixed(2))
+        : Number(((safeMonthlyPrice > 0 ? safeMonthlyPrice : 60000) / USD_TO_COP).toFixed(2));
 
       const [ins] = await pool.query(
         `INSERT INTO claude_workspace_users
          (username, display_name, phone, password_hash, plan_name, monthly_price, status, expires_at,
-          daily_message_limit, monthly_token_budget, allowed_models, max_concurrent_sessions, notes, created_by)
-         VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?)`,
+          daily_message_limit, monthly_token_budget, monthly_budget_usd, allowed_models, max_concurrent_sessions, notes, created_by)
+         VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           cleanUsername,
           cleanDisplay.slice(0, 120),
           phone ? String(phone).trim().slice(0, 32) : null,
           passwordHash,
           String(planName || 'Claude Pro 60K').slice(0, 80),
-          Math.max(0, parseInt(monthlyPrice, 10) || 60000),
+          safeMonthlyPrice,
           expiresAt,
-          Math.max(1, parseInt(dailyMessageLimit, 10) || 80),
+          Math.max(1, parseInt(dailyMessageLimit, 10) || 300),
           Math.max(10000, parseInt(monthlyTokenBudget, 10) || 2000000),
+          resolvedBudgetUsd,
           JSON.stringify(validModels),
           Math.max(1, Math.min(10, parseInt(maxConcurrentSessions, 10) || 2)),
           notes ? String(notes).trim().slice(0, 1000) : null,
@@ -791,11 +872,20 @@ function registerClaudeWorkspaceRoutes(app) {
       }
       if (body.dailyMessageLimit !== undefined) {
         sets.push('daily_message_limit = ?');
-        params.push(Math.max(1, parseInt(body.dailyMessageLimit, 10) || 80));
+        params.push(Math.max(1, parseInt(body.dailyMessageLimit, 10) || 300));
       }
       if (body.monthlyTokenBudget !== undefined) {
         sets.push('monthly_token_budget = ?');
         params.push(Math.max(10000, parseInt(body.monthlyTokenBudget, 10) || 2000000));
+      }
+      if (body.monthlyBudgetUsd !== undefined) {
+        const parsedUsd = Number(body.monthlyBudgetUsd);
+        if (body.monthlyBudgetUsd === null || body.monthlyBudgetUsd === '' || !Number.isFinite(parsedUsd) || parsedUsd <= 0) {
+          sets.push('monthly_budget_usd = NULL');
+        } else {
+          sets.push('monthly_budget_usd = ?');
+          params.push(Number(parsedUsd.toFixed(2)));
+        }
       }
       if (body.maxConcurrentSessions !== undefined) {
         sets.push('max_concurrent_sessions = ?');
@@ -1157,10 +1247,10 @@ function registerClaudeWorkspaceRoutes(app) {
           message: `Alcanzaste tu límite diario de ${quotaBefore.dailyLimit} mensajes. Se restablece a medianoche.`
         });
       }
-      if (quotaBefore.tokensRemainingMonth <= 0) {
+      if (quotaBefore.remainingBudgetUsd <= 0) {
         return res.status(429).json({
           success: false,
-          message: 'Alcanzaste tu presupuesto mensual de tokens. Escríbenos por WhatsApp si deseas ampliarlo.'
+          message: `Alcanzaste el saldo mensual de tu plan ($${quotaBefore.monthlyBudgetCop.toLocaleString('es-CO')} COP / $${quotaBefore.monthlyBudgetUsd.toFixed(2)} USD). Escríbenos por WhatsApp si deseas recargar saldo.`
         });
       }
 
