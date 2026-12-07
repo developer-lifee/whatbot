@@ -68,10 +68,59 @@ const CLAUDE_MODELS = [
 const MODEL_MAP = new Map(CLAUDE_MODELS.map((m) => [m.id, m]));
 const DEFAULT_CLAUDE_MODEL = 'claude-sonnet-5-5';
 const USD_TO_COP = 4200;
-const DEFAULT_MONTHLY_CREDIT_COP = 100000;
-const DEFAULT_MONTHLY_BUDGET_USD = Number((DEFAULT_MONTHLY_CREDIT_COP / USD_TO_COP).toFixed(2));
+const DEFAULT_MONTHLY_BUDGET_USD = 24;
+const DEFAULT_MONTHLY_CREDIT_COP = Math.round(DEFAULT_MONTHLY_BUDGET_USD * USD_TO_COP);
+const DEFAULT_WINDOW_5H_USD = 3.0;
+const DEFAULT_WINDOW_7D_USD = 7.5;
 const AVG_TURN_INPUT_TOKENS = 2000;
 const AVG_TURN_OUTPUT_TOKENS = 600;
+
+function formatMinutesWait(mins) {
+  const m = Math.max(1, Math.round(Number(mins || 0)));
+  if (m < 60) return `${m} min`;
+  const h = Math.floor(m / 60);
+  const rem = m % 60;
+  return rem > 0 ? `${h}h ${rem}m` : `${h}h`;
+}
+
+function checkQuotaWindows(quota, targetModelId = '') {
+  if (quota.messagesRemainingToday <= 0) {
+    return {
+      blocked: true,
+      code: 'daily_limit',
+      message: `Alcanzaste tu límite diario de ${quota.dailyLimit} mensajes. Se restablece a medianoche.`
+    };
+  }
+  if (quota.remainingBudgetUsd <= 0) {
+    return {
+      blocked: true,
+      code: 'monthly_budget',
+      message: `Alcanzaste el saldo mensual de tu plan ($${quota.monthlyBudgetUsd.toFixed(2)} USD / $${quota.monthlyBudgetCop.toLocaleString('es-CO')} COP). Escríbenos por WhatsApp si deseas recargar saldo.`
+    };
+  }
+  if (quota.window7dBudgetUsd > 0 && quota.window7dRemainingUsd <= 0) {
+    const hrs = quota.window7dResetInHours || 24;
+    const label = hrs >= 24 ? `${Math.ceil(hrs / 24)} día(s)` : `${hrs}h`;
+    return {
+      blocked: true,
+      code: 'window_7d',
+      message: `Alcanzaste el cupo semanal ($${quota.window7dBudgetUsd.toFixed(2)} USD). Se libera automáticamente en ~${label} para que tu saldo mensual de $${quota.monthlyBudgetUsd.toFixed(2)} USD te rinda todo el mes.`
+    };
+  }
+  if (quota.window5hBudgetUsd > 0 && quota.window5hRemainingUsd <= 0) {
+    const isHaiku = String(targetModelId || '').toLowerCase().includes('haiku');
+    // Si ya llenó las 5h en Sonnet/Opus, permitir Haiku 5.5 con un margen suave extra (hasta 1.25x de la ventana 5h)
+    if (isHaiku && quota.cost5hUsd < quota.window5hBudgetUsd * 1.25) {
+      return { blocked: false, code: 'haiku_grace' };
+    }
+    return {
+      blocked: true,
+      code: 'window_5h',
+      message: `Alcanzaste tu cupo de la ventana de 5 horas ($${quota.window5hBudgetUsd.toFixed(2)} USD). Se renueva en ${formatMinutesWait(quota.window5hResetInMinutes)} — mientras tanto puedes cambiar a Claude Haiku 5.5 para seguir chateando sin esperar.`
+    };
+  }
+  return { blocked: false, code: 'ok' };
+}
 
 function resolveUserMonthlyBudgetUsd(user) {
   const explicitUsd = Number(user?.monthly_budget_usd || 0);
@@ -170,6 +219,8 @@ async function ensureClaudeWorkspaceTables() {
     }
 
     const cliColumns = [
+      'ALTER TABLE claude_workspace_users ADD COLUMN window_5h_budget_usd DECIMAL(10,4) NULL AFTER monthly_budget_usd',
+      'ALTER TABLE claude_workspace_users ADD COLUMN window_7d_budget_usd DECIMAL(10,4) NULL AFTER window_5h_budget_usd',
       'ALTER TABLE claude_workspace_users ADD COLUMN cli_enabled TINYINT(1) NOT NULL DEFAULT 1 AFTER max_concurrent_sessions',
       'ALTER TABLE claude_workspace_users ADD COLUMN cli_api_key_hash VARCHAR(64) NULL AFTER cli_enabled',
       'ALTER TABLE claude_workspace_users ADD COLUMN cli_api_key_enc TEXT NULL AFTER cli_api_key_hash',
@@ -303,6 +354,9 @@ async function ensureClaudeWorkspaceTables() {
     try {
       await pool.query(
         'UPDATE claude_workspace_users SET daily_message_limit = 2000 WHERE monthly_price > 0 AND daily_message_limit < 2000'
+      );
+      await pool.query(
+        'UPDATE claude_workspace_users SET monthly_budget_usd = 24.00 WHERE monthly_price = 60000 AND (monthly_budget_usd IS NULL OR monthly_budget_usd IN (16.67, 23.81))'
       );
     } catch {}
 
@@ -594,11 +648,24 @@ async function getUserQuotaSnapshot(user) {
     [user.id]
   );
 
+  const [win5hRows] = await pool.query(
+    `SELECT COALESCE(SUM(cost_usd), 0) AS cost_5h, MIN(created_at) AS oldest_5h
+     FROM claude_workspace_usage_logs
+     WHERE user_id = ? AND created_at >= DATE_SUB(NOW(), INTERVAL 5 HOUR)`,
+    [user.id]
+  );
+  const [win7dRows] = await pool.query(
+    `SELECT COALESCE(SUM(cost_usd), 0) AS cost_7d, MIN(created_at) AS oldest_7d
+     FROM claude_workspace_usage_logs
+     WHERE user_id = ? AND created_at >= DATE_SUB(NOW(), INTERVAL 7 DAY)`,
+    [user.id]
+  );
+
   const messagesToday = Number(todayRows?.[0]?.msg_count || 0);
   const tokensMonth = Number(monthRows?.[0]?.total_tokens || 0);
   const costMonthUsd = Number(monthRows?.[0]?.cost_usd || 0);
   const requestsMonth = Number(monthRows?.[0]?.total_requests || 0);
-  const dailyLimit = Number(user.daily_message_limit || 300);
+  const dailyLimit = Number(user.daily_message_limit || 2000);
   const monthlyBudget = Number(user.monthly_token_budget || 2000000);
   const monthlyBudgetUsd = resolveUserMonthlyBudgetUsd(user);
   const monthlyBudgetCop = resolveMonthlyBudgetCop(monthlyBudgetUsd);
@@ -607,6 +674,31 @@ async function getUserQuotaSnapshot(user) {
   const budgetUsedPct = monthlyBudgetUsd > 0
     ? Math.min(100, Math.round((costMonthUsd / monthlyBudgetUsd) * 1000) / 10)
     : 0;
+
+  // Ventana móvil de 5 horas
+  const explicit5h = Number(user.window_5h_budget_usd || 0);
+  const window5hBudgetUsd = Number((explicit5h > 0 ? explicit5h : Math.min(monthlyBudgetUsd, DEFAULT_WINDOW_5H_USD)).toFixed(2));
+  const cost5hUsd = Number(win5hRows?.[0]?.cost_5h || 0);
+  const window5hRemainingUsd = Math.max(0, Number((window5hBudgetUsd - cost5hUsd).toFixed(4)));
+  const window5hUsedPct = window5hBudgetUsd > 0
+    ? Math.min(100, Math.round((cost5hUsd / window5hBudgetUsd) * 1000) / 10)
+    : 0;
+  const oldest5hMs = win5hRows?.[0]?.oldest_5h ? new Date(win5hRows[0].oldest_5h).getTime() : 0;
+  const window5hResetAt = oldest5hMs ? new Date(oldest5hMs + 5 * 3600 * 1000).toISOString() : null;
+  const window5hResetInMinutes = oldest5hMs ? Math.max(1, Math.ceil((oldest5hMs + 5 * 3600 * 1000 - Date.now()) / 60000)) : 0;
+
+  // Ventana móvil semanal (7 días)
+  const explicit7d = Number(user.window_7d_budget_usd || 0);
+  const window7dBudgetUsd = Number((explicit7d > 0 ? explicit7d : Math.min(monthlyBudgetUsd, DEFAULT_WINDOW_7D_USD)).toFixed(2));
+  const cost7dUsd = Number(win7dRows?.[0]?.cost_7d || 0);
+  const window7dRemainingUsd = Math.max(0, Number((window7dBudgetUsd - cost7dUsd).toFixed(4)));
+  const window7dUsedPct = window7dBudgetUsd > 0
+    ? Math.min(100, Math.round((cost7dUsd / window7dBudgetUsd) * 1000) / 10)
+    : 0;
+  const oldest7dMs = win7dRows?.[0]?.oldest_7d ? new Date(win7dRows[0].oldest_7d).getTime() : 0;
+  const window7dResetAt = oldest7dMs ? new Date(oldest7dMs + 7 * 86400 * 1000).toISOString() : null;
+  const window7dResetInHours = oldest7dMs ? Math.max(1, Math.ceil((oldest7dMs + 7 * 86400 * 1000 - Date.now()) / 3600000)) : 0;
+
   const allowedIds = parseAllowedModels(user.allowed_models);
   const modelEstimates = buildModelEstimates(remainingBudgetUsd, monthlyBudgetUsd, allowedIds);
 
@@ -624,6 +716,18 @@ async function getUserQuotaSnapshot(user) {
     remainingBudgetUsd,
     remainingBudgetCop,
     budgetUsedPct,
+    cost5hUsd: Number(cost5hUsd.toFixed(4)),
+    window5hBudgetUsd,
+    window5hRemainingUsd,
+    window5hUsedPct,
+    window5hResetAt,
+    window5hResetInMinutes,
+    cost7dUsd: Number(cost7dUsd.toFixed(4)),
+    window7dBudgetUsd,
+    window7dRemainingUsd,
+    window7dUsedPct,
+    window7dResetAt,
+    window7dResetInHours,
     usdToCop: USD_TO_COP,
     requestsMonth,
     modelEstimates
@@ -838,6 +942,7 @@ function registerClaudeWorkspaceRoutes(app) {
         SELECT
           u.id, u.username, u.display_name, u.phone, u.plan_name, u.monthly_price,
           u.status, u.expires_at, u.daily_message_limit, u.monthly_token_budget, u.monthly_budget_usd,
+          u.window_5h_budget_usd, u.window_7d_budget_usd,
           u.allowed_models, u.max_concurrent_sessions, u.cli_enabled, u.cli_api_key_prefix,
           u.notes, u.created_by,
           u.last_login_at, u.last_login_ip, u.created_at,
@@ -1071,6 +1176,24 @@ function registerClaudeWorkspaceRoutes(app) {
         } else {
           sets.push('monthly_budget_usd = ?');
           params.push(Number(parsedUsd.toFixed(2)));
+        }
+      }
+      if (body.window5hBudgetUsd !== undefined) {
+        const parsed5h = Number(body.window5hBudgetUsd);
+        if (body.window5hBudgetUsd === null || body.window5hBudgetUsd === '' || !Number.isFinite(parsed5h) || parsed5h <= 0) {
+          sets.push('window_5h_budget_usd = NULL');
+        } else {
+          sets.push('window_5h_budget_usd = ?');
+          params.push(Number(parsed5h.toFixed(2)));
+        }
+      }
+      if (body.window7dBudgetUsd !== undefined) {
+        const parsed7d = Number(body.window7dBudgetUsd);
+        if (body.window7dBudgetUsd === null || body.window7dBudgetUsd === '' || !Number.isFinite(parsed7d) || parsed7d <= 0) {
+          sets.push('window_7d_budget_usd = NULL');
+        } else {
+          sets.push('window_7d_budget_usd = ?');
+          params.push(Number(parsed7d.toFixed(2)));
         }
       }
       if (body.maxConcurrentSessions !== undefined) {
@@ -1802,6 +1925,15 @@ function registerClaudeWorkspaceRoutes(app) {
         ? reqModel
         : (allowedModels.includes(defaultModel) ? defaultModel : allowedModels[0]);
 
+      const winCheck = checkQuotaWindows(quotaBefore, activeModel);
+      if (winCheck.blocked) {
+        return res.status(429).json({
+          success: false,
+          code: winCheck.code,
+          message: winCheck.message
+        });
+      }
+
       let convId = rawConvId ? String(rawConvId).trim() : '';
       let existingConv = null;
 
@@ -2249,6 +2381,7 @@ function registerClaudeWorkspaceRoutes(app) {
     ensureClaudeWorkspaceTables,
     resolveAnthropicApiKey,
     getUserQuotaSnapshot,
+    checkQuotaWindows,
     parseAllowedModels,
     computeCostUsd,
     requireClaudeUser,

@@ -1182,6 +1182,7 @@ function registerClaudePcBridgeRoutes(app, deps) {
     ensureClaudeWorkspaceTables,
     resolveAnthropicApiKey,
     getUserQuotaSnapshot,
+    checkQuotaWindows,
     parseAllowedModels,
     computeCostUsd,
     requireClaudeUser,
@@ -1626,6 +1627,20 @@ function registerClaudePcBridgeRoutes(app, deps) {
         });
       }
 
+      const allowed = parseAllowedModels(user.allowed_models);
+      const mappedModel = mapProxyModel(req.body?.model, allowed, DEFAULT_CLAUDE_MODEL);
+
+      const winCheck = checkQuotaWindows(quota, mappedModel);
+      if (winCheck.blocked) {
+        return res.status(429).json({
+          type: 'error',
+          error: {
+            type: 'rate_limit_error',
+            message: winCheck.message
+          }
+        });
+      }
+
       const apiCfg = await resolveAnthropicApiKey();
       if (!apiCfg.key) {
         return res.status(503).json({
@@ -1634,8 +1649,6 @@ function registerClaudePcBridgeRoutes(app, deps) {
         });
       }
 
-      const allowed = parseAllowedModels(user.allowed_models);
-      const mappedModel = mapProxyModel(req.body?.model, allowed, DEFAULT_CLAUDE_MODEL);
       const isStream = Boolean(req.body?.stream);
       const upstreamPayload = { ...(req.body || {}), model: mappedModel };
 
