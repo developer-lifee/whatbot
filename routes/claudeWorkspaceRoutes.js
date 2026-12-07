@@ -774,9 +774,25 @@ function computeCostUsd(modelId, inputTokens, outputTokens, cacheReadTokens = 0)
   return Number(cost.toFixed(6));
 }
 
-function buildClaudeSystemPrompt({ customPrompt = '', verbosity = 'balanced', styleProfile = null }) {
+function buildClaudeSystemPrompt({
+  customPrompt = '',
+  verbosity = 'balanced',
+  styleProfile = null,
+  modelId = DEFAULT_CLAUDE_MODEL,
+  modelName = 'Claude Sonnet 5.5',
+  allowedModelNames = []
+}) {
+  const todayBogota = new Intl.DateTimeFormat('es-CO', {
+    timeZone: 'America/Bogota',
+    dateStyle: 'full'
+  }).format(new Date());
+  const availableList = Array.isArray(allowedModelNames) && allowedModelNames.length > 0
+    ? ` Modelos disponibles en el selector del usuario: ${allowedModelNames.join(', ')}.`
+    : '';
   const parts = [
-    'Eres Claude, un asistente de IA útil, honesto y claro dentro del entorno Sheerit Workspace.',
+    `Eres ${modelName} (ID exacto del modelo activo en esta sesión: \`${modelId}\`), un asistente de IA de la familia Claude creado por Anthropic, operando dentro de Sheerit Workspace (https://sheerit.co/claude).`,
+    `Si el usuario te pregunta quién eres o qué modelo exacto estás usando en este chat, responde directamente y con certeza que eres **${modelName}** (\`${modelId}\`) de Anthropic.${availableList}`,
+    `Fecha actual (Colombia): ${todayBogota}.`,
     'Responde siempre en el idioma en el que te escriba el usuario (por defecto español claro y natural).',
     'Cuando entregues código fuente completo o componentes HTML/SVG, colócalos dentro de bloques Markdown con su lenguaje explícito (```html, ```svg, ```tsx, ```python, etc.) para que el usuario pueda previsualizarlos en Artifacts. Para texto normal, listas o tablas, respóndelos directamente en Markdown (usa tablas Markdown estándar con | y ---; NO encierres texto normal ni tablas dentro de bloques ```text o ```plaintext).'
   ];
@@ -2063,10 +2079,17 @@ function registerClaudeWorkspaceRoutes(app) {
 
       sendSse({ type: 'meta', conversationId: convId, title: existingConv.title, model: activeModel });
 
+      const activeModelMeta = MODEL_MAP.get(activeModel);
+      const allowedModelNames = allowedModels
+        .map((id) => MODEL_MAP.get(id)?.name)
+        .filter(Boolean);
       const systemPrompt = buildClaudeSystemPrompt({
         customPrompt: reqSystemPrompt || existingConv.system_prompt || '',
         verbosity,
-        styleProfile
+        styleProfile,
+        modelId: activeModel,
+        modelName: activeModelMeta?.name || activeModel,
+        allowedModelNames
       });
 
       // Cargar instrucciones de carpeta activa + skills activos (con Prompt Caching)
