@@ -345,7 +345,7 @@ function loadConfig() {
     console.error('[Sheerit PC Bridge] No existe config.json en', CONFIG_FILE);
     process.exit(1);
   }
-  return JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'));
+  return JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8').replace(/^\\uFEFF/, ''));
 }
 
 function saveConfig(cfg) {
@@ -898,24 +898,18 @@ New-Item -ItemType Directory -Force -Path $SheeritDir | Out-Null
 New-Item -ItemType Directory -Force -Path $ClaudeDir | Out-Null
 
 $defaultCwd = (Get-Location).Path
+$utf8NoBom = New-Object System.Text.UTF8Encoding $false
 $cfg = @{
   apiKey = $ApiKey
   baseUrl = $BaseUrl
   cwd = $defaultCwd
 } | ConvertTo-Json -Depth 4
-Set-Content -Path (Join-Path $SheeritDir "config.json") -Value $cfg -Encoding UTF8
+[System.IO.File]::WriteAllText((Join-Path $SheeritDir "config.json"), $cfg, $utf8NoBom)
 
 Invoke-WebRequest -Uri "$BaseUrl/bridge.mjs" -OutFile (Join-Path $SheeritDir "bridge.mjs") -UseBasicParsing
 
 $settingsPath = Join-Path $ClaudeDir "settings.json"
-$settings = @{}
-if (Test-Path $settingsPath) {
-  try { $settings = Get-Content $settingsPath -Raw | ConvertFrom-Json -AsHashtable } catch { $settings = @{} }
-}
-if (-not $settings.ContainsKey("env") -or -not $settings["env"]) { $settings["env"] = @{} }
-$settings["env"]["ANTHROPIC_BASE_URL"] = $BaseUrl
-$settings["env"]["ANTHROPIC_API_KEY"] = $ApiKey
-Set-Content -Path $settingsPath -Value ($settings | ConvertTo-Json -Depth 6) -Encoding UTF8
+& $nodeCmd.Source -e "const fs=require('fs'); const p=process.argv[1]; let d={}; try{ if(fs.existsSync(p)) d=JSON.parse(fs.readFileSync(p,'utf8').replace(/^\\uFEFF/,''))||{}; }catch{} d.env=Object.assign({},d.env||{},{ANTHROPIC_BASE_URL:process.argv[2],ANTHROPIC_API_KEY:process.argv[3]}); fs.writeFileSync(p,JSON.stringify(d,null,2),'utf8');" $settingsPath $BaseUrl $ApiKey
 
 [Environment]::SetEnvironmentVariable("ANTHROPIC_BASE_URL", $BaseUrl, "User")
 [Environment]::SetEnvironmentVariable("ANTHROPIC_API_KEY", $ApiKey, "User")
@@ -927,15 +921,17 @@ $bridgePath = Join-Path $SheeritDir "bridge.mjs"
 $startupDir = [Environment]::GetFolderPath("Startup")
 $vbsPath = Join-Path $startupDir "SheeritClaudeBridge.vbs"
 
-Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" | Where-Object { $_.CommandLine -like "*bridge.mjs*" } | ForEach-Object {
-  Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
-}
+try {
+  Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" | Where-Object { $_.CommandLine -like "*bridge.mjs*" } | ForEach-Object {
+    Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
+  }
+} catch {}
 
 $vbsLines = @(
   'Set WshShell = CreateObject("WScript.Shell")',
-  ('WshShell.Run """' + $nodePath + '"" """' + $bridgePath + '""", 0, False')
+  ('WshShell.Run Chr(34) & "' + $nodePath + '" & Chr(34) & " " & Chr(34) & "' + $bridgePath + '" & Chr(34), 0, False')
 )
-Set-Content -Path $vbsPath -Value $vbsLines -Encoding ASCII
+[System.IO.File]::WriteAllLines($vbsPath, $vbsLines, [System.Text.Encoding]::ASCII)
 
 Start-Process -FilePath "wscript.exe" -ArgumentList ('"' + $vbsPath + '"')
 
