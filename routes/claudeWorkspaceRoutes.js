@@ -2,6 +2,7 @@ const express = require('express');
 const crypto = require('crypto');
 const { pool } = require('../database');
 const { hashPassword, verifyAgentPassword, signSessionToken, verifySessionToken } = require('../authService');
+const { transcribeAudioWithGemini } = require('../aiService');
 const {
   registerClaudePcBridgeRoutes,
   PC_BRIDGE_ANTHROPIC_TOOLS,
@@ -98,13 +99,16 @@ function checkQuotaWindows(quota, targetModelId = '') {
       message: `Alcanzaste el saldo mensual de tu plan ($${quota.monthlyBudgetUsd.toFixed(2)} USD / $${quota.monthlyBudgetCop.toLocaleString('es-CO')} COP). Escríbenos por WhatsApp si deseas recargar saldo.`
     };
   }
+  if (quota.unlimitedPace) {
+    return { blocked: false, code: 'unlimited_pace' };
+  }
   if (quota.window7dBudgetUsd > 0 && quota.window7dRemainingUsd <= 0) {
     const hrs = quota.window7dResetInHours || 24;
     const label = hrs >= 24 ? `${Math.ceil(hrs / 24)} día(s)` : `${hrs}h`;
     return {
       blocked: true,
       code: 'window_7d',
-      message: `Alcanzaste el cupo semanal ($${quota.window7dBudgetUsd.toFixed(2)} USD). Se libera automáticamente en ~${label} para que tu saldo mensual de $${quota.monthlyBudgetUsd.toFixed(2)} USD te rinda todo el mes.`
+      message: `Alcanzaste el cupo semanal ($${quota.window7dBudgetUsd.toFixed(2)} USD). Se libera automáticamente en ~${label}. Si prefieres gastar tu saldo sin ventanas, puedes activar "Deslimitar consumo" en tu barra de saldo.`
     };
   }
   if (quota.window5hBudgetUsd > 0 && quota.window5hRemainingUsd <= 0) {
@@ -116,7 +120,7 @@ function checkQuotaWindows(quota, targetModelId = '') {
     return {
       blocked: true,
       code: 'window_5h',
-      message: `Alcanzaste tu cupo de la ventana de 5 horas ($${quota.window5hBudgetUsd.toFixed(2)} USD). Se renueva en ${formatMinutesWait(quota.window5hResetInMinutes)} — mientras tanto puedes cambiar a Claude Haiku 5.5 para seguir chateando sin esperar.`
+      message: `Alcanzaste tu cupo de la ventana de 5 horas ($${quota.window5hBudgetUsd.toFixed(2)} USD). Se renueva en ${formatMinutesWait(quota.window5hResetInMinutes)} — puedes usar Claude Haiku 5.5 sin esperar o activar "Deslimitar consumo" en tu barra de saldo.`
     };
   }
   return { blocked: false, code: 'ok' };
@@ -221,6 +225,7 @@ async function ensureClaudeWorkspaceTables() {
     const cliColumns = [
       'ALTER TABLE claude_workspace_users ADD COLUMN window_5h_budget_usd DECIMAL(10,4) NULL AFTER monthly_budget_usd',
       'ALTER TABLE claude_workspace_users ADD COLUMN window_7d_budget_usd DECIMAL(10,4) NULL AFTER window_5h_budget_usd',
+      'ALTER TABLE claude_workspace_users ADD COLUMN unlimited_pace TINYINT(1) NOT NULL DEFAULT 0 AFTER window_7d_budget_usd',
       'ALTER TABLE claude_workspace_users ADD COLUMN cli_enabled TINYINT(1) NOT NULL DEFAULT 1 AFTER max_concurrent_sessions',
       'ALTER TABLE claude_workspace_users ADD COLUMN cli_api_key_hash VARCHAR(64) NULL AFTER cli_enabled',
       'ALTER TABLE claude_workspace_users ADD COLUMN cli_api_key_enc TEXT NULL AFTER cli_api_key_hash',
@@ -728,6 +733,7 @@ async function getUserQuotaSnapshot(user) {
     window7dUsedPct,
     window7dResetAt,
     window7dResetInHours,
+    unlimitedPace: Number(user.unlimited_pace || 0) === 1,
     usdToCop: USD_TO_COP,
     requestsMonth,
     modelEstimates
@@ -942,7 +948,7 @@ function registerClaudeWorkspaceRoutes(app) {
         SELECT
           u.id, u.username, u.display_name, u.phone, u.plan_name, u.monthly_price,
           u.status, u.expires_at, u.daily_message_limit, u.monthly_token_budget, u.monthly_budget_usd,
-          u.window_5h_budget_usd, u.window_7d_budget_usd,
+          u.window_5h_budget_usd, u.window_7d_budget_usd, u.unlimited_pace,
           u.allowed_models, u.max_concurrent_sessions, u.cli_enabled, u.cli_api_key_prefix,
           u.notes, u.created_by,
           u.last_login_at, u.last_login_ip, u.created_at,
@@ -1196,6 +1202,10 @@ function registerClaudeWorkspaceRoutes(app) {
           params.push(Number(parsed7d.toFixed(2)));
         }
       }
+      if (body.unlimitedPace !== undefined) {
+        sets.push('unlimited_pace = ?');
+        params.push(body.unlimitedPace ? 1 : 0);
+      }
       if (body.maxConcurrentSessions !== undefined) {
         sets.push('max_concurrent_sessions = ?');
         params.push(Math.max(1, Math.min(10, parseInt(body.maxConcurrentSessions, 10) || 2)));
@@ -1394,6 +1404,21 @@ function registerClaudeWorkspaceRoutes(app) {
     }
   });
 
+  app.post('/api/claude-workspace/pace-mode', express.json(), requireClaudeUser, async (req, res) => {
+    try {
+      const nextUnlimited = req.body?.unlimitedPace ? 1 : 0;
+      await pool.query(
+        'UPDATE claude_workspace_users SET unlimited_pace = ? WHERE id = ?',
+        [nextUnlimited, req.claudeUser.id]
+      );
+      const updatedUser = { ...req.claudeUser, unlimited_pace: nextUnlimited };
+      const quota = await getUserQuotaSnapshot(updatedUser);
+      res.json({ success: true, unlimitedPace: Boolean(nextUnlimited), quota });
+    } catch (err) {
+      res.status(500).json({ success: false, message: err.message });
+    }
+  });
+
   app.post('/api/claude-workspace/change-password', express.json(), requireClaudeUser, async (req, res) => {
     try {
       const { currentPassword, newPassword } = req.body || {};
@@ -1425,6 +1450,26 @@ function registerClaudeWorkspaceRoutes(app) {
       res.json({ success: true, token: newToken });
     } catch (err) {
       res.status(500).json({ success: false, message: err.message });
+    }
+  });
+
+  app.post('/api/claude-workspace/transcribe', express.json({ limit: '12mb' }), requireClaudeUser, async (req, res) => {
+    try {
+      const { audioBase64, mimeType } = req.body || {};
+      const rawBase64 = String(audioBase64 || '').replace(/^data:[^;]+;base64,/, '').trim();
+      if (!rawBase64) {
+        return res.status(400).json({ success: false, message: 'No se recibió audio para transcribir.' });
+      }
+      if (rawBase64.length > 10 * 1024 * 1024) {
+        return res.status(400).json({ success: false, message: 'El audio supera el límite máximo permitido (10 MB).' });
+      }
+      const parsedMime = String(mimeType || 'audio/webm').split(';')[0].trim().toLowerCase();
+      const cleanMime = parsedMime.startsWith('audio/') ? parsedMime : 'audio/webm';
+      const text = await transcribeAudioWithGemini({ data: rawBase64, mimeType: cleanMime });
+      res.json({ success: true, text: String(text || '').trim() });
+    } catch (err) {
+      console.error('[ClaudeWorkspace] Error en /transcribe:', err.message);
+      res.status(500).json({ success: false, message: 'No se pudo transcribir el audio.' });
     }
   });
 
