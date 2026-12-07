@@ -906,6 +906,7 @@ function registerClaudeWorkspaceRoutes(app) {
         monthlyBudgetUsd = null,
         maxConcurrentSessions = 2,
         allowedModels = null,
+        cliEnabled = true,
         notes = ''
       } = req.body || {};
 
@@ -931,7 +932,9 @@ function registerClaudeWorkspaceRoutes(app) {
       const safeDays = Math.max(1, Math.min(3650, parseInt(days, 10) || 30));
       const expiresAt = new Date(Date.now() + safeDays * 86400000);
       const validModels = parseAllowedModels(allowedModels);
-      const safeMonthlyPrice = Math.max(0, parseInt(monthlyPrice, 10) || 60000);
+      const parsedPrice = parseInt(monthlyPrice, 10);
+      const safeMonthlyPrice = Number.isFinite(parsedPrice) && parsedPrice >= 0 ? parsedPrice : 60000;
+      const safeCliEnabled = cliEnabled === false || cliEnabled === 0 ? 0 : 1;
       const parsedBudgetUsd = Number(monthlyBudgetUsd);
       const resolvedBudgetUsd = Number.isFinite(parsedBudgetUsd) && parsedBudgetUsd > 0
         ? Number(parsedBudgetUsd.toFixed(2))
@@ -943,7 +946,7 @@ function registerClaudeWorkspaceRoutes(app) {
         `INSERT INTO claude_workspace_users
          (username, display_name, phone, password_hash, plan_name, monthly_price, status, expires_at,
           daily_message_limit, monthly_token_budget, monthly_budget_usd, allowed_models, max_concurrent_sessions, cli_enabled, notes, created_by)
-         VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           cleanUsername,
           cleanDisplay.slice(0, 120),
@@ -957,6 +960,7 @@ function registerClaudeWorkspaceRoutes(app) {
           resolvedBudgetUsd,
           JSON.stringify(validModels),
           Math.max(1, Math.min(10, parseInt(maxConcurrentSessions, 10) || 2)),
+          safeCliEnabled,
           notes ? String(notes).trim().slice(0, 1000) : null,
           req.adminAgent.email || req.adminAgent.name || 'Admin'
         ]
