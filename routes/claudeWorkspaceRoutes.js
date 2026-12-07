@@ -760,6 +760,18 @@ function registerClaudeWorkspaceRoutes(app) {
   app.post('/api/admin/claude-workspace/config', express.json(), requireAdminAgent, async (req, res) => {
     try {
       await ensureClaudeWorkspaceTables();
+      const agentEmail = String(req.adminAgent?.email || '').trim().toLowerCase();
+      let isStrictAdmin = req.adminAgent?.role === 'admin' || agentEmail === 'estebanavila182@outlook.com';
+      if (!isStrictAdmin && agentEmail) {
+        const [agRows] = await pool.query('SELECT role FROM agents WHERE email = ? LIMIT 1', [agentEmail]);
+        isStrictAdmin = Boolean(agRows && agRows[0]?.role === 'admin');
+      }
+      if (!isStrictAdmin) {
+        return res.status(403).json({
+          success: false,
+          message: 'Solo el administrador principal puede modificar la API Key maestra de Anthropic.'
+        });
+      }
       const { apiKey, defaultModel, clearDbKey } = req.body || {};
 
       if (clearDbKey) {

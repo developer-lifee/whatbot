@@ -795,11 +795,11 @@ app.post('/api/admin/agents/schedule/save', express.json(), async (req, res) => 
 
         const { pool } = require('../database');
 
-        // Authorization check to ensure advisors cannot edit each other
+        // Authorization check: admins and supervisors can edit any agent schedule; advisors only their own
         let isReqAdmin = false;
         if (requester_email) {
             const [reqRows] = await pool.query('SELECT role FROM agents WHERE email = ?', [requester_email.trim().toLowerCase()]);
-            isReqAdmin = reqRows.length > 0 && reqRows[0].role === 'admin';
+            isReqAdmin = reqRows.length > 0 && (reqRows[0].role === 'admin' || reqRows[0].role === 'supervisor');
             const isSelf = requester_email.trim().toLowerCase() === email.trim().toLowerCase();
             if (!isReqAdmin && !isSelf) {
                 return res.status(403).json({ success: false, message: 'No tienes permiso para modificar el horario de otro colaborador.' });
