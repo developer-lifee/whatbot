@@ -223,6 +223,47 @@ async function ensureClaudeWorkspaceTables() {
         FOREIGN KEY (user_id) REFERENCES claude_workspace_users(id) ON DELETE CASCADE
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
     `);
+
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS claude_workspace_folders (
+        id VARCHAR(64) PRIMARY KEY,
+        user_id INT NOT NULL,
+        name VARCHAR(120) NOT NULL,
+        icon VARCHAR(16) NOT NULL DEFAULT '📁',
+        instructions TEXT NULL,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+        INDEX idx_cwf_user (user_id, updated_at),
+        FOREIGN KEY (user_id) REFERENCES claude_workspace_users(id) ON DELETE CASCADE
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+    `);
+
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS claude_workspace_skills (
+        id VARCHAR(64) PRIMARY KEY,
+        user_id INT NOT NULL,
+        folder_id VARCHAR(64) NULL,
+        name VARCHAR(120) NOT NULL,
+        description VARCHAR(255) NULL,
+        source_url VARCHAR(500) NULL,
+        content LONGTEXT NOT NULL,
+        enabled TINYINT(1) NOT NULL DEFAULT 1,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+        INDEX idx_cwsk_user (user_id, enabled),
+        FOREIGN KEY (user_id) REFERENCES claude_workspace_users(id) ON DELETE CASCADE
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+    `);
+
+    try {
+      await pool.query(
+        'ALTER TABLE claude_workspace_conversations ADD COLUMN folder_id VARCHAR(64) NULL AFTER user_id'
+      );
+    } catch (alterErr) {
+      if (alterErr?.code !== 'ER_DUP_FIELDNAME') {
+        console.warn('[ClaudeWorkspace] Aviso migración folder_id:', alterErr.message);
+      }
+    }
   })().catch((err) => {
     tablesReadyPromise = null;
     throw err;
@@ -1126,11 +1167,312 @@ function registerClaudeWorkspaceRoutes(app) {
     }
   });
 
+  // --- Helper seguro para importar Skills desde URLs públicas (GitHub / Markdown) ---
+  function isPrivateOrBlockedHost(hostname) {
+    const host = String(hostname || '').toLowerCase().trim();
+    if (!host) return true;
+    if (host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal') || host === '::1' || host === '0.0.0.0') {
+      return true;
+    }
+    if (/^127\./.test(host) || /^10\./.test(host) || /^192\.168\./.test(host) || /^169\.254\./.test(host)) {
+      return true;
+    }
+    const m172 = host.match(/^172\.(\d+)\./);
+    if (m172 && Number(m172[1]) >= 16 && Number(m172[1]) <= 31) return true;
+    if (/^(fc|fd|fe80):/i.test(host)) return true;
+    return false;
+  }
+
+  function normalizeSkillSourceUrl(rawUrl) {
+    let parsed;
+    try {
+      parsed = new URL(String(rawUrl || '').trim());
+    } catch {
+      throw new Error('URL inválida. Debe iniciar por https://');
+    }
+    if (parsed.protocol !== 'https:') {
+      throw new Error('Solo se permiten URLs HTTPS seguras.');
+    }
+    if (isPrivateOrBlockedHost(parsed.hostname)) {
+      throw new Error('Host no permitido por seguridad.');
+    }
+    if (parsed.hostname === 'github.com') {
+      const m = parsed.pathname.match(/^\/([^/]+)\/([^/]+)\/blob\/(.+)$/);
+      if (m) {
+        return `https://raw.githubusercontent.com/${m[1]}/${m[2]}/${m[3]}`;
+      }
+    }
+    return parsed.toString();
+  }
+
+  async function fetchSkillFromUrl(rawUrl) {
+    const fetchUrl = normalizeSkillSourceUrl(rawUrl);
+    const resp = await fetch(fetchUrl, {
+      signal: AbortSignal.timeout(12000),
+      headers: { 'User-Agent': 'Sheerit-Claude-Workspace/1.0', Accept: 'text/plain, text/markdown, */*' }
+    });
+    if (!resp.ok) {
+      throw new Error(`No se pudo descargar el skill (HTTP ${resp.status}). Verifica que el enlace sea público y apunte al archivo .md / raw.`);
+    }
+    const rawText = await resp.text();
+    const content = String(rawText || '').trim().slice(0, 120000);
+    if (!content || content.length < 10) {
+      throw new Error('El archivo descargado está vacío o no contiene texto válido.');
+    }
+    if (/^<!doctype\s+html/i.test(content) || /^<html[\s>]/i.test(content)) {
+      throw new Error('La URL devolvió una página HTML en vez de texto/Markdown. Usa el enlace de GitHub o la URL raw.');
+    }
+
+    let parsedName = '';
+    let parsedDesc = '';
+    const fmMatch = content.match(/^---\s*\n([\s\S]*?)\n---\s*\n/);
+    if (fmMatch) {
+      const fm = fmMatch[1];
+      const nameLine = fm.match(/^name:\s*["']?(.+?)["']?\s*$/m);
+      const descLine = fm.match(/^description:\s*["']?(.+?)["']?\s*$/m);
+      if (nameLine) parsedName = nameLine[1].trim();
+      if (descLine) parsedDesc = descLine[1].trim();
+    }
+    if (!parsedName) {
+      const h1 = content.match(/^#\s+(.+)$/m);
+      if (h1) parsedName = h1[1].trim();
+    }
+    if (!parsedName) {
+      const lastSeg = new URL(fetchUrl).pathname.split('/').filter(Boolean).pop() || 'Skill Importado';
+      parsedName = lastSeg.replace(/\.(md|txt)$/i, '');
+    }
+
+    return {
+      sourceUrl: fetchUrl,
+      name: parsedName.slice(0, 120),
+      description: parsedDesc.slice(0, 255) || `Importado desde ${new URL(fetchUrl).hostname}`,
+      content
+    };
+  }
+
+  // --- Carpetas (Proyectos) ---
+  app.get('/api/claude-workspace/folders', requireClaudeUser, async (req, res) => {
+    try {
+      const [rows] = await pool.query(
+        `SELECT f.id, f.name, f.icon, f.instructions, f.created_at, f.updated_at,
+                (SELECT COUNT(*) FROM claude_workspace_conversations c WHERE c.folder_id = f.id AND c.user_id = f.user_id) AS chat_count
+         FROM claude_workspace_folders f
+         WHERE f.user_id = ?
+         ORDER BY f.updated_at DESC`,
+        [req.claudeUser.id]
+      );
+      res.json({ success: true, folders: rows || [] });
+    } catch (err) {
+      res.status(500).json({ success: false, message: err.message });
+    }
+  });
+
+  app.post('/api/claude-workspace/folders', express.json(), requireClaudeUser, async (req, res) => {
+    try {
+      const name = String(req.body?.name || '').trim().slice(0, 120);
+      if (!name) return res.status(400).json({ success: false, message: 'El nombre de la carpeta es obligatorio.' });
+      const icon = String(req.body?.icon || '📁').trim().slice(0, 16) || '📁';
+      const instructions = req.body?.instructions ? String(req.body.instructions).trim().slice(0, 12000) : null;
+      const id = `fld_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
+
+      await pool.query(
+        'INSERT INTO claude_workspace_folders (id, user_id, name, icon, instructions) VALUES (?, ?, ?, ?, ?)',
+        [id, req.claudeUser.id, name, icon, instructions]
+      );
+      res.json({ success: true, folder: { id, name, icon, instructions, chat_count: 0 } });
+    } catch (err) {
+      res.status(500).json({ success: false, message: err.message });
+    }
+  });
+
+  app.patch('/api/claude-workspace/folders/:id', express.json(), requireClaudeUser, async (req, res) => {
+    try {
+      const folderId = String(req.params.id || '').trim();
+      const sets = [];
+      const params = [];
+      if (req.body?.name !== undefined) {
+        const name = String(req.body.name || '').trim().slice(0, 120);
+        if (!name) return res.status(400).json({ success: false, message: 'El nombre no puede quedar vacío.' });
+        sets.push('name = ?');
+        params.push(name);
+      }
+      if (req.body?.icon !== undefined) {
+        sets.push('icon = ?');
+        params.push(String(req.body.icon || '📁').trim().slice(0, 16) || '📁');
+      }
+      if (req.body?.instructions !== undefined) {
+        sets.push('instructions = ?');
+        params.push(req.body.instructions ? String(req.body.instructions).trim().slice(0, 12000) : null);
+      }
+      if (sets.length > 0) {
+        params.push(folderId, req.claudeUser.id);
+        await pool.query(`UPDATE claude_workspace_folders SET ${sets.join(', ')} WHERE id = ? AND user_id = ?`, params);
+      }
+      res.json({ success: true });
+    } catch (err) {
+      res.status(500).json({ success: false, message: err.message });
+    }
+  });
+
+  app.delete('/api/claude-workspace/folders/:id', requireClaudeUser, async (req, res) => {
+    try {
+      const folderId = String(req.params.id || '').trim();
+      await pool.query('UPDATE claude_workspace_conversations SET folder_id = NULL WHERE folder_id = ? AND user_id = ?', [folderId, req.claudeUser.id]);
+      await pool.query('UPDATE claude_workspace_skills SET folder_id = NULL WHERE folder_id = ? AND user_id = ?', [folderId, req.claudeUser.id]);
+      await pool.query('DELETE FROM claude_workspace_folders WHERE id = ? AND user_id = ?', [folderId, req.claudeUser.id]);
+      res.json({ success: true });
+    } catch (err) {
+      res.status(500).json({ success: false, message: err.message });
+    }
+  });
+
+  // --- Skills ---
+  app.get('/api/claude-workspace/skills', requireClaudeUser, async (req, res) => {
+    try {
+      const [rows] = await pool.query(
+        `SELECT id, folder_id, name, description, source_url, content, enabled, created_at, updated_at
+         FROM claude_workspace_skills
+         WHERE user_id = ?
+         ORDER BY enabled DESC, updated_at DESC`,
+        [req.claudeUser.id]
+      );
+      res.json({ success: true, skills: rows || [] });
+    } catch (err) {
+      res.status(500).json({ success: false, message: err.message });
+    }
+  });
+
+  app.post('/api/claude-workspace/skills', express.json({ limit: '1mb' }), requireClaudeUser, async (req, res) => {
+    try {
+      const name = String(req.body?.name || '').trim().slice(0, 120);
+      const content = String(req.body?.content || '').trim().slice(0, 120000);
+      if (!name || !content) {
+        return res.status(400).json({ success: false, message: 'Nombre y contenido del skill son obligatorios.' });
+      }
+      const description = req.body?.description ? String(req.body.description).trim().slice(0, 255) : null;
+      const sourceUrl = req.body?.sourceUrl ? String(req.body.sourceUrl).trim().slice(0, 500) : null;
+      let folderId = req.body?.folderId ? String(req.body.folderId).trim() : null;
+      if (folderId) {
+        const [fRows] = await pool.query('SELECT id FROM claude_workspace_folders WHERE id = ? AND user_id = ? LIMIT 1', [folderId, req.claudeUser.id]);
+        if (!fRows || fRows.length === 0) folderId = null;
+      }
+      const enabled = req.body?.enabled === false ? 0 : 1;
+      const id = `sk_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
+
+      await pool.query(
+        `INSERT INTO claude_workspace_skills (id, user_id, folder_id, name, description, source_url, content, enabled)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        [id, req.claudeUser.id, folderId, name, description, sourceUrl, content, enabled]
+      );
+      res.json({
+        success: true,
+        skill: { id, folder_id: folderId, name, description, source_url: sourceUrl, content, enabled }
+      });
+    } catch (err) {
+      res.status(500).json({ success: false, message: err.message });
+    }
+  });
+
+  app.post('/api/claude-workspace/skills/import-url', express.json(), requireClaudeUser, async (req, res) => {
+    try {
+      const rawUrl = String(req.body?.url || '').trim();
+      if (!rawUrl) {
+        return res.status(400).json({ success: false, message: 'Ingresa la URL pública del skill (ej. GitHub SKILL.md).' });
+      }
+      const fetched = await fetchSkillFromUrl(rawUrl);
+      const customName = String(req.body?.name || '').trim().slice(0, 120);
+      const finalName = customName || fetched.name;
+
+      let folderId = req.body?.folderId ? String(req.body.folderId).trim() : null;
+      if (folderId) {
+        const [fRows] = await pool.query('SELECT id FROM claude_workspace_folders WHERE id = ? AND user_id = ? LIMIT 1', [folderId, req.claudeUser.id]);
+        if (!fRows || fRows.length === 0) folderId = null;
+      }
+      const id = `sk_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
+
+      await pool.query(
+        `INSERT INTO claude_workspace_skills (id, user_id, folder_id, name, description, source_url, content, enabled)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 1)`,
+        [id, req.claudeUser.id, folderId, finalName, fetched.description, fetched.sourceUrl, fetched.content]
+      );
+      res.json({
+        success: true,
+        skill: {
+          id,
+          folder_id: folderId,
+          name: finalName,
+          description: fetched.description,
+          source_url: fetched.sourceUrl,
+          content: fetched.content,
+          enabled: 1
+        }
+      });
+    } catch (err) {
+      res.status(400).json({ success: false, message: err.message });
+    }
+  });
+
+  app.patch('/api/claude-workspace/skills/:id', express.json({ limit: '1mb' }), requireClaudeUser, async (req, res) => {
+    try {
+      const skillId = String(req.params.id || '').trim();
+      const sets = [];
+      const params = [];
+      if (req.body?.enabled !== undefined) {
+        sets.push('enabled = ?');
+        params.push(req.body.enabled ? 1 : 0);
+      }
+      if (req.body?.name !== undefined) {
+        const name = String(req.body.name || '').trim().slice(0, 120);
+        if (name) {
+          sets.push('name = ?');
+          params.push(name);
+        }
+      }
+      if (req.body?.description !== undefined) {
+        sets.push('description = ?');
+        params.push(req.body.description ? String(req.body.description).trim().slice(0, 255) : null);
+      }
+      if (req.body?.content !== undefined) {
+        const content = String(req.body.content || '').trim().slice(0, 120000);
+        if (content) {
+          sets.push('content = ?');
+          params.push(content);
+        }
+      }
+      if (req.body?.folderId !== undefined) {
+        let folderId = req.body.folderId ? String(req.body.folderId).trim() : null;
+        if (folderId) {
+          const [fRows] = await pool.query('SELECT id FROM claude_workspace_folders WHERE id = ? AND user_id = ? LIMIT 1', [folderId, req.claudeUser.id]);
+          if (!fRows || fRows.length === 0) folderId = null;
+        }
+        sets.push('folder_id = ?');
+        params.push(folderId);
+      }
+      if (sets.length > 0) {
+        params.push(skillId, req.claudeUser.id);
+        await pool.query(`UPDATE claude_workspace_skills SET ${sets.join(', ')} WHERE id = ? AND user_id = ?`, params);
+      }
+      res.json({ success: true });
+    } catch (err) {
+      res.status(500).json({ success: false, message: err.message });
+    }
+  });
+
+  app.delete('/api/claude-workspace/skills/:id', requireClaudeUser, async (req, res) => {
+    try {
+      const skillId = String(req.params.id || '').trim();
+      await pool.query('DELETE FROM claude_workspace_skills WHERE id = ? AND user_id = ?', [skillId, req.claudeUser.id]);
+      res.json({ success: true });
+    } catch (err) {
+      res.status(500).json({ success: false, message: err.message });
+    }
+  });
+
   // --- Conversaciones ---
   app.get('/api/claude-workspace/conversations', requireClaudeUser, async (req, res) => {
     try {
       const [rows] = await pool.query(
-        `SELECT id, title, model, system_prompt, pinned, created_at, updated_at
+        `SELECT id, folder_id, title, model, system_prompt, pinned, created_at, updated_at
          FROM claude_workspace_conversations
          WHERE user_id = ?
          ORDER BY pinned DESC, updated_at DESC
@@ -1152,14 +1494,19 @@ function registerClaudeWorkspaceRoutes(app) {
       const id = `cw_${Date.now().toString(36)}_${crypto.randomBytes(5).toString('hex')}`;
       const title = String(req.body?.title || 'Nuevo chat').trim().slice(0, 200) || 'Nuevo chat';
       const systemPrompt = req.body?.systemPrompt ? String(req.body.systemPrompt).slice(0, 3000) : null;
+      let folderId = req.body?.folderId ? String(req.body.folderId).trim() : null;
+      if (folderId) {
+        const [fRows] = await pool.query('SELECT id FROM claude_workspace_folders WHERE id = ? AND user_id = ? LIMIT 1', [folderId, req.claudeUser.id]);
+        if (!fRows || fRows.length === 0) folderId = null;
+      }
 
       await pool.query(
-        'INSERT INTO claude_workspace_conversations (id, user_id, title, model, system_prompt) VALUES (?, ?, ?, ?, ?)',
-        [id, req.claudeUser.id, title, model, systemPrompt]
+        'INSERT INTO claude_workspace_conversations (id, user_id, folder_id, title, model, system_prompt) VALUES (?, ?, ?, ?, ?, ?)',
+        [id, req.claudeUser.id, folderId, title, model, systemPrompt]
       );
       res.json({
         success: true,
-        conversation: { id, title, model, system_prompt: systemPrompt, pinned: 0 }
+        conversation: { id, folder_id: folderId, title, model, system_prompt: systemPrompt, pinned: 0 }
       });
     } catch (err) {
       res.status(500).json({ success: false, message: err.message });
@@ -1170,7 +1517,7 @@ function registerClaudeWorkspaceRoutes(app) {
     try {
       const convId = String(req.params.id || '').trim();
       const [cRows] = await pool.query(
-        'SELECT id, title, model, system_prompt, pinned, created_at, updated_at FROM claude_workspace_conversations WHERE id = ? AND user_id = ? LIMIT 1',
+        'SELECT id, folder_id, title, model, system_prompt, pinned, created_at, updated_at FROM claude_workspace_conversations WHERE id = ? AND user_id = ? LIMIT 1',
         [convId, req.claudeUser.id]
       );
       if (!cRows || cRows.length === 0) {
@@ -1203,9 +1550,19 @@ function registerClaudeWorkspaceRoutes(app) {
   app.patch('/api/claude-workspace/conversations/:id', express.json(), requireClaudeUser, async (req, res) => {
     try {
       const convId = String(req.params.id || '').trim();
-      const { title, pinned, model, systemPrompt } = req.body || {};
+      const { title, pinned, model, systemPrompt, folderId } = req.body || {};
       const sets = [];
       const params = [];
+
+      if (folderId !== undefined) {
+        let validFolderId = folderId ? String(folderId).trim() : null;
+        if (validFolderId) {
+          const [fRows] = await pool.query('SELECT id FROM claude_workspace_folders WHERE id = ? AND user_id = ? LIMIT 1', [validFolderId, req.claudeUser.id]);
+          if (!fRows || fRows.length === 0) validFolderId = null;
+        }
+        sets.push('folder_id = ?');
+        params.push(validFolderId);
+      }
 
       if (title !== undefined) {
         sets.push('title = ?');
@@ -1289,6 +1646,7 @@ function registerClaudeWorkspaceRoutes(app) {
         verbosity = 'balanced',
         style_profile: styleProfile = null,
         system_prompt: reqSystemPrompt = '',
+        folder_id: reqFolderId = null,
         attachments = []
       } = req.body || {};
 
@@ -1309,11 +1667,17 @@ function registerClaudeWorkspaceRoutes(app) {
 
       if (convId) {
         const [cRows] = await pool.query(
-          'SELECT id, title, model, system_prompt FROM claude_workspace_conversations WHERE id = ? AND user_id = ? LIMIT 1',
+          'SELECT id, folder_id, title, model, system_prompt FROM claude_workspace_conversations WHERE id = ? AND user_id = ? LIMIT 1',
           [convId, user.id]
         );
         if (cRows && cRows.length > 0) existingConv = cRows[0];
         else convId = '';
+      }
+
+      let validReqFolderId = reqFolderId ? String(reqFolderId).trim() : null;
+      if (validReqFolderId) {
+        const [fRows] = await pool.query('SELECT id FROM claude_workspace_folders WHERE id = ? AND user_id = ? LIMIT 1', [validReqFolderId, user.id]);
+        if (!fRows || fRows.length === 0) validReqFolderId = null;
       }
 
       const autoTitleBase = cleanText
@@ -1323,10 +1687,10 @@ function registerClaudeWorkspaceRoutes(app) {
       if (!convId) {
         convId = `cw_${Date.now().toString(36)}_${crypto.randomBytes(5).toString('hex')}`;
         await pool.query(
-          'INSERT INTO claude_workspace_conversations (id, user_id, title, model, system_prompt) VALUES (?, ?, ?, ?, ?)',
-          [convId, user.id, autoTitleBase || 'Nuevo chat', activeModel, reqSystemPrompt ? String(reqSystemPrompt).slice(0, 3000) : null]
+          'INSERT INTO claude_workspace_conversations (id, user_id, folder_id, title, model, system_prompt) VALUES (?, ?, ?, ?, ?, ?)',
+          [convId, user.id, validReqFolderId, autoTitleBase || 'Nuevo chat', activeModel, reqSystemPrompt ? String(reqSystemPrompt).slice(0, 3000) : null]
         );
-        existingConv = { id: convId, title: autoTitleBase || 'Nuevo chat', model: activeModel, system_prompt: reqSystemPrompt || null };
+        existingConv = { id: convId, folder_id: validReqFolderId, title: autoTitleBase || 'Nuevo chat', model: activeModel, system_prompt: reqSystemPrompt || null };
       } else if (existingConv.title === 'Nuevo chat' && autoTitleBase) {
         await pool.query('UPDATE claude_workspace_conversations SET title = ?, model = ? WHERE id = ?', [autoTitleBase, activeModel, convId]);
         existingConv.title = autoTitleBase;
@@ -1388,16 +1752,50 @@ function registerClaudeWorkspaceRoutes(app) {
         styleProfile
       });
 
+      // Cargar instrucciones de carpeta activa + skills activos (con Prompt Caching)
+      const activeFolderId = existingConv?.folder_id || validReqFolderId || null;
+      const contextParts = [];
+      if (activeFolderId) {
+        const [fldRows] = await pool.query(
+          'SELECT name, instructions FROM claude_workspace_folders WHERE id = ? AND user_id = ? LIMIT 1',
+          [activeFolderId, user.id]
+        );
+        if (fldRows && fldRows[0] && fldRows[0].instructions && String(fldRows[0].instructions).trim()) {
+          contextParts.push(`## Carpeta / Proyecto activo: ${fldRows[0].name}\n${String(fldRows[0].instructions).trim()}`);
+        }
+      }
+      const [skillRows] = activeFolderId
+        ? await pool.query(
+            'SELECT name, description, content FROM claude_workspace_skills WHERE user_id = ? AND enabled = 1 AND (folder_id IS NULL OR folder_id = ?) ORDER BY updated_at DESC',
+            [user.id, activeFolderId]
+          )
+        : await pool.query(
+            'SELECT name, description, content FROM claude_workspace_skills WHERE user_id = ? AND enabled = 1 AND folder_id IS NULL ORDER BY updated_at DESC',
+            [user.id]
+          );
+      if (skillRows && skillRows.length > 0) {
+        const skillBlocks = skillRows.map((s) =>
+          `### Skill: ${s.name}${s.description ? ` (${s.description})` : ''}\n${String(s.content || '').trim()}`
+        );
+        contextParts.push(`## Skills activos (${skillRows.length})\nSigue estas instrucciones cuando apliquen al pedido del usuario:\n\n${skillBlocks.join('\n\n')}`);
+      }
+      const contextSystemText = contextParts.join('\n\n').slice(0, 40000);
+
       const budget = THINKING_BUDGETS[thinkingLevel] || 0;
       const modelMeta = MODEL_MAP.get(activeModel);
       const isAdaptiveModel = modelMeta?.thinkingMode === 'adaptive';
       const maxTokens = thinkingLevel === 'off' ? 4096 : 8192;
 
+      const systemBlocks = [{ type: 'text', text: systemPrompt, cache_control: { type: 'ephemeral' } }];
+      if (contextSystemText) {
+        systemBlocks.push({ type: 'text', text: contextSystemText, cache_control: { type: 'ephemeral' } });
+      }
+
       const anthropicPayload = {
         model: activeModel,
         max_tokens: maxTokens,
         stream: true,
-        system: [{ type: 'text', text: systemPrompt, cache_control: { type: 'ephemeral' } }],
+        system: systemBlocks,
         messages: anthropicMessages
       };
       if (isAdaptiveModel) {
