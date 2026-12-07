@@ -609,7 +609,7 @@
       {
         "id": 1903,
         "name": "Ultra (Correo Propio)",
-        "price": 86000,
+        "price": 100000,
         "isPersonalEmail": true,
         "characteristics": [
           "Activado en tu correo personal (Cupo Plan Familiar)",
@@ -620,6 +620,20 @@
           "Gemini Ultra / Deep Think + Workspace y almacenamiento Google One"
         ],
         "detalles": "Cupo familiar de Google AI Ultra activado directamente en tu correo personal. Incluye YouTube Premium, Google Home Premium, Flow, generación de video con Veo 3.1, todos los créditos de IA y privacidad total."
+      },
+      {
+        "id": 1904,
+        "name": "Ultra (Nuestro Correo / Compartida)",
+        "price": 80000,
+        "isPersonalEmail": false,
+        "characteristics": [
+          "Cuenta entregada por Sheerit (nuestro correo · acceso compartido / owner)",
+          "Gemini Ultra / Deep Think con acceso completo",
+          "Flow, Veo 3.1 y Whisk (Video cinematográfico con IA)",
+          "10,000 créditos de IA del plan Ultra (compartidos en la cuenta)",
+          "YouTube Premium y Google Home Premium en la cuenta entregada"
+        ],
+        "detalles": "Cuenta Google AI Ultra entregada directamente por Sheerit (correo y clave proporcionados por nosotros, acceso compartido). Incluye Gemini Ultra / Deep Think, Flow, Veo 3.1, Whisk y beneficios del plan Ultra."
       }
     ]
   },

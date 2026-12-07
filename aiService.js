@@ -1084,9 +1084,12 @@ async function parsePurchaseIntent(messageContent, chatHistory = "") {
         * Si el usuario dice explícitamente "compartida", "compartido", "perfil" o menciona el precio de 5.000, el plan es "Compartida".
         * Si el usuario dice "Microsoft" u "Office" a secas (sin aclarar si es personal o compartida), pon null en "plan" para que el bot le muestre ambas opciones con sus precios.
     - **REGLA CRÍTICA PARA GEMINI:** 
-        * Si el usuario menciona "ultra", "gemini ultra", "google ai ultra" o el precio $86.000 / 86000 / 86 mil / $88.000, el plan DEBE ser "Ultra (Correo Propio)".
+        * Gemini Ultra tiene 2 opciones: "Ultra (Nuestro Correo / Compartida)" ($80.000 COP, cuenta entregada por nosotros/owner compartida) y "Ultra (Correo Propio)" ($100.000 COP, activado en el correo personal del cliente).
+        * Si el usuario menciona "ultra" junto con "compartida", "owner", "nuestro correo", "cuenta de ustedes" o el precio $80.000 / 80000 / 80 mil, el plan DEBE ser "Ultra (Nuestro Correo / Compartida)".
+        * Si el usuario menciona "ultra" junto con "personal", "propio", "mi correo", "correo propio" o el precio $100.000 / 100000 / 100 mil, el plan DEBE ser "Ultra (Correo Propio)".
+        * Si el usuario dice "Gemini Ultra" o "Google AI Ultra" a secas (sin aclarar si es personal o compartida/owner), pon null en "plan" para que el bot le muestre ambas opciones Ultra ($80.000 nuestro correo/compartida vs $100.000 correo propio).
         * Si el usuario dice "Gemini" o "Gemini Pro" a secas (sin la palabra "compartida" ni "ultra"), el plan es "Correo Propio".
-        * Si el usuario dice explícitamente "Gemini compartida", el plan es "Compartida".
+        * Si el usuario dice explícitamente "Gemini compartida" (sin "ultra"), el plan es "Compartida".
     - **REGLA CRÍTICA PARA APPLE:** 
         * Si el usuario dice "Apple one", el plan es "Apple One (345GB)".
         * Si el usuario dice "Apple tv", el plan es "Apple TV+".

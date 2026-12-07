@@ -93,7 +93,7 @@ async function getPlatforms() {
   const localPath = path.join(__dirname, 'platforms.json');
   try {
     let platforms = [];
-    // 1. Priorizar catálogo vivo en MariaDB (incluye planes nuevos como Gemini Ultra $86.000)
+    // 1. Priorizar catálogo vivo en MariaDB (incluye planes nuevos como Gemini Ultra $80.000 / $100.000)
     try {
       const { getPlatformsFromDb } = require('./platformsDbService');
       const dbPlatforms = await getPlatformsFromDb();
