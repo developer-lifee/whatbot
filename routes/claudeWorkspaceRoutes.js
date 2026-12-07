@@ -5,39 +5,57 @@ const { hashPassword, verifyAgentPassword, signSessionToken, verifySessionToken 
 
 const CLAUDE_MODELS = [
   {
-    id: 'claude-sonnet-4-6',
-    name: 'Claude Sonnet 4.6',
+    id: 'claude-sonnet-5-5',
+    name: 'Claude Sonnet 5.5',
     badge: 'Recomendado',
     description: 'Equilibrio ideal de inteligencia, velocidad, visión y Artifacts',
     inputUsdPerM: 3.0,
     outputUsdPerM: 15.0,
     supportsVision: true,
-    supportsThinking: true
+    supportsThinking: true,
+    thinkingMode: 'adaptive',
+    supportsDisabledThinking: false
   },
   {
-    id: 'claude-haiku-4-5-20251001',
-    name: 'Claude Haiku 4.5',
+    id: 'claude-haiku-5-5',
+    name: 'Claude Haiku 5.5',
     badge: 'Ultra rápido',
     description: 'Respuestas instantáneas para consultas diarias y resúmenes',
     inputUsdPerM: 0.8,
     outputUsdPerM: 4.0,
     supportsVision: true,
-    supportsThinking: true
+    supportsThinking: true,
+    thinkingMode: 'adaptive',
+    supportsDisabledThinking: true
   },
   {
-    id: 'claude-opus-4-6',
-    name: 'Claude Opus 4.6',
+    id: 'claude-opus-5-5',
+    name: 'Claude Opus 5.5',
     badge: 'Máxima potencia',
     description: 'Razonamiento profundo, arquitectura compleja y análisis avanzado',
     inputUsdPerM: 15.0,
     outputUsdPerM: 75.0,
     supportsVision: true,
-    supportsThinking: true
+    supportsThinking: true,
+    thinkingMode: 'adaptive',
+    supportsDisabledThinking: false
+  },
+  {
+    id: 'claude-fable-5-2',
+    name: 'Claude Fable 5.2',
+    badge: 'Creativo',
+    description: 'Narrativa, redacción creativa, guiones y estilo editorial',
+    inputUsdPerM: 3.0,
+    outputUsdPerM: 15.0,
+    supportsVision: true,
+    supportsThinking: true,
+    thinkingMode: 'adaptive',
+    supportsDisabledThinking: false
   }
 ];
 
 const MODEL_MAP = new Map(CLAUDE_MODELS.map((m) => [m.id, m]));
-const DEFAULT_CLAUDE_MODEL = 'claude-sonnet-4-6';
+const DEFAULT_CLAUDE_MODEL = 'claude-sonnet-5-5';
 const USD_TO_COP = 4200;
 
 const THINKING_BUDGETS = {
@@ -96,7 +114,7 @@ async function ensureClaudeWorkspaceTables() {
         id VARCHAR(64) PRIMARY KEY,
         user_id INT NOT NULL,
         title VARCHAR(200) NOT NULL DEFAULT 'Nuevo chat',
-        model VARCHAR(80) NOT NULL DEFAULT 'claude-sonnet-4-6',
+        model VARCHAR(80) NOT NULL DEFAULT 'claude-sonnet-5-5',
         system_prompt TEXT NULL,
         pinned TINYINT(1) NOT NULL DEFAULT 0,
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -347,7 +365,7 @@ function parseAllowedModels(raw) {
     }
   }
   const valid = list.filter((id) => MODEL_MAP.has(id));
-  return valid.length > 0 ? valid : CLAUDE_MODELS.map((m) => m.id);
+  return valid.length > 0 ? valid : ['claude-sonnet-5-5', 'claude-haiku-5-5'];
 }
 
 async function getUserQuotaSnapshot(user) {
@@ -1217,6 +1235,16 @@ function registerClaudeWorkspaceRoutes(app) {
         content: String(m.content || '')
       }));
 
+      // Prompt Caching en el último turno de historial cuando hay >= 2 mensajes previos
+      if (historyMsgs.length >= 2) {
+        const lastHist = historyMsgs[historyMsgs.length - 1];
+        if (lastHist.content && lastHist.content.trim()) {
+          lastHist.content = [
+            { type: 'text', text: lastHist.content, cache_control: { type: 'ephemeral' } }
+          ];
+        }
+      }
+
       const userContentBlocks = buildAnthropicContentParts(cleanText, safeAttachments);
       const anthropicMessages = [
         ...historyMsgs,
@@ -1253,18 +1281,29 @@ function registerClaudeWorkspaceRoutes(app) {
 
       const budget = THINKING_BUDGETS[thinkingLevel] || 0;
       const modelMeta = MODEL_MAP.get(activeModel);
-      const useThinking = budget > 0 && Boolean(modelMeta?.supportsThinking);
-      const maxTokens = useThinking ? budget + 4096 : 4096;
+      const isAdaptiveModel = modelMeta?.thinkingMode === 'adaptive';
+      const maxTokens = thinkingLevel === 'off' ? 4096 : 8192;
 
       const anthropicPayload = {
         model: activeModel,
         max_tokens: maxTokens,
         stream: true,
-        system: systemPrompt,
+        system: [{ type: 'text', text: systemPrompt, cache_control: { type: 'ephemeral' } }],
         messages: anthropicMessages
       };
-      if (useThinking) {
+      if (isAdaptiveModel) {
+        if (thinkingLevel === 'off') {
+          if (modelMeta?.supportsDisabledThinking) {
+            anthropicPayload.thinking = { type: 'disabled' };
+          }
+          anthropicPayload.output_config = { effort: 'low' };
+        } else {
+          anthropicPayload.thinking = { type: 'adaptive' };
+          anthropicPayload.output_config = { effort: thinkingLevel };
+        }
+      } else if (budget > 0 && Boolean(modelMeta?.supportsThinking)) {
         anthropicPayload.thinking = { type: 'enabled', budget_tokens: budget };
+        anthropicPayload.max_tokens = budget + 4096;
       }
 
       const abortController = new AbortController();
