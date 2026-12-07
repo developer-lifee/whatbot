@@ -6591,11 +6591,12 @@ const totpFailureAlertCooldowns = new Map();
 async function processAccountVerificationCode(message, userId, targetAccount, realPhone, client, userStates, options = {}) {
     const accountEmail = (targetAccount.correo || "").trim().toLowerCase();
     const streamingName = (targetAccount.Streaming || "").toUpperCase();
+    const isChatGpt = streamingName.includes('GPT') || streamingName.includes('CHATGPT');
     const isNetflixExtra = streamingName.includes('NETFLIX') && streamingName.includes('EXTRA');
-    const { isCodeFailureReport } = require('./totpService');
+    const { isCodeFailureReport, isEmailOtpScreenOrRequest } = require('./totpService');
     const incomingText = (message && !message.isWebRequest && message.body) ? String(message.body) : '';
     const ocrContextText = `${incomingText} ${options.ocrText || ''}`;
-    const isEmailCodeRequest = Boolean(options.isEmailCodeScreen) || /busca en tu bandeja de entrada|check your inbox|c[oó]digo de verificaci[oó]n que acabamos de enviar|reenviar correo electr[oó]nico/i.test(ocrContextText);
+    const isEmailCodeRequest = Boolean(options.isEmailCodeScreen) || isEmailOtpScreenOrRequest(ocrContextText);
     const isFailureReport = Boolean(options.forceGmailFallback) || isEmailCodeRequest || isCodeFailureReport(incomingText);
     const clientIp = options.clientIp || null;
     const deviceInfo = (options.deviceLabel || options.userAgent || options.deviceToken)
@@ -6614,16 +6615,14 @@ async function processAccountVerificationCode(message, userId, targetAccount, re
 
         if (hasTotpSecret && isFailureReport) {
             console.warn(`[TOTP Fallback] ⚠️ Cliente @${realPhone || userId} reportó fallo o pantalla de código por correo para ${accountEmail} (${streamingName}). Saltando a respaldo de Gmail...`);
-            if (isEmailCodeRequest && (streamingName.includes('GPT') || streamingName.includes('CHATGPT'))) {
+            if (isEmailCodeRequest && isChatGpt) {
                 await message.reply(
-                    `🤖 *Instrucciones para iniciar sesión en ChatGPT:*\n\n` +
-                    `La pantalla que envías solicita un *código enviado al correo (Gmail)* y no el de la app autenticadora.\n\n` +
+                    `🔐 *Por seguridad, así debes iniciar sesión en ChatGPT:*\n\n` +
                     `1️⃣ Ingresa el *correo* de la cuenta.\n` +
-                    `2️⃣ Selecciona *"Continuar con contraseña"* e ingresa la *contraseña*.\n` +
-                    `3️⃣ Luego sí te pedirá el *código de autenticación (2FA)*.\n\n` +
-                    `⏳ Buscando también el código reciente en Gmail...`
+                    `2️⃣ Elige *"Continuar con contraseña"* e ingresa la *clave* (para que te pida el código *2FA de autenticador* y no el del correo).\n\n` +
+                    `⏳ Como veo que esta vez el código ya se envió a nuestra bandeja de correo, voy a buscarlo en Gmail para ayudarte a entrar...`
                 ).catch(() => {});
-            } else {
+            } else if (!isEmailCodeRequest) {
                 const lastAlert = totpFailureAlertCooldowns.get(accountEmail) || 0;
                 if (Date.now() - lastAlert > 4 * 60 * 60 * 1000 && client && client.sendMessage) {
                     totpFailureAlertCooldowns.set(accountEmail, Date.now());
@@ -6694,7 +6693,10 @@ async function processAccountVerificationCode(message, userId, targetAccount, re
                                 : '');
                         remainingMsg = `\n\n📱 *Dispositivos:* ${remText} (${deviceStatus.devicesUsed}/${deviceStatus.maxDevices} usados).${devTag}`;
                     }
-                    await message.reply(`🤖 🔐 *Tu código de acceso (2FA) para ${streamingName}:* 🚀\n\n🔢 Código: *${code}*${remainingMsg}\n\n_Este código cambia cada 30 segundos. Úsalo pronto._`);
+                    const chatGptTotpHint = isChatGpt
+                        ? `\n\n🔐 *Por seguridad:* Ingresa con *correo + contraseña* ("Continuar con contraseña") para que ChatGPT te pida este código de *2FA* y no uno al correo.`
+                        : '';
+                    await message.reply(`🤖 🔐 *Tu código de acceso (2FA) para ${streamingName}:* 🚀\n\n🔢 Código: *${code}*${remainingMsg}\n\n_Este código cambia cada 30 segundos. Úsalo pronto._${chatGptTotpHint}`);
                     userStates.delete(userId);
                     return {
                         success: true,
@@ -6733,7 +6735,19 @@ async function processAccountVerificationCode(message, userId, targetAccount, re
                 else if (nameLower.includes('gpt') || nameLower.includes('chatgpt')) searchFilter = '(openai OR chatgpt)';
                 else if (nameLower.includes('canva')) searchFilter = 'canva';
                 else if (nameLower.includes('apple')) searchFilter = 'apple';
-                let codes = await findRecentCodes(accountEmail, 10, searchFilter, streamingName);
+                const gmailToleranceMinutes = isChatGpt ? 15 : 10;
+                let codes = await findRecentCodes(accountEmail, gmailToleranceMinutes, searchFilter, streamingName);
+
+                // Seguridad ChatGPT/OpenAI: entregar únicamente código OTP numérico de 6 dígitos; NUNCA exponer enlaces del correo (suelen ser enlaces de reset de contraseña)
+                if (codes && codes.length > 0 && isChatGpt) {
+                    codes = codes
+                        .map(c => ({
+                            ...c,
+                            link: null,
+                            code: (c.code && /^\d{6}$/.test(String(c.code).trim())) ? String(c.code).trim() : null
+                        }))
+                        .filter(c => Boolean(c.code));
+                }
 
                 if (codes && codes.length > 0 && nameLower.includes('netflix')) {
                     const isNetflixPasswordLink = (url) => {
@@ -6798,11 +6812,11 @@ async function processAccountVerificationCode(message, userId, targetAccount, re
                         }
                     }
 
-                    // Plataformas basadas ÚNICAMENTE en Enlace Mágico / Magic Link (ej: Claude, Canva, ChatGPT)
-                    const isLinkOnlyPlatform = nameLower.includes('claude') || nameLower.includes('canva') || nameLower.includes('gpt') || nameLower.includes('notion') || nameLower.includes('medium');
+                    // Plataformas basadas ÚNICAMENTE en Enlace Mágico / Magic Link (ej: Claude, Canva)
+                    const isLinkOnlyPlatform = nameLower.includes('claude') || nameLower.includes('canva') || nameLower.includes('notion') || nameLower.includes('medium');
 
-                    // Plataformas basadas ÚNICAMENTE en Código OTP (ej: Disney+, Max, Amazon, Paramount, VIX)
-                    const isCodeOnlyPlatform = !isLinkOnlyPlatform && (nameLower.includes('disney') || nameLower.includes('star') || (nameLower.includes('max') && !nameLower.includes('claude')) || nameLower.includes('hbo') || nameLower.includes('prime') || nameLower.includes('amazon') || nameLower.includes('paramount') || nameLower.includes('vix'));
+                    // Plataformas basadas ÚNICAMENTE en Código OTP (ej: Disney+, Max, Amazon, Paramount, VIX, ChatGPT Email OTP)
+                    const isCodeOnlyPlatform = !isLinkOnlyPlatform && (nameLower.includes('disney') || nameLower.includes('star') || (nameLower.includes('max') && !nameLower.includes('claude')) || nameLower.includes('hbo') || nameLower.includes('prime') || nameLower.includes('amazon') || nameLower.includes('paramount') || nameLower.includes('vix') || nameLower.includes('gpt') || nameLower.includes('chatgpt'));
 
                     const latest = (isCodeOnlyPlatform && !codes[0]?.code)
                         ? (codes.find(c => c && c.code) || codes[0])
@@ -6906,6 +6920,9 @@ async function processAccountVerificationCode(message, userId, targetAccount, re
                         response = `🤖 *Código de ${streamingName} Encontrado* 🚀\n\n`;
                         response += `🔢 *Tu código de acceso es:* *${latest.code}*\n\n`;
                         response += `⏰ Recibido hace ${latest.time} min.\n\n_Úsalo en tu pantalla o aplicación para iniciar sesión._`;
+                        if (isChatGpt) {
+                            response += `\n\n🔐 *Para la próxima vez (por seguridad):* Al entrar a ChatGPT elige *"Continuar con contraseña"* para que te pida el código *2FA* al instante.`;
+                        }
 
                     } else {
                         // 4. CASO GENERAL RESTANTE
@@ -6977,11 +6994,13 @@ async function processAccountVerificationCode(message, userId, targetAccount, re
                     };
                 } else {
                     const isHboMaxService = (nameLower.includes('hbo') || nameLower.includes('max')) && !isClaude;
-                    const notFoundText = isFailureReport
-                        ? `Vi que el código anterior no te funcionó y aún no aparece un código nuevo en el correo de *${streamingName}* (${accountEmail}).\n\nPor favor selecciona en tu pantalla *'Enviar código al correo'* o *'Reenviar código'* y vuelve a escribirme aquí en unos segundos. También he notificado a un asesor por si requieres asistencia directa.`
-                        : (isHboMaxService
-                            ? `No encontré códigos recientes en ${accountEmail} para ${streamingName}. Si te aparece la pantalla de verificación, primero selecciona *"Estoy en casa"* o *"Estoy de viaje"* para que te pida el código, y vuelve a escribirme apenas te aparezca la casilla del código.`
-                            : `No encontré códigos recientes en ${accountEmail} para ${streamingName}. Por favor, asegúrate de presionar 'Enviar código' en tu pantalla y vuelve a intentarlo.`);
+                    const notFoundText = (isChatGpt && isEmailCodeRequest)
+                        ? `No encontré un código reciente de OpenAI en nuestra bandeja (${accountEmail}).\n\n🔐 *Forma recomendada (por seguridad):* Regresa al inicio de sesión, ingresa el correo, elige *"Continuar con contraseña"* e ingresa la clave; así te pedirá el código *2FA* y te lo entrego al instante escribiendo *"código gpt"*.\n\nSi prefieres usar el código al correo, presiona *"Reenviar correo electrónico"* en tu pantalla y escríbeme aquí en 15 segundos.`
+                        : (isFailureReport
+                            ? `Vi que el código anterior no te funcionó y aún no aparece un código nuevo en el correo de *${streamingName}* (${accountEmail}).\n\nPor favor selecciona en tu pantalla *'Enviar código al correo'* o *'Reenviar código'* y vuelve a escribirme aquí en unos segundos. También he notificado a un asesor por si requieres asistencia directa.`
+                            : (isHboMaxService
+                                ? `No encontré códigos recientes en ${accountEmail} para ${streamingName}. Si te aparece la pantalla de verificación, primero selecciona *"Estoy en casa"* o *"Estoy de viaje"* para que te pida el código, y vuelve a escribirme apenas te aparezca la casilla del código.`
+                                : `No encontré códigos recientes en ${accountEmail} para ${streamingName}. Por favor, asegúrate de presionar 'Enviar código' en tu pantalla y vuelve a intentarlo.`));
                     
                     // Si la solicitud provino de la web, no spamear por WhatsApp (la interfaz web ya recibe el resultado estructurado)
                     if (!message.isWebRequest) {
@@ -6994,7 +7013,7 @@ async function processAccountVerificationCode(message, userId, targetAccount, re
                             console.log(`[Anti-Spam 2FA] Omitiendo mensaje repetido de 'no encontré códigos' para ${userId} (cooldown activo de 45s)`);
                         }
                     }
-                    if (isFailureReport && !message.isWebRequest) {
+                    if (isFailureReport && !(isChatGpt && isEmailCodeRequest) && !message.isWebRequest) {
                         userStates.set(userId, { state: 'waiting_human', waitingCount: 0, lastHumanInteraction: Date.now(), waiting_human_mode: 'bot' });
                         if (!global.supportQueue) global.supportQueue = [];
                         if (!global.supportQueue.includes(userId)) global.supportQueue.push(userId);
@@ -8368,7 +8387,7 @@ REGLAS:
                 'pide codigo', 'pide código', 'authenticator', 'token', 'verificacion', 'verificación'
             ];
 
-            const { isCodeFailureReport } = require('./totpService');
+            const { isCodeFailureReport, isEmailOtpScreenOrRequest } = require('./totpService');
             let isCodeRequest = ((wantsCodeKeywords.some(kw => cleanBody.toLowerCase().includes(kw)) || isCodeFailureReport(cleanBody)) && !cleanBody.toLowerCase().includes('qr') && !cleanBody.toLowerCase().includes('barras') && !cleanBody.toLowerCase().includes('pago')) || cleanBody === '?';
 
             const isProv = await isProviderSender(userId);
@@ -9851,7 +9870,7 @@ REGLAS:
             'inicio de sesion', 'inicio de sesión', 'iniciar sesion', 'iniciar sesión'
         ];
         const platformsSupported = [
-            'netflix', 'disney', 'claude', 'claucode', 'claudecode', 'cloud', 'max', 'hbo', 'prime', 'amazon', 'gpt', 'chatgpt',
+            'netflix', 'disney', 'claude', 'claucode', 'claudecode', 'cloud', 'max', 'hbo', 'prime', 'amazon', 'gpt', 'chatgpt', 'openai',
             'youtube', 'spotify', 'paramount', 'apple', 'canva',
             'crunchyroll', 'vix', 'gamma', 'iptv', 'magis', 'microsoft'
         ];
@@ -9874,7 +9893,7 @@ REGLAS:
         const hasExplicitCodeKeyword = wantsCodeKeywords.some(kw => lowerBody.includes(kw)) || hasAccessRequestKeyword || /\b(c[oó]dig[oó]+|code)\b/i.test(lowerBody) || /clau(de)?\s*code/i.test(lowerBody);
         const isPaymentOrReceipt = (isRecentPaymentState && (hasPaymentWord || (!hasExplicitCodeKeyword && !isCodeScreenFromImage))) || (hasVisualMedia && hasPaymentWord);
         let hasCodeKeyword = (hasExplicitCodeKeyword || isCodeScreenFromImage) && !isPaymentOrReceipt && !(isAccessLossOrSupportComplaint && !hasExplicit2faWord);
-        const { isCodeFailureReport } = require('./totpService');
+        const { isCodeFailureReport, isEmailOtpScreenOrRequest } = require('./totpService');
         const isGenericAckOnly = /^(ya|listo)[\s?!.]*$/i.test(lowerBody.trim());
         const isCodeFollowUpMsg = !isPasswordIssueReport && (isCodeFailureReport(lowerBody) || /^(ya\s*(lo\s*)?(envi[eé]|ped[ií]|solicit[eé]|mand[eé])|ya|listo|no\s*(me\s*)?llega|no\s+lo\s+tengo|a[uú]n\s+no|todav[ií]a\s+no)[\s?!.]*$/i.test(lowerBody.trim()) || (lowerBody.split(/\s+/).length <= 6 && (lowerBody.includes('ya lo envie') || lowerBody.includes('ya lo envié') || lowerBody.includes('ya lo pedi') || lowerBody.includes('ya lo pedí') || lowerBody.includes('no lo tengo') || lowerBody.includes('no me llega'))));
         if (!hasCodeKeyword && !isPaymentOrReceipt && !isRecentPaymentState && isCodeFollowUpMsg) {
@@ -9964,6 +9983,9 @@ REGLAS:
                             if (matchedPlatform === 'claude' || matchedPlatform === 'claucode' || matchedPlatform === 'claudecode' || matchedPlatform === 'cloud') {
                                 return streamingName.includes('claude');
                             }
+                            if (matchedPlatform === 'openai' || matchedPlatform === 'gpt' || matchedPlatform === 'chatgpt') {
+                                return streamingName.includes('gpt') || streamingName.includes('chatgpt');
+                            }
                             return streamingName.includes(matchedPlatform);
                         });
                     }
@@ -9984,6 +10006,11 @@ REGLAS:
                     targetAccount = validCodeAccounts[0];
                 }
 
+                const codeOptions = {
+                    ocrText: String(rawInputText || ''),
+                    isEmailCodeScreen: isEmailOtpScreenOrRequest(rawInputText)
+                };
+
                 // 3. Si tiene varias, presentar opciones para evitar errores o falsos supuestos
                 if (!targetAccount && validCodeAccounts.length > 1) {
                     let msg = `🤖 Veo que tienes registradas múltiples cuentas activas. ¿De cuál de ellas necesitas el código de verificación?\n\n`;
@@ -10002,13 +10029,14 @@ REGLAS:
                         state: 'awaiting_code_account_selection',
                         candidates: validCodeAccounts,
                         timestamp: Date.now(),
-                        nombre: foundName
+                        nombre: foundName,
+                        codeOptions
                     });
                     return true;
                 }
 
                 if (targetAccount) {
-                    await processAccountVerificationCode(message, userId, targetAccount, realPhone, client, userStates);
+                    await processAccountVerificationCode(message, userId, targetAccount, realPhone, client, userStates, codeOptions);
                     return true;
                 }
             }
@@ -11293,10 +11321,15 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
         try {
             if (userAccounts.length > 0) {
                 let targetAccount = null;
-                const platformsSupported = ['netflix', 'disney', 'claude', 'max', 'hbo', 'prime', 'amazon', 'gpt', 'chatgpt', 'youtube', 'spotify'];
+                const platformsSupported = ['netflix', 'disney', 'claude', 'max', 'hbo', 'prime', 'amazon', 'gpt', 'chatgpt', 'openai', 'youtube', 'spotify'];
 
                 // 0. Si la imagen contiene un correo explícito (ej: yulisadiagama@gmail.com), buscar primero por ese correo
                 const textForDetection = (inputToUse + " " + (detection.explanation || "") + " " + (detection.mediaDescription || "")).toLowerCase();
+                const { isEmailOtpScreenOrRequest } = require('./totpService');
+                const ocrCodeOptions = {
+                    ocrText: textForDetection,
+                    isEmailCodeScreen: isEmailOtpScreenOrRequest(textForDetection)
+                };
                 const emailInImage = textForDetection.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/);
                 if (emailInImage) {
                     const extractedMail = emailInImage[0].trim();
@@ -11317,6 +11350,9 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
                             }
                             if (matchedPlatform === 'amazon' || matchedPlatform === 'prime') {
                                 return streamingName.includes('amazon') || streamingName.includes('prime');
+                            }
+                            if (matchedPlatform === 'openai' || matchedPlatform === 'gpt' || matchedPlatform === 'chatgpt') {
+                                return streamingName.includes('gpt') || streamingName.includes('chatgpt');
                             }
                             return streamingName.includes(matchedPlatform);
                         });
@@ -11349,7 +11385,8 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
                                     state: 'awaiting_code_account_selection',
                                     candidates: matchingAccounts,
                                     timestamp: Date.now(),
-                                    nombre: foundName
+                                    nombre: foundName,
+                                    codeOptions: ocrCodeOptions
                                 });
                                 return;
                             }
@@ -11380,13 +11417,14 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
                         state: 'awaiting_code_account_selection',
                         candidates: userAccounts,
                         timestamp: Date.now(),
-                        nombre: foundName
+                        nombre: foundName,
+                        codeOptions: ocrCodeOptions
                     });
                     return;
                 }
 
                 if (targetAccount) {
-                    await processAccountVerificationCode(message, userId, targetAccount, phoneNumber, client, userStates);
+                    await processAccountVerificationCode(message, userId, targetAccount, phoneNumber, client, userStates, ocrCodeOptions);
                     return;
                 }
             }
@@ -12159,6 +12197,11 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
 
                     if (userAccounts.length > 0) {
                         const targetPlatformLower = platform.toLowerCase();
+                        const { isEmailOtpScreenOrRequest } = require('./totpService');
+                        const support2faCodeOptions = {
+                            ocrText: ocrSummaryLower,
+                            isEmailCodeScreen: isEmailOtpScreenOrRequest(ocrSummaryLower)
+                        };
                         const matchingAccounts = userAccounts.filter(c => {
                             const streamingName = (c.Streaming || "").toLowerCase();
                             if ((targetPlatformLower.includes('hbo') || targetPlatformLower.includes('max')) && !targetPlatformLower.includes('claude')) {
@@ -12166,6 +12209,9 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
                             }
                             if (targetPlatformLower.includes('amazon') || targetPlatformLower.includes('prime')) {
                                 return streamingName.includes('amazon') || streamingName.includes('prime');
+                            }
+                            if (targetPlatformLower.includes('openai') || targetPlatformLower.includes('gpt')) {
+                                return streamingName.includes('gpt') || streamingName.includes('chatgpt');
                             }
                             return streamingName.includes(targetPlatformLower) || targetPlatformLower.includes(streamingName);
                         });
@@ -12201,7 +12247,8 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
                                     state: 'awaiting_code_account_selection',
                                     candidates: matchingAccounts,
                                     timestamp: Date.now(),
-                                    nombre: foundName
+                                    nombre: foundName,
+                                    codeOptions: support2faCodeOptions
                                 });
                                 return;
                             }
@@ -12230,13 +12277,14 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
                                 state: 'awaiting_code_account_selection',
                                 candidates: userAccounts,
                                 timestamp: Date.now(),
-                                nombre: foundName
+                                nombre: foundName,
+                                codeOptions: support2faCodeOptions
                             });
                             return;
                         }
 
                         if (targetAccount) {
-                            await processAccountVerificationCode(message, userId, targetAccount, realPhone, client, userStates);
+                            await processAccountVerificationCode(message, userId, targetAccount, realPhone, client, userStates, support2faCodeOptions);
                             return;
                         }
                     } else {
@@ -12268,8 +12316,13 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
                         ? matchingAccounts[0]
                         : (!effectivePlatform && userAccounts.length === 1 ? userAccounts[0] : null);
                     if (targetAccount) {
+                        const { isEmailOtpScreenOrRequest } = require('./totpService');
+                        const textCodeOptions = {
+                            ocrText: cleanText,
+                            isEmailCodeScreen: isEmailOtpScreenOrRequest(cleanText)
+                        };
                         userStates.delete(userId);
-                        await processAccountVerificationCode(message, userId, targetAccount, realPhone, client, userStates);
+                        await processAccountVerificationCode(message, userId, targetAccount, realPhone, client, userStates, textCodeOptions);
                         return;
                     }
                 }
@@ -12767,7 +12820,7 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
                 return;
             }
             const selectedAccount = candidates[selectionIdx];
-            await processAccountVerificationCode(message, userId, selectedAccount, realPhone, client, userStates);
+            await processAccountVerificationCode(message, userId, selectedAccount, realPhone, client, userStates, currentStateData.codeOptions || {});
             break;
         case 'main_menu':
             await handleMainMenuSelection(message, userId, detection, message.hasMedia, (mediaData && mediaData.length > 0) ? mediaData[0] : null);

@@ -40,6 +40,23 @@ function isCodeRequest(text) {
            });
 }
 
+const EMAIL_OTP_REGEX = /(?:busca en tu bandeja de entrada|revisa tu bandeja|revisa tu correo|bandeja de entrada|check your inbox|check your email|we sent a code|sent a code to|enviamos un codigo|enviamos el codigo|codigo de verificacion que acabamos de enviar|reenviar correo|codigo enviado al correo|codigo al correo|codigo por correo|llego al correo|me llego al correo|del correo|email otp|one-time code|codigo de un solo uso|codigo temporal de inicio|pantalla de codigo enviado al correo)/i;
+
+/**
+ * Detecta si la captura OCR o el texto del cliente corresponde a un código OTP enviado al correo (Email OTP)
+ * y no al código TOTP de aplicación autenticadora.
+ * @param {string} text
+ * @returns {boolean}
+ */
+function isEmailOtpScreenOrRequest(text) {
+    if (!text) return false;
+    const cleanText = String(text).toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").trim();
+    const mentionsAuthenticatorApp = /(?:app autenticadora|google authenticator|authenticator app|aplicacion de autenticacion)/i.test(cleanText);
+    const mentionsEmailCue = /(?:correo|bandeja|inbox|email|reenviar correo)/i.test(cleanText);
+    if (mentionsAuthenticatorApp && !mentionsEmailCue) return false;
+    return EMAIL_OTP_REGEX.test(cleanText);
+}
+
 /**
  * Checks if a message text reports that a 2FA/TOTP code failed or was incorrect.
  * @param {string} text 
@@ -211,6 +228,7 @@ module.exports = {
     loadSecrets,
     isCodeRequest,
     isCodeFailureReport,
+    isEmailOtpScreenOrRequest,
     wantsCodeKeywords,
     CODE_REQUEST_REGEX,
     CODE_FAILURE_REGEX

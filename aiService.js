@@ -1028,8 +1028,9 @@ Realiza una extracción precisa (OCR) y describe detalladamente lo que se ve en 
 
 2. Si es una pantalla de INICIO DE SESIÓN, CÓDIGO DE ACCESO o 2FA:
    - Identifica claramente la plataforma (Claude / Anthropic, Netflix, Disney+, Max/HBO, Prime Video, Spotify, ChatGPT / OpenAI, Google, etc.).
-   - Extrae el correo o usuario mostrado en pantalla al que se envió el código (ej: "Hurkjua6554@outlook.com", correo de Claude/Anthropic).
+   - Extrae el correo o usuario mostrado en pantalla al que se envió el código (ej: "Hurkjua6554@outlook.com", correo de Claude/Anthropic o ChatGPT/OpenAI).
    - Especifica qué solicita la pantalla (ej: "Código de 6 dígitos que vencerá en 15 minutos", "Código de Claude / Anthropic", "Código de hogar", etc.).
+   - IMPORTANTE PARA CHATGPT / OPENAI: Si la captura indica que OpenAI/ChatGPT envió el código temporal al correo electrónico (ej. "Revisa tu bandeja de entrada", "Busca en tu bandeja de entrada", "Check your inbox", "Check your email", "We sent a code to...", "Reenviar correo electrónico"), escribe literalmente en la descripción: "PANTALLA DE CÓDIGO ENVIADO AL CORREO (EMAIL OTP)". Si en cambio pide el código de una aplicación autenticadora (Authenticator app / Google Authenticator / código 2FA), escribe literalmente: "PANTALLA DE APP AUTENTICADORA (2FA TOTP)".
    - Aclara enfáticamente que es una pantalla de acceso / 2FA y NO un comprobante de pago bancario.
 
 3. Si es una pantalla de ERROR, vencimiento o falla técnica:
@@ -1175,8 +1176,14 @@ function summarizeAccounts(userAccounts) {
   }).join("\n");
 }
 
+const CHATGPT_2FA_SECURITY_NOTE =
+  `\n\n🔐 *IMPORTANTE PARA INGRESAR A CHATGPT (POR SEGURIDAD):*\n` +
+  `1️⃣ Ingresa el *correo* de la cuenta y selecciona *"Continuar con contraseña"* (usa la clave de arriba).\n` +
+  `2️⃣ Por seguridad, *NO* uses el acceso con código enviado al correo: al entrar con contraseña te pedirá el *código de autenticación en 2 pasos (2FA)*, que te entregamos aquí al instante escribiendo *"código gpt"*.`;
+
 async function generateCredentialsResponse(userAccounts, userMessage = "", chatHistory = "") {
   let cuentasTexto = "";
+  let hasActiveChatGpt = false;
   if (!userAccounts || userAccounts.length === 0) {
     cuentasTexto = "El usuario no tiene cuentas activas en este momento o no encontramos registros asociados a su número.";
   } else {
@@ -1206,6 +1213,10 @@ async function generateCredentialsResponse(userAccounts, userMessage = "", chatH
         }
       } else if (rawVencimiento) {
         fechaVencimiento = rawVencimiento;
+      }
+
+      if (!isExpired && (streamingName.includes('GPT') || streamingName.includes('CHATGPT'))) {
+        hasActiveChatGpt = true;
       }
 
       let displayClave = clave;
@@ -1257,7 +1268,8 @@ INSTRUCCIONES:
 4. Si la cuenta está vencida, mantén el aviso de que la clave está oculta por seguridad.
 5. Si la lista está vacía, infórmale con tacto que no encontramos cuentas activas a su número.
 6. **IGNORAR CONTEXTO INCORRECTO DEL HISTORIAL**: Si en el historial de chat o en los mensajes anteriores el bot o el usuario mencionaron por error otra plataforma o una contraseña que falló (ej: si el bot o el usuario hablaron de una clave incorrecta como 'Gomez15435' o mencionaron por error 'Netflix'), IGNORA por completo esa información. Concéntrate exclusivamente en las plataformas y claves reales especificadas en la sección 'Aquí están los datos de sus plataformas' de arriba. Nunca repitas contraseñas del historial que el cliente reportó como incorrectas, ni asumas plataformas que no están registradas.
-7. Al final de tu mensaje, incluye el emoji 🤖 para indicar que eres un asistente automatizado.
+7. **CHATGPT / GPT (SEGURIDAD 2FA)**: Si alguna cuenta activa del cliente es ChatGPT / GPT, explícale que por seguridad debe ingresar el correo, elegir *"Continuar con contraseña"* e introducir la clave para que le pida el código de autenticación en 2 pasos (2FA) y NO el código enviado al correo.
+8. Al final de tu mensaje, incluye el emoji 🤖 para indicar que eres un asistente automatizado.
 
 No incluyas saludos genéricos como "[Tu Nombre]". Puedes despedirte en nombre del equipo de Sheerit.`;
 
@@ -1276,13 +1288,22 @@ No incluyas saludos genéricos como "[Tu Nombre]". Puedes despedirte en nombre d
     .replace('{{CHAT_HISTORY}}', chatHistory)
     .replace('{{MESSAGE_CONTENT}}', userMessage);
 
+  const ensureChatGptNote = (txt) => {
+    if (!hasActiveChatGpt) return txt;
+    const lower = String(txt || '').toLowerCase();
+    if (lower.includes('continuar con contraseña') || lower.includes('continuar con contrasena') || (lower.includes('2fa') && lower.includes('contrase'))) {
+      return txt;
+    }
+    return `${txt}${CHATGPT_2FA_SECURITY_NOTE}`;
+  };
+
   try {
     const responseText = await callDeepSeek(prompt, "Eres un asesor de servicio al cliente en WhatsApp para Sheerit. Escribe de forma humana, directa y empática.", false);
-    return responseText.trim();
+    return ensureChatGptNote(responseText.trim());
   } catch (error) {
     console.error("Error generating credentials response:", error);
     // Fallback humano si falla la IA para no dejar al cliente sin datos
-    return "👋 ¡Hola! Aquí tienes los datos de tus servicios actuales:\n\n" + cuentasTexto + "\n🤖 (Respuesta de respaldo automática)";
+    return ensureChatGptNote("👋 ¡Hola! Aquí tienes los datos de tus servicios actuales:\n\n" + cuentasTexto + "\n🤖 (Respuesta de respaldo automática)");
   }
 }
 
@@ -1376,7 +1397,10 @@ function formatDirectCredentials(userAccounts, requestedPlatform = null, options
       displayClave = "(OCULTA PORQUE LA CUENTA ESTÁ VENCIDA)";
     }
 
-    formattedAccounts.push(`*${streamingName}*\n\nCORREO: ${correo}\nCONTRASEÑA: ${displayClave}\nPERFIL: ${perfilDisplay}${priceStr}\n\nEL SERVICIO VENCERÁ EL DÍA: ${fechaVencimiento}`);
+    const isChatGptAccount = streamingName.includes('GPT') || streamingName.includes('CHATGPT');
+    const chatGptSecurityNote = (isChatGptAccount && !isExpired) ? CHATGPT_2FA_SECURITY_NOTE : '';
+
+    formattedAccounts.push(`*${streamingName}*\n\nCORREO: ${correo}\nCONTRASEÑA: ${displayClave}\nPERFIL: ${perfilDisplay}${priceStr}${chatGptSecurityNote}\n\nEL SERVICIO VENCERÁ EL DÍA: ${fechaVencimiento}`);
   });
 
   return formattedAccounts.join('\n\n-------------------\n\n');
@@ -2736,6 +2760,7 @@ module.exports = {
   parsePurchaseIntent,
   detectPaymentMethod,
   generateCredentialsResponse,
+  CHATGPT_2FA_SECURITY_NOTE,
   parsePlanSelection,
   generateEmpatheticFallback,
   detectInitialIntent,
