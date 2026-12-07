@@ -346,6 +346,7 @@ async function ensureClaudeWorkspaceTables() {
         name VARCHAR(120) NOT NULL,
         url VARCHAR(500) NOT NULL,
         auth_header_enc TEXT NULL,
+        oauth_data_enc TEXT NULL,
         tools_cache JSON NULL,
         enabled TINYINT(1) NOT NULL DEFAULT 1,
         last_synced_at DATETIME NULL,
@@ -355,6 +356,10 @@ async function ensureClaudeWorkspaceTables() {
         FOREIGN KEY (user_id) REFERENCES claude_workspace_users(id) ON DELETE CASCADE
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
     `);
+
+    try {
+      await pool.query('ALTER TABLE claude_workspace_mcps ADD COLUMN oauth_data_enc TEXT NULL AFTER auth_header_enc');
+    } catch {}
 
     try {
       await pool.query(
@@ -2133,7 +2138,7 @@ function registerClaudeWorkspaceRoutes(app) {
       let mcpTools = [];
       let mcpLookup = new Map();
       try {
-        const mcpRes = await getActiveUserMcpTools(pool, decryptSecret, user.id);
+        const mcpRes = await getActiveUserMcpTools(pool, decryptSecret, user.id, encryptSecret);
         mcpTools = mcpRes.anthropicTools;
         mcpLookup = mcpRes.toolLookup;
       } catch (mcpErr) {

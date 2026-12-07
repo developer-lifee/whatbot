@@ -8,6 +8,15 @@ const CLI_KEY_REGEX = /^sk-sheerit-[a-f0-9]{48}$/;
 
 // Registro en memoria de PCs conectados por userId
 const bridgeRegistry = new Map();
+// Estado temporal OAuth 2.0 para servidores MCP remotos (state -> datos PKCE)
+const pendingMcpOAuth = new Map();
+
+function prunePendingMcpOAuth() {
+  const cutoff = Date.now() - 10 * 60 * 1000;
+  for (const [k, v] of pendingMcpOAuth.entries()) {
+    if (!v || v.createdAt < cutoff) pendingMcpOAuth.delete(k);
+  }
+}
 
 const PC_BRIDGE_ANTHROPIC_TOOLS = [
   {
@@ -1065,11 +1074,271 @@ async function discoverMcpTools(url, authHeader = null) {
   })).filter((t) => t.name);
 }
 
-async function getActiveUserMcpTools(pool, decryptSecret, userId) {
+function generatePkcePair() {
+  const codeVerifier = crypto.randomBytes(32).toString('base64url');
+  const codeChallenge = crypto.createHash('sha256').update(codeVerifier).digest('base64url');
+  return { codeVerifier, codeChallenge };
+}
+
+async function fetchJsonWithTimeout(url, options = {}, timeoutMs = 15000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { ...options, signal: controller.signal });
+    const text = await res.text();
+    let json = null;
+    try {
+      json = JSON.parse(text);
+    } catch {}
+    return { ok: res.ok, status: res.status, headers: res.headers, json, text };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function discoverMcpOAuthMetadata(mcpUrl) {
+  const safeUrl = assertSafeMcpUrl(mcpUrl);
+  const parsed = new URL(safeUrl);
+  const origin = parsed.origin;
+  const pathname = parsed.pathname && parsed.pathname !== '/' ? parsed.pathname.replace(/\/+$/, '') : '';
+
+  const prmCandidates = [];
+  if (pathname) prmCandidates.push(`${origin}/.well-known/oauth-protected-resource${pathname}`);
+  prmCandidates.push(`${origin}/.well-known/oauth-protected-resource`);
+
+  // Sonda opcional si el servidor anuncia resource_metadata en WWW-Authenticate
+  try {
+    const probe = await fetchJsonWithTimeout(safeUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
+      body: '{}'
+    }, 8000);
+    const wwwAuth = probe.headers?.get('www-authenticate') || '';
+    const rmMatch = wwwAuth.match(/resource_metadata="([^"]+)"/i);
+    if (rmMatch && rmMatch[1]) {
+      prmCandidates.unshift(assertSafeMcpUrl(rmMatch[1]));
+    }
+  } catch {}
+
+  let prm = null;
+  for (const candidate of prmCandidates) {
+    try {
+      const r = await fetchJsonWithTimeout(candidate, { headers: { Accept: 'application/json' } }, 10000);
+      if (r.ok && r.json && typeof r.json === 'object') {
+        prm = r.json;
+        break;
+      }
+    } catch {}
+  }
+
+  const authServerRaw = Array.isArray(prm?.authorization_servers) && prm.authorization_servers[0]
+    ? prm.authorization_servers[0]
+    : origin;
+  const safeAsUrl = assertSafeMcpUrl(authServerRaw);
+  const asOrigin = new URL(safeAsUrl).origin;
+  const asPath = new URL(safeAsUrl).pathname.replace(/\/+$/, '');
+
+  const asCandidates = [];
+  if (asPath && asPath !== '/') {
+    asCandidates.push(`${asOrigin}/.well-known/oauth-authorization-server${asPath}`);
+  }
+  asCandidates.push(
+    `${asOrigin}/.well-known/oauth-authorization-server`,
+    `${asOrigin}/.well-known/openid-configuration`
+  );
+
+  let asMeta = null;
+  for (const candidate of asCandidates) {
+    try {
+      const r = await fetchJsonWithTimeout(candidate, { headers: { Accept: 'application/json' } }, 10000);
+      if (r.ok && r.json && r.json.authorization_endpoint && r.json.token_endpoint) {
+        asMeta = r.json;
+        break;
+      }
+    } catch {}
+  }
+
+  if (!asMeta) {
+    throw new Error('Este servidor MCP no expone metadatos OAuth 2.0 (.well-known). Conéctalo usando Token estático.');
+  }
+
+  const authorizationEndpoint = assertSafeMcpUrl(asMeta.authorization_endpoint);
+  const tokenEndpoint = assertSafeMcpUrl(asMeta.token_endpoint);
+  const registrationEndpoint = asMeta.registration_endpoint ? assertSafeMcpUrl(asMeta.registration_endpoint) : null;
+  const prmScopes = Array.isArray(prm?.scopes_supported) ? prm.scopes_supported : [];
+  const asScopes = Array.isArray(asMeta.scopes_supported) ? asMeta.scopes_supported : [];
+  const scopes = prmScopes.length > 0 ? prmScopes : asScopes;
+  const authMethods = Array.isArray(asMeta.token_endpoint_auth_methods_supported)
+    ? asMeta.token_endpoint_auth_methods_supported
+    : ['none', 'client_secret_post'];
+  const resource = prm?.resource || safeUrl;
+
+  return {
+    authorizationEndpoint,
+    tokenEndpoint,
+    registrationEndpoint,
+    scopes,
+    authMethods,
+    resource
+  };
+}
+
+async function registerDynamicMcpClient(registrationEndpoint, redirectUri, authMethods) {
+  if (!registrationEndpoint) {
+    throw new Error('Este servidor MCP no soporta registro dinámico OAuth (DCR). Conéctalo usando un Token estático.');
+  }
+  const tokenEndpointAuthMethod =
+    Array.isArray(authMethods) && authMethods.includes('none') ? 'none' : 'client_secret_post';
+
+  const res = await fetchJsonWithTimeout(
+    registrationEndpoint,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({
+        client_name: 'Sheerit Claude Workspace',
+        redirect_uris: [redirectUri],
+        grant_types: ['authorization_code', 'refresh_token'],
+        response_types: ['code'],
+        token_endpoint_auth_method: tokenEndpointAuthMethod
+      })
+    },
+    15000
+  );
+
+  if (!res.ok || !res.json?.client_id) {
+    const errMsg = res.json?.error_description || res.json?.error || res.text?.slice(0, 180) || `HTTP ${res.status}`;
+    throw new Error(`No se pudo registrar automáticamente el cliente OAuth (DCR): ${errMsg}`);
+  }
+
+  return {
+    clientId: String(res.json.client_id),
+    clientSecret: res.json.client_secret ? String(res.json.client_secret) : null
+  };
+}
+
+async function refreshMcpOAuthTokenIfNeeded(pool, encryptSecret, decryptSecret, mcpRow) {
+  const currentHeader = mcpRow.auth_header_enc ? decryptSecret(mcpRow.auth_header_enc) : null;
+  if (!mcpRow.oauth_data_enc || typeof encryptSecret !== 'function') {
+    return currentHeader;
+  }
+  let oauth = null;
+  try {
+    oauth = JSON.parse(decryptSecret(mcpRow.oauth_data_enc));
+  } catch {
+    return currentHeader;
+  }
+  if (!oauth || !oauth.refreshToken || !oauth.tokenEndpoint || !oauth.clientId) {
+    return currentHeader;
+  }
+  if (oauth.expiresAt && Date.now() <= Number(oauth.expiresAt) - 120000) {
+    return currentHeader;
+  }
+
+  try {
+    const safeTokenUrl = assertSafeMcpUrl(oauth.tokenEndpoint);
+    const body = new URLSearchParams({
+      grant_type: 'refresh_token',
+      refresh_token: String(oauth.refreshToken),
+      client_id: String(oauth.clientId)
+    });
+    if (oauth.clientSecret) {
+      body.set('client_secret', String(oauth.clientSecret));
+    }
+    const res = await fetchJsonWithTimeout(
+      safeTokenUrl,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
+        body: body.toString()
+      },
+      15000
+    );
+    if (!res.ok || !res.json?.access_token) {
+      return currentHeader;
+    }
+
+    const nextHeader = `Bearer ${res.json.access_token}`;
+    const nextOauth = {
+      ...oauth,
+      refreshToken: res.json.refresh_token ? String(res.json.refresh_token) : oauth.refreshToken,
+      expiresAt: res.json.expires_in ? Date.now() + Number(res.json.expires_in) * 1000 : oauth.expiresAt
+    };
+    await pool.query(
+      'UPDATE claude_workspace_mcps SET auth_header_enc = ?, oauth_data_enc = ? WHERE id = ?',
+      [encryptSecret(nextHeader), encryptSecret(JSON.stringify(nextOauth)), mcpRow.id]
+    );
+    return nextHeader;
+  } catch {
+    return currentHeader;
+  }
+}
+
+function resolvePublicOrigin(req) {
+  const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
+  const host = String(req.headers['x-forwarded-host'] || req.headers.host || 'sheerit.co').split(',')[0].trim();
+  if (host.includes('localhost') || host.includes('127.0.0.1')) {
+    return `${proto}://${host}`;
+  }
+  return 'https://sheerit.co';
+}
+
+function escapeHtmlBasic(str) {
+  return String(str || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function renderOAuthCallbackHtml({ ok, name = '', toolCount = 0, error = '' }) {
+  const payload = JSON.stringify({
+    type: 'sheerit-mcp-oauth',
+    ok: Boolean(ok),
+    name: String(name || ''),
+    toolCount: Number(toolCount || 0),
+    error: String(error || '')
+  }).replace(/</g, '\\u003c');
+
+  return `<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>${ok ? 'Conector conectado' : 'Error de conexión'} · Sheerit Claude</title>
+  <style>
+    body{font-family:system-ui,-apple-system,sans-serif;background:#191816;color:#edece8;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:24px;text-align:center}
+    .card{max-width:420px;background:#24231f;border:1px solid #3b3934;border-radius:16px;padding:24px}
+    h1{font-size:18px;margin:0 0 8px}
+    p{font-size:13px;color:#b4b0a6;margin:0 0 16px;line-height:1.5}
+    button{background:#d97757;color:#fff;border:0;border-radius:10px;padding:9px 18px;font-weight:700;cursor:pointer;font-size:13px}
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>${ok ? '✅ ¡Conectado correctamente!' : '❌ No se pudo completar la conexión'}</h1>
+    <p>${ok
+      ? `${escapeHtmlBasic(name)} quedó vinculado con ${Number(toolCount || 0)} herramienta(s). Esta ventana se cerrará automáticamente.`
+      : escapeHtmlBasic(error || 'Ocurrió un error en la autorización OAuth.')}</p>
+    <button onclick="window.close()">Cerrar ventana</button>
+  </div>
+  <script>
+    try {
+      if (window.opener) {
+        window.opener.postMessage(${payload}, '*');
+      }
+    } catch (e) {}
+    ${ok ? 'setTimeout(function(){ window.close(); }, 900);' : ''}
+  </script>
+</body>
+</html>`;
+}
+
+async function getActiveUserMcpTools(pool, decryptSecret, userId, encryptSecret = null) {
   const anthropicTools = [];
   const toolLookup = new Map();
   const [rows] = await pool.query(
-    'SELECT id, name, url, auth_header_enc, tools_cache FROM claude_workspace_mcps WHERE user_id = ? AND enabled = 1 ORDER BY updated_at DESC LIMIT 10',
+    'SELECT id, name, url, auth_header_enc, oauth_data_enc, tools_cache FROM claude_workspace_mcps WHERE user_id = ? AND enabled = 1 ORDER BY updated_at DESC LIMIT 10',
     [Number(userId)]
   );
   for (const row of rows || []) {
@@ -1078,7 +1347,7 @@ async function getActiveUserMcpTools(pool, decryptSecret, userId) {
       tools = typeof row.tools_cache === 'string' ? JSON.parse(row.tools_cache) : (Array.isArray(row.tools_cache) ? row.tools_cache : []);
     } catch {}
     const shortId = String(row.id || '').replace(/[^a-zA-Z0-9]/g, '').slice(-6) || 'srv';
-    const authHeader = row.auth_header_enc ? decryptSecret(row.auth_header_enc) : null;
+    const authHeader = await refreshMcpOAuthTokenIfNeeded(pool, encryptSecret, decryptSecret, row);
     for (const t of tools) {
       if (!t || !t.name) continue;
       const cleanName = String(t.name).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 46);
@@ -1424,7 +1693,8 @@ function registerClaudePcBridgeRoutes(app, deps) {
     try {
       const [rows] = await pool.query(
         `SELECT id, name, url, tools_cache, enabled, last_synced_at, created_at, updated_at,
-                (auth_header_enc IS NOT NULL AND auth_header_enc <> '') AS has_auth
+                (auth_header_enc IS NOT NULL AND auth_header_enc <> '') AS has_auth,
+                (oauth_data_enc IS NOT NULL AND oauth_data_enc <> '') AS has_oauth
          FROM claude_workspace_mcps
          WHERE user_id = ?
          ORDER BY updated_at DESC`,
@@ -1441,6 +1711,7 @@ function registerClaudePcBridgeRoutes(app, deps) {
           url: r.url,
           enabled: Boolean(r.enabled),
           hasAuth: Boolean(r.has_auth),
+          isOAuth: Boolean(r.has_oauth),
           tools,
           toolCount: tools.length,
           lastSyncedAt: r.last_synced_at
@@ -1506,7 +1777,7 @@ function registerClaudePcBridgeRoutes(app, deps) {
       }
       const row = rows[0];
       const safeUrl = assertSafeMcpUrl(row.url);
-      const authHeader = row.auth_header_enc ? deps.decryptSecret(row.auth_header_enc) : null;
+      const authHeader = await refreshMcpOAuthTokenIfNeeded(pool, deps.encryptSecret, deps.decryptSecret, row);
       const discovered = await discoverMcpTools(safeUrl, authHeader);
       await pool.query(
         'UPDATE claude_workspace_mcps SET tools_cache = ?, last_synced_at = NOW() WHERE id = ? AND user_id = ?',
@@ -1556,6 +1827,166 @@ function registerClaudePcBridgeRoutes(app, deps) {
       res.json({ success: true });
     } catch (err) {
       res.status(500).json({ success: false, message: err.message });
+    }
+  });
+
+  app.post('/api/claude-workspace/mcps/oauth/start', express.json(), requireClaudeUser, async (req, res) => {
+    try {
+      prunePendingMcpOAuth();
+      const name = String(req.body?.name || '').trim().slice(0, 120);
+      const rawUrl = String(req.body?.url || '').trim().slice(0, 500);
+      const mcpId = req.body?.mcpId ? String(req.body.mcpId).trim().slice(0, 64) : null;
+      if (!name) {
+        return res.status(400).json({ success: false, message: 'Escribe un nombre para el conector MCP.' });
+      }
+      const safeUrl = assertSafeMcpUrl(rawUrl);
+      const redirectUri = `${resolvePublicOrigin(req)}/api/claude-workspace/mcps/oauth/callback`;
+      const meta = await discoverMcpOAuthMetadata(safeUrl);
+      const { clientId, clientSecret } = await registerDynamicMcpClient(
+        meta.registrationEndpoint,
+        redirectUri,
+        meta.authMethods
+      );
+      const { codeVerifier, codeChallenge } = generatePkcePair();
+      const state = crypto.randomBytes(24).toString('base64url');
+      const scope = Array.isArray(meta.scopes) && meta.scopes.length > 0 ? meta.scopes.join(' ') : '';
+
+      const authUrl = new URL(meta.authorizationEndpoint);
+      authUrl.searchParams.set('response_type', 'code');
+      authUrl.searchParams.set('client_id', clientId);
+      authUrl.searchParams.set('redirect_uri', redirectUri);
+      authUrl.searchParams.set('code_challenge', codeChallenge);
+      authUrl.searchParams.set('code_challenge_method', 'S256');
+      authUrl.searchParams.set('state', state);
+      if (scope) authUrl.searchParams.set('scope', scope);
+
+      pendingMcpOAuth.set(state, {
+        userId: req.claudeUser.id,
+        mcpId,
+        name,
+        url: safeUrl,
+        resource: meta.resource,
+        tokenEndpoint: meta.tokenEndpoint,
+        clientId,
+        clientSecret,
+        codeVerifier,
+        redirectUri,
+        scope,
+        createdAt: Date.now()
+      });
+
+      res.json({ success: true, authorizeUrl: authUrl.toString(), state });
+    } catch (err) {
+      res.status(400).json({ success: false, message: err.message });
+    }
+  });
+
+  app.get('/api/claude-workspace/mcps/oauth/callback', async (req, res) => {
+    try {
+      prunePendingMcpOAuth();
+      const state = String(req.query?.state || '').trim();
+      const code = String(req.query?.code || '').trim();
+      const oauthErr = String(req.query?.error_description || req.query?.error || '').trim();
+
+      if (oauthErr) {
+        if (state) pendingMcpOAuth.delete(state);
+        return res.status(400).type('html').send(renderOAuthCallbackHtml({ ok: false, error: oauthErr }));
+      }
+      if (!state || !code || !pendingMcpOAuth.has(state)) {
+        return res
+          .status(400)
+          .type('html')
+          .send(renderOAuthCallbackHtml({ ok: false, error: 'La sesión OAuth expiró o no es válida. Intenta conectar de nuevo.' }));
+      }
+
+      const pending = pendingMcpOAuth.get(state);
+      pendingMcpOAuth.delete(state);
+
+      const body = new URLSearchParams({
+        grant_type: 'authorization_code',
+        code,
+        redirect_uri: pending.redirectUri,
+        client_id: pending.clientId,
+        code_verifier: pending.codeVerifier
+      });
+      if (pending.clientSecret) {
+        body.set('client_secret', pending.clientSecret);
+      }
+
+      const tokenRes = await fetchJsonWithTimeout(
+        pending.tokenEndpoint,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
+          body: body.toString()
+        },
+        15000
+      );
+
+      if (!tokenRes.ok || !tokenRes.json?.access_token) {
+        const msg =
+          tokenRes.json?.error_description ||
+          tokenRes.json?.error ||
+          `No se pudo obtener el token de acceso (HTTP ${tokenRes.status}).`;
+        return res.status(400).type('html').send(renderOAuthCallbackHtml({ ok: false, error: msg }));
+      }
+
+      const tokenData = tokenRes.json;
+      const bearerHeader = `Bearer ${tokenData.access_token}`;
+      const oauthData = {
+        tokenEndpoint: pending.tokenEndpoint,
+        clientId: pending.clientId,
+        clientSecret: pending.clientSecret || null,
+        refreshToken: tokenData.refresh_token ? String(tokenData.refresh_token) : null,
+        expiresAt: tokenData.expires_in ? Date.now() + Number(tokenData.expires_in) * 1000 : null,
+        scope: tokenData.scope ? String(tokenData.scope) : pending.scope || null,
+        resource: pending.resource
+      };
+
+      let discovered = [];
+      try {
+        discovered = await discoverMcpTools(pending.url, bearerHeader);
+      } catch (syncErr) {
+        console.warn('[ClaudeWorkspace MCP OAuth] Aviso descubriendo tools:', syncErr.message);
+      }
+
+      const authEnc = deps.encryptSecret(bearerHeader);
+      const oauthEnc = deps.encryptSecret(JSON.stringify(oauthData));
+
+      let targetId = pending.mcpId;
+      if (!targetId) {
+        const [existing] = await pool.query(
+          'SELECT id FROM claude_workspace_mcps WHERE user_id = ? AND url = ? LIMIT 1',
+          [pending.userId, pending.url]
+        );
+        if (existing && existing.length > 0) targetId = existing[0].id;
+      }
+
+      if (targetId) {
+        await pool.query(
+          `UPDATE claude_workspace_mcps
+           SET name = ?, auth_header_enc = ?, oauth_data_enc = ?, tools_cache = ?, enabled = 1, last_synced_at = NOW()
+           WHERE id = ? AND user_id = ?`,
+          [pending.name, authEnc, oauthEnc, JSON.stringify(discovered), targetId, pending.userId]
+        );
+      } else {
+        const newId = `mcp_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
+        await pool.query(
+          `INSERT INTO claude_workspace_mcps (id, user_id, name, url, auth_header_enc, oauth_data_enc, tools_cache, enabled, last_synced_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 1, NOW())`,
+          [newId, pending.userId, pending.name, pending.url, authEnc, oauthEnc, JSON.stringify(discovered)]
+        );
+      }
+
+      return res
+        .status(200)
+        .type('html')
+        .send(renderOAuthCallbackHtml({ ok: true, name: pending.name, toolCount: discovered.length }));
+    } catch (err) {
+      return res
+        .status(500)
+        .type('html')
+        .send(renderOAuthCallbackHtml({ ok: false, error: err.message || 'Error inesperado en OAuth MCP.' }));
     }
   });
 
