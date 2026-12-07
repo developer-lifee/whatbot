@@ -57,6 +57,8 @@ const CLAUDE_MODELS = [
 const MODEL_MAP = new Map(CLAUDE_MODELS.map((m) => [m.id, m]));
 const DEFAULT_CLAUDE_MODEL = 'claude-sonnet-5-5';
 const USD_TO_COP = 4200;
+const DEFAULT_MONTHLY_CREDIT_COP = 70000;
+const DEFAULT_MONTHLY_BUDGET_USD = Number((DEFAULT_MONTHLY_CREDIT_COP / USD_TO_COP).toFixed(2));
 const AVG_TURN_INPUT_TOKENS = 2000;
 const AVG_TURN_OUTPUT_TOKENS = 600;
 
@@ -66,8 +68,16 @@ function resolveUserMonthlyBudgetUsd(user) {
     return Number(explicitUsd.toFixed(2));
   }
   const priceCop = Number(user?.monthly_price || 0);
-  const effectiveCop = priceCop > 0 ? priceCop : 60000;
-  return Number((effectiveCop / USD_TO_COP).toFixed(2));
+  if (priceCop <= 60000) {
+    return DEFAULT_MONTHLY_BUDGET_USD;
+  }
+  return Number((priceCop / USD_TO_COP).toFixed(2));
+}
+
+function resolveMonthlyBudgetCop(monthlyBudgetUsd) {
+  return monthlyBudgetUsd === DEFAULT_MONTHLY_BUDGET_USD
+    ? DEFAULT_MONTHLY_CREDIT_COP
+    : Math.round(monthlyBudgetUsd * USD_TO_COP);
 }
 
 function buildModelEstimates(remainingUsd, fullBudgetUsd, allowedModelIds = null) {
@@ -448,9 +458,9 @@ async function getUserQuotaSnapshot(user) {
   const dailyLimit = Number(user.daily_message_limit || 300);
   const monthlyBudget = Number(user.monthly_token_budget || 2000000);
   const monthlyBudgetUsd = resolveUserMonthlyBudgetUsd(user);
-  const monthlyBudgetCop = Math.round(monthlyBudgetUsd * USD_TO_COP);
+  const monthlyBudgetCop = resolveMonthlyBudgetCop(monthlyBudgetUsd);
   const remainingBudgetUsd = Math.max(0, Number((monthlyBudgetUsd - costMonthUsd).toFixed(4)));
-  const remainingBudgetCop = Math.max(0, Math.round(remainingBudgetUsd * USD_TO_COP));
+  const remainingBudgetCop = Math.min(monthlyBudgetCop, Math.max(0, Math.round(remainingBudgetUsd * USD_TO_COP)));
   const budgetUsedPct = monthlyBudgetUsd > 0
     ? Math.min(100, Math.round((costMonthUsd / monthlyBudgetUsd) * 1000) / 10)
     : 0;
@@ -702,6 +712,7 @@ function registerClaudeWorkspaceRoutes(app) {
       const formatted = (users || []).map((u) => {
         const costUsd = Number(u.cost_month_usd || 0);
         const monthlyBudgetUsd = resolveUserMonthlyBudgetUsd(u);
+        const monthlyBudgetCop = resolveMonthlyBudgetCop(monthlyBudgetUsd);
         const remainingBudgetUsd = Math.max(0, Number((monthlyBudgetUsd - costUsd).toFixed(4)));
         const budgetUsedPct = monthlyBudgetUsd > 0
           ? Math.min(100, Math.round((costUsd / monthlyBudgetUsd) * 1000) / 10)
@@ -714,9 +725,9 @@ function registerClaudeWorkspaceRoutes(app) {
           cost_month_usd: Number(costUsd.toFixed(4)),
           cost_month_cop: Math.round(costUsd * USD_TO_COP),
           monthly_budget_usd: monthlyBudgetUsd,
-          monthly_budget_cop: Math.round(monthlyBudgetUsd * USD_TO_COP),
+          monthly_budget_cop: monthlyBudgetCop,
           remaining_budget_usd: remainingBudgetUsd,
-          remaining_budget_cop: Math.max(0, Math.round(remainingBudgetUsd * USD_TO_COP)),
+          remaining_budget_cop: Math.min(monthlyBudgetCop, Math.max(0, Math.round(remainingBudgetUsd * USD_TO_COP))),
           budget_used_pct: budgetUsedPct,
           active_sessions: Number(u.active_sessions || 0)
         };
@@ -789,7 +800,9 @@ function registerClaudeWorkspaceRoutes(app) {
       const parsedBudgetUsd = Number(monthlyBudgetUsd);
       const resolvedBudgetUsd = Number.isFinite(parsedBudgetUsd) && parsedBudgetUsd > 0
         ? Number(parsedBudgetUsd.toFixed(2))
-        : Number(((safeMonthlyPrice > 0 ? safeMonthlyPrice : 60000) / USD_TO_COP).toFixed(2));
+        : (safeMonthlyPrice <= 60000
+          ? DEFAULT_MONTHLY_BUDGET_USD
+          : Number((safeMonthlyPrice / USD_TO_COP).toFixed(2)));
 
       const [ins] = await pool.query(
         `INSERT INTO claude_workspace_users
