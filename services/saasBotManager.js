@@ -3656,7 +3656,7 @@ function formatBotBillingMessage(tenant, daysLeft) {
 
   const isFounderTenant = Number(tenant.id) === 1;
   const referralBlock = isFounderTenant
-    ? (daysLeft === 2
+    ? (daysLeft === 0
       ? `\n\nℹ️ *Info adicional (por si renuevas o subes de plan):*\n` +
         `• 🌟 *Tarifa Cliente Fundador:* Si continúas con tu plan actual, conservas tu valor preferencial de *$${totalMonthly.toLocaleString('es-CO')} COP/mes* (los planes nuevos para negocios ya inician en $60.000 COP/mes).\n` +
         `• 🚀 *¿Pensando en subir de plan?* Si este mes quieres ampliar capacidad o activar más módulos, avísanos por aquí y te lo ajustamos con beneficio preferencial de cliente fundador.\n` +
@@ -3726,8 +3726,10 @@ async function runSaasBillingCheck(waClient = null) {
       console.log(`[SaaS Billing] ⏸️ Bot SaaS #${t.id} (${t.business_name}) pausado por mora (${Math.abs(daysLeft)} días vencido).`);
     }
 
-    // Enviar aviso automático cuando falten exactamente 2 días o el día de corte (0)
-    if ((daysLeft === 2 || daysLeft === 0) && waClient && typeof waClient.sendMessage === 'function') {
+    // Enviar aviso automático cuando falten exactamente 2 días o el día de corte (0);
+    // para Johann (tenant #1) enviar todo consolidado únicamente el día de corte (daysLeft === 0, 27 de dic).
+    const shouldRemindToday = Number(t.id) === 1 ? daysLeft === 0 : (daysLeft === 2 || daysLeft === 0);
+    if (shouldRemindToday && waClient && typeof waClient.sendMessage === 'function') {
       const lastSent = saasBillingLastReminderDate.get(t.id);
       if (lastSent === bogotaTodayStr) continue;
       const rawPhone = String(t.wa_phone || '').replace(/\D/g, '');
