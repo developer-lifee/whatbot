@@ -211,31 +211,72 @@ const MODELS = [
   "gemini-flash-latest"        // Alias dinámico oficial Flash
 ];
 
+// Estados de Circuit Breaker y Auto-Recovery para DeepSeek
+let isDeepSeekDisabled = false;
+let deepSeekDisableUntil = 0;
+
 /**
- * Fallback a OpenAI si Gemini falla por completo.
+ * Extrae y valida partes image_url para APIs compatibles con OpenAI/DeepSeek Vision.
+ * Rechaza explícitamente medios no visuales (audio/*, application/pdf, video/*).
+ */
+function extractImageUrlsForOpenAICompat(mediaData) {
+  const result = { imageParts: [], hasUnsupportedMedia: false, unsupportedMime: null };
+  if (!mediaData) return result;
+
+  const mediaArray = Array.isArray(mediaData) ? mediaData : [mediaData];
+  for (const m of mediaArray) {
+    if (!m) continue;
+    const directUrl = (typeof m.url === 'string' && m.url.trim())
+      ? m.url.trim()
+      : (typeof m.imageUrl === 'string' && m.imageUrl.trim() ? m.imageUrl.trim() : '');
+    if (directUrl && (/^https?:\/\//i.test(directUrl) || /^data:image\//i.test(directUrl))) {
+      result.imageParts.push({
+        type: "image_url",
+        image_url: { url: directUrl }
+      });
+      continue;
+    }
+
+    if (m.data && m.mimeType) {
+      const cleanMime = String(m.mimeType).split(';')[0].trim().toLowerCase();
+      if (!cleanMime.startsWith('image/')) {
+        result.hasUnsupportedMedia = true;
+        result.unsupportedMime = cleanMime;
+        continue;
+      }
+      const cleanData = String(m.data).replace(/^data:[^;]+;base64,/i, '').trim();
+      if (cleanData) {
+        result.imageParts.push({
+          type: "image_url",
+          image_url: {
+            url: `data:${cleanMime};base64,${cleanData}`
+          }
+        });
+      }
+    }
+  }
+  return result;
+}
+
+/**
+ * Fallback a OpenAI si Gemini y DeepSeek fallan por completo.
  */
 async function callOpenAIFallback(prompt, systemInstruction, isJson, mediaData) {
   const apiKey = process.env.OPENAI_API_KEY;
   if (!apiKey) throw new Error("No OpenAI API Key available for fallback");
 
+  const { imageParts, hasUnsupportedMedia, unsupportedMime } = extractImageUrlsForOpenAICompat(mediaData);
+  if (hasUnsupportedMedia) {
+    throw new Error(`OpenAI Vision fallback solo soporta imágenes, no ${unsupportedMime}`);
+  }
+
   const messages = [
     { role: "system", content: systemInstruction }
   ];
 
-  const userContent = [{ type: "text", text: prompt }];
-  if (mediaData) {
-    const mediaArray = Array.isArray(mediaData) ? mediaData : [mediaData];
-    mediaArray.forEach(m => {
-      if (m.data && m.mimeType) {
-        userContent.push({
-          type: "image_url",
-          image_url: {
-            url: `data:${m.mimeType};base64,${m.data}`
-          }
-        });
-      }
-    });
-  }
+  const userContent = imageParts.length > 0
+    ? [{ type: "text", text: prompt }, ...imageParts]
+    : prompt;
   messages.push({ role: "user", content: userContent });
 
   const payload = {
@@ -266,45 +307,51 @@ async function callOpenAIFallback(prompt, systemInstruction, isJson, mediaData) 
 }
 
 /**
- * Fallback a DeepSeek si Gemini falla por completo.
+ * Fallback a DeepSeek (deepseek-flash con image_url para imágenes; deepseek-chat para texto) si Gemini falla.
  */
 async function callDeepSeekFallback(prompt, systemInstruction, isJson, mediaData) {
   const apiKey = process.env.DEEPSEEK_API_KEY;
   if (!apiKey) throw new Error("No DeepSeek API Key available for fallback");
 
-  // DeepSeek-V4.1-Flash (deepseek-flash) soporta multimodal nativo (texto e imágenes en base64)
-  const isMultimodal = Boolean(mediaData && (Array.isArray(mediaData) ? mediaData.length > 0 : mediaData.data));
-  let userContent;
+  if (isDeepSeekDisabled && Date.now() < deepSeekDisableUntil) {
+    throw new Error("DeepSeek Circuit Breaker activo temporalmente (saldo insuficiente / 402)");
+  }
 
-  if (isMultimodal) {
-    const mediaArray = Array.isArray(mediaData) ? mediaData : [mediaData];
-    userContent = [{ type: "text", text: prompt }];
-    mediaArray.forEach(m => {
-      if (m && m.data && m.mimeType) {
-        userContent.push({
-          type: "image_url",
-          image_url: { url: `data:${m.mimeType};base64,${m.data}` }
-        });
-      }
-    });
-  } else {
-    userContent = prompt;
+  const { imageParts, hasUnsupportedMedia, unsupportedMime } = extractImageUrlsForOpenAICompat(mediaData);
+  if (hasUnsupportedMedia) {
+    throw new Error(`DeepSeek Vision (deepseek-flash) solo soporta imágenes (image_url), no ${unsupportedMime}`);
+  }
+
+  const isMultimodal = imageParts.length > 0;
+  const userContent = isMultimodal
+    ? [{ type: "text", text: prompt }, ...imageParts]
+    : prompt;
+
+  let finalSystemInstruction = String(systemInstruction || "");
+  if (isJson && !finalSystemInstruction.toLowerCase().includes("json") && !String(prompt || "").toLowerCase().includes("json")) {
+    finalSystemInstruction += "\nResponde estrictamente en formato JSON válido.";
   }
 
   const messages = [
-    { role: "system", content: systemInstruction },
+    { role: "system", content: finalSystemInstruction },
     { role: "user", content: userContent }
   ];
 
+  const model = isMultimodal
+    ? (process.env.DEEPSEEK_VISION_MODEL || "deepseek-flash")
+    : (process.env.DEEPSEEK_MODEL || "deepseek-chat");
+
   const payload = {
-    model: "deepseek-flash",
-    messages: messages
+    model,
+    messages,
+    temperature: 0.1
   };
   if (isJson) {
     payload.response_format = { type: "json_object" };
   }
 
-  const response = await fetch("https://api.deepseek.com/chat/completions", {
+  const API_URL = `${DEEPSEEK_API_BASE.replace(/\/$/, '')}/chat/completions`;
+  const response = await fetch(API_URL, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -316,17 +363,43 @@ async function callDeepSeekFallback(prompt, systemInstruction, isJson, mediaData
 
   if (!response.ok) {
     const errText = await response.text();
+    if (response.status === 402 || errText.includes("Insufficient Balance")) {
+      isDeepSeekDisabled = true;
+      deepSeekDisableUntil = Date.now() + 10 * 60 * 1000;
+      console.warn("🚫 [DeepSeek Vision Circuit] Saldo insuficiente (402). Activando failover temporal 10m.");
+      const nowMs = Date.now();
+      if (!global.__lastDeepSeek402AlertAt || (nowMs - global.__lastDeepSeek402AlertAt) > 4 * 60 * 60 * 1000) {
+        global.__lastDeepSeek402AlertAt = nowMs;
+        if (global.client && typeof global.client.sendMessage === 'function') {
+          const alertMsg = `🚨 *ALERTA DE SALDO DEEPSEEK (402)*\n\nLa cuenta de DeepSeek se quedó sin saldo (*Insufficient Balance*). El bot activó el failover temporal a Gemini, pero si Gemini llega a cuota (429) las respuestas pueden fallar.\n\n💳 Por favor recarga saldo en https://platform.deepseek.com (el bot retomará DeepSeek automáticamente).`;
+          global.client.sendMessage('120363427163636523@g.us', alertMsg, { sendSeen: false }).catch(() => {});
+        }
+      }
+    }
     throw new Error(`DeepSeek Fallback Error: ${response.status} - ${errText}`);
   }
 
+  isDeepSeekDisabled = false;
   const data = await response.json();
-  return data.choices?.[0]?.message?.content || "";
+  const content = data.choices?.[0]?.message?.content || "";
+  if (isMultimodal) {
+    console.log(`[DeepSeek Vision Fallback] ✅ Respuesta generada con ${model} (${imageParts.length} imagen(es) via image_url)`);
+  }
+  return content;
 }
 
 /**
- * Orquestador de fallbacks de visión y texto.
+ * Orquestador de fallbacks de visión y texto (prioriza DeepSeek image_url primero, OpenAI después).
  */
 async function callFallbackVisionOrText(prompt, systemInstruction, isJson, mediaData) {
+  if (process.env.DEEPSEEK_API_KEY) {
+    try {
+      console.log("[Fallback] Intentando con DeepSeek (deepseek-flash image_url / chat)...");
+      return await callDeepSeekFallback(prompt, systemInstruction, isJson, mediaData);
+    } catch (err) {
+      console.error("[Fallback] Error en DeepSeek Fallback:", err.message);
+    }
+  }
   if (process.env.OPENAI_API_KEY) {
     try {
       console.log("[Fallback] Intentando con OpenAI (gpt-4o-mini)...");
@@ -335,15 +408,7 @@ async function callFallbackVisionOrText(prompt, systemInstruction, isJson, media
       console.error("[Fallback] Error en OpenAI Fallback:", err.message);
     }
   }
-  if (process.env.DEEPSEEK_API_KEY) {
-    try {
-      console.log("[Fallback] Intentando con DeepSeek...");
-      return await callDeepSeekFallback(prompt, systemInstruction, isJson, mediaData);
-    } catch (err) {
-      console.error("[Fallback] Error en DeepSeek Fallback:", err.message);
-    }
-  }
-  throw new Error("Todos los proveedores de IA de respaldo (OpenAI, DeepSeek) fallaron o no están configurados.");
+  throw new Error("Todos los proveedores de IA de respaldo (DeepSeek, OpenAI) fallaron o no están configurados.");
 }
 
 /**
@@ -705,10 +770,6 @@ async function callGemini(prompt, systemInstruction = "Eres un asistente de sopo
     throw lastError || fallbackErr;
   }
 }
-
-// Estados de Circuit Breaker y Auto-Recovery para DeepSeek
-let isDeepSeekDisabled = false;
-let deepSeekDisableUntil = 0;
 
 async function executeDirectDeepSeek(prompt, systemInstruction, isJson) {
   if (!DEEPSEEK_API_KEY) {
@@ -2696,6 +2757,8 @@ module.exports = {
   callGemini,
   describeImageWithGemini,
   callDeepSeek,
+  callDeepSeekVision: callDeepSeekFallback,
+  extractImageUrlsForOpenAICompat,
   transcribeAudioWithGemini,
   transcribeAudioWithAgyCli,
   analyzeRenewalModification,
