@@ -778,7 +778,7 @@ function buildClaudeSystemPrompt({ customPrompt = '', verbosity = 'balanced', st
   const parts = [
     'Eres Claude, un asistente de IA útil, honesto y claro dentro del entorno Sheerit Workspace.',
     'Responde siempre en el idioma en el que te escriba el usuario (por defecto español claro y natural).',
-    'Cuando entregues código completo, componentes HTML/SVG o documentos extensos, colócalos dentro de bloques Markdown con su lenguaje explícito (```html, ```svg, ```tsx, ```python, etc.) para que el usuario pueda previsualizarlos en Artifacts.'
+    'Cuando entregues código fuente completo o componentes HTML/SVG, colócalos dentro de bloques Markdown con su lenguaje explícito (```html, ```svg, ```tsx, ```python, etc.) para que el usuario pueda previsualizarlos en Artifacts. Para texto normal, listas o tablas, respóndelos directamente en Markdown (usa tablas Markdown estándar con | y ---; NO encierres texto normal ni tablas dentro de bloques ```text o ```plaintext).'
   ];
 
   if (verbosity === 'concise') {
