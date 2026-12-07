@@ -39,6 +39,58 @@
     ]
   },
   {
+    "id": 25,
+    "name": "Reels y Videos IA",
+    "image": "/plataform/reels_ia.svg",
+    "price": 10000,
+    "characteristics": [
+      "Reel personalizado de pareja, aniversario o regalo (15-25s)",
+      "Con tus fotos, dedicatoria o música lista para WhatsApp y Reels",
+      "Pago único por Nequi / PSE • Entrega digital por WhatsApp"
+    ],
+    "plans": [
+      {
+        "id": 2501,
+        "name": "Reel de Pareja / Regalo (Pago Único)",
+        "price": 10000,
+        "isPersonalEmail": false,
+        "characteristics": [
+          "Reel vertical 9:16 (15-25 seg) para pareja, aniversario o cumpleaños",
+          "Personalizado con tus fotos, frases y música/canción favorita",
+          "Listo en HD para estados de WhatsApp, Instagram Reels o TikTok",
+          "Pago único (sin suscripción) • Entrega rápida por WhatsApp"
+        ],
+        "detalles": "Video corto estilo Reel (15-25s) personalizado con tus fotos, música e historia para sorprender a tu pareja o regalar en una fecha especial. Pago único por Nequi, Bre-V o PSE."
+      },
+      {
+        "id": 2502,
+        "name": "Canción + Video Personalizado (Pago Único)",
+        "price": 35000,
+        "isPersonalEmail": false,
+        "characteristics": [
+          "Canción 100% original con la letra de tu historia de pareja o regalo",
+          "Video animado/cinemático sincronizado al ritmo de la canción",
+          "Entrega en video MP4 HD + audio MP3 directo por WhatsApp",
+          "Pago único • Ideal para aniversarios, pedidas y cumpleaños"
+        ],
+        "detalles": "Creamos una canción original con tu historia y un video a medida sincronizado. Entrega digital por WhatsApp."
+      },
+      {
+        "id": 2503,
+        "name": "Videoclip Toon 2D / Artistas (Pago Único)",
+        "price": 95000,
+        "isPersonalEmail": false,
+        "characteristics": [
+          "Videoclip completo estilo Toon 2D / Diorama sincronizado a tu tema",
+          "Escenas originales con consistencia de personaje y cortes al beat",
+          "Entrega Master 1080p + 1 clip vertical 9:16 para TikTok/Reels",
+          "Pago único • Ideal para artistas independientes y lanzamientos"
+        ],
+        "detalles": "Producción de videoclip animado 2D/Diorama para músicos independientes y lanzamientos."
+      }
+    ]
+  },
+  {
     "id": 1,
     "name": "Netflix",
     "image": "/plataform/netflix.webp",

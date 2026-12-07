@@ -661,6 +661,154 @@ app.post('/api/public/track-click', async (req, res) => {
     }
 });
 
+// --- VIDEO EXAMPLES A/B TRACKING & CONVERSION ENDPOINTS ---
+
+let videoExampleTableReady = false;
+async function ensureVideoExampleEventsTable(dbPool) {
+    if (videoExampleTableReady) return;
+    await dbPool.query(`
+        CREATE TABLE IF NOT EXISTS video_example_events (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            example_id VARCHAR(64) NOT NULL,
+            example_title VARCHAR(120) NOT NULL,
+            event_type VARCHAR(32) NOT NULL,
+            placement VARCHAR(32) NOT NULL DEFAULT 'videos_page',
+            position_index INT DEFAULT 0,
+            session_id VARCHAR(64) NULL,
+            device_type VARCHAR(16) NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            INDEX idx_example_event (example_id, event_type, created_at),
+            INDEX idx_placement (placement, created_at)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+    `);
+    videoExampleTableReady = true;
+}
+
+const ALLOWED_VIDEO_EVENT_TYPES = new Set(['impression', 'play', 'watch_5s', 'cta_whatsapp', 'cta_cart']);
+const ALLOWED_VIDEO_PLACEMENTS = new Set(['home_strip', 'videos_page']);
+
+app.post('/api/public/video-example-event', async (req, res) => {
+    try {
+        await ensureVideoExampleEventsTable(pool);
+        const {
+            exampleId,
+            exampleTitle,
+            eventType,
+            placement = 'videos_page',
+            positionIndex = 0,
+            sessionId = null,
+            deviceType = null
+        } = req.body || {};
+
+        const cleanId = String(exampleId || '').trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+        if (!cleanId) {
+            return res.status(400).json({ success: false, error: 'Invalid exampleId' });
+        }
+
+        const cleanEvent = String(eventType || '').trim();
+        if (!ALLOWED_VIDEO_EVENT_TYPES.has(cleanEvent)) {
+            return res.status(400).json({ success: false, error: 'Invalid eventType' });
+        }
+
+        const cleanPlacement = String(placement || 'videos_page').trim();
+        if (!ALLOWED_VIDEO_PLACEMENTS.has(cleanPlacement)) {
+            return res.status(400).json({ success: false, error: 'Invalid placement' });
+        }
+
+        const cleanTitle = String(exampleTitle || cleanId).trim().slice(0, 120);
+        if (isScannerPayload(cleanTitle)) {
+            return res.status(400).json({ success: false, error: 'Invalid exampleTitle' });
+        }
+
+        const posInt = Number.isFinite(Number(positionIndex))
+            ? Math.max(0, Math.min(20, parseInt(positionIndex, 10)))
+            : 0;
+        const cleanSession = sessionId
+            ? String(sessionId).trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64)
+            : null;
+        const cleanDevice = deviceType && ALLOWED_DEVICES.has(String(deviceType).trim().toLowerCase())
+            ? String(deviceType).trim().toLowerCase()
+            : null;
+
+        await pool.query(
+            `INSERT INTO video_example_events
+             (example_id, example_title, event_type, placement, position_index, session_id, device_type)
+             VALUES (?, ?, ?, ?, ?, ?, ?)`,
+            [cleanId, cleanTitle, cleanEvent, cleanPlacement, posInt, cleanSession, cleanDevice]
+        );
+
+        if (cleanEvent === 'cta_whatsapp' || cleanEvent === 'cta_cart') {
+            const pagePath = cleanPlacement === 'home_strip' ? '/' : '/videos';
+            const selectorLabel = `VideoEjemplo: ${cleanId} (${cleanEvent})`.slice(0, 150);
+            await pool.query(
+                'INSERT INTO page_clicks (page_path, x_pct, y_pct, element_selector, screen_width, screen_height) VALUES (?, ?, ?, ?, NULL, NULL)',
+                [pagePath, 50, 50, selectorLabel]
+            ).catch(() => {});
+        }
+
+        res.json({ success: true });
+    } catch (e) {
+        console.error('Error tracking video example event:', e.message);
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.get('/api/public/video-examples-ranking', async (req, res) => {
+    try {
+        await ensureVideoExampleEventsTable(pool);
+        const [rows] = await pool.query(`
+            SELECT
+                example_id,
+                MAX(example_title) AS example_title,
+                SUM(event_type = 'impression') AS impressions,
+                SUM(event_type = 'play') AS plays,
+                SUM(event_type = 'watch_5s') AS watch_5s,
+                SUM(event_type IN ('cta_whatsapp', 'cta_cart')) AS conversions
+            FROM video_example_events
+            WHERE created_at >= DATE_SUB(NOW(), INTERVAL 30 DAY)
+            GROUP BY example_id
+        `);
+
+        let totalImpressions = 0;
+        const items = (rows || []).map((r) => {
+            const impressions = Number(r.impressions || 0);
+            const plays = Number(r.plays || 0);
+            const watch5s = Number(r.watch_5s || 0);
+            const conversions = Number(r.conversions || 0);
+            totalImpressions += impressions;
+            // Puntuación suavizada (Bayesiana / Thompson-like determinística) para priorizar el mejor conversor
+            const score = (conversions + 1) / (impressions + 12);
+            const conversionRate = impressions > 0 ? Number(((conversions / impressions) * 100).toFixed(2)) : 0;
+            const playRate = impressions > 0 ? Number(((plays / impressions) * 100).toFixed(2)) : 0;
+            return {
+                exampleId: r.example_id,
+                exampleTitle: r.example_title,
+                impressions,
+                plays,
+                watch5s,
+                conversions,
+                playRate,
+                conversionRate,
+                score: Number(score.toFixed(6))
+            };
+        }).sort((a, b) => b.score - a.score || b.conversions - a.conversions || b.plays - a.plays);
+
+        const winnerId = (totalImpressions >= 20 && items.length > 0 && (items[0].conversions > 0 || items[0].plays > 0))
+            ? items[0].exampleId
+            : null;
+
+        res.json({
+            success: true,
+            totalImpressions,
+            winnerId,
+            items
+        });
+    } catch (e) {
+        console.error('Error fetching video examples ranking:', e.message);
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
 // --- BOT DEMO SIMULATOR ENDPOINTS (PUBLIC) ---
 
 app.post('/api/public/bot-demo/transcribe-audio', express.json({ limit: '10mb' }), async (req, res) => {
@@ -1085,6 +1233,98 @@ app.get('/api/admin/purchase-funnel', async (req, res) => {
     } catch (e) {
         console.error('Error fetching purchase funnel:', e.message);
         res.status(500).json({ error: e.message });
+    }
+});
+
+app.get('/api/admin/video-examples-stats', async (req, res) => {
+    try {
+        await ensureVideoExampleEventsTable(pool);
+        const { timeframe } = req.query;
+        const timeFilter = getTimeframeFilter(timeframe, 'created_at');
+
+        const [rows] = await pool.query(`
+            SELECT
+                example_id,
+                MAX(example_title) AS example_title,
+                SUM(event_type = 'impression') AS impressions,
+                SUM(event_type = 'play') AS plays,
+                SUM(event_type = 'watch_5s') AS watch_5s,
+                SUM(event_type = 'cta_whatsapp') AS cta_whatsapp,
+                SUM(event_type = 'cta_cart') AS cta_cart,
+                SUM(event_type IN ('cta_whatsapp', 'cta_cart')) AS total_conversions
+            FROM video_example_events
+            WHERE ${timeFilter}
+            GROUP BY example_id
+            ORDER BY total_conversions DESC, plays DESC, impressions DESC
+        `);
+
+        const [placementRows] = await pool.query(`
+            SELECT
+                placement,
+                example_id,
+                MAX(example_title) AS example_title,
+                SUM(event_type = 'impression') AS impressions,
+                SUM(event_type = 'play') AS plays,
+                SUM(event_type IN ('cta_whatsapp', 'cta_cart')) AS total_conversions
+            FROM video_example_events
+            WHERE ${timeFilter}
+            GROUP BY placement, example_id
+        `);
+
+        const stats = (rows || []).map((r) => {
+            const impressions = Number(r.impressions || 0);
+            const plays = Number(r.plays || 0);
+            const watch5s = Number(r.watch_5s || 0);
+            const ctaWhatsapp = Number(r.cta_whatsapp || 0);
+            const ctaCart = Number(r.cta_cart || 0);
+            const totalConversions = Number(r.total_conversions || 0);
+            return {
+                example_id: r.example_id,
+                example_title: r.example_title,
+                impressions,
+                plays,
+                watch_5s: watch5s,
+                cta_whatsapp: ctaWhatsapp,
+                cta_cart: ctaCart,
+                total_conversions: totalConversions,
+                play_rate_pct: impressions > 0 ? Number(((plays / impressions) * 100).toFixed(1)) : 0,
+                conversion_rate_pct: impressions > 0 ? Number(((totalConversions / impressions) * 100).toFixed(2)) : 0,
+                conv_per_play_pct: plays > 0 ? Number(((totalConversions / plays) * 100).toFixed(1)) : 0
+            };
+        }).sort((a, b) => b.conversion_rate_pct - a.conversion_rate_pct || b.total_conversions - a.total_conversions || b.play_rate_pct - a.play_rate_pct);
+
+        const byPlacement = (placementRows || []).map((r) => {
+            const impressions = Number(r.impressions || 0);
+            const plays = Number(r.plays || 0);
+            const conversions = Number(r.total_conversions || 0);
+            return {
+                placement: r.placement,
+                example_id: r.example_id,
+                example_title: r.example_title,
+                impressions,
+                plays,
+                total_conversions: conversions,
+                conversion_rate_pct: impressions > 0 ? Number(((conversions / impressions) * 100).toFixed(2)) : 0
+            };
+        });
+
+        const winnerCandidate = stats.find((s) => s.total_conversions > 0) || stats.find((s) => s.plays > 0) || null;
+
+        res.json({
+            success: true,
+            stats,
+            byPlacement,
+            winner: winnerCandidate ? {
+                example_id: winnerCandidate.example_id,
+                example_title: winnerCandidate.example_title,
+                conversion_rate_pct: winnerCandidate.conversion_rate_pct,
+                play_rate_pct: winnerCandidate.play_rate_pct,
+                total_conversions: winnerCandidate.total_conversions
+            } : null
+        });
+    } catch (e) {
+        console.error('Error fetching video examples stats:', e.message);
+        res.status(500).json({ success: false, error: e.message });
     }
 });
 
