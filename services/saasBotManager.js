@@ -3656,8 +3656,12 @@ function formatBotBillingMessage(tenant, daysLeft) {
 
   const isFounderTenant = Number(tenant.id) === 1;
   const referralBlock = isFounderTenant
-    ? `\n\n🌟 *Beneficio Cliente Fundador:* Aunque los planes nuevos para negocios pasarán a *$60.000 COP/mes*, por ser nuestro primer cliente fundador *te mantenemos congelada tu tarifa de $30.000 COP/mes* mientras tu plan siga activo.\n` +
-      `🎁 *Programa de Referidos:* Por cada tienda o negocio que nos recomiendes y active su plan ($60.000/mes), recibes *50% de descuento ($15.000 COP)* en tu próxima renovación (o como saldo a favor en tu panel).`
+    ? (daysLeft === 2
+      ? `\n\nℹ️ *Info adicional (por si renuevas o subes de plan):*\n` +
+        `• 🌟 *Tarifa Cliente Fundador:* Si continúas con tu plan actual, conservas tu valor preferencial de *$${totalMonthly.toLocaleString('es-CO')} COP/mes* (los planes nuevos para negocios ya inician en $60.000 COP/mes).\n` +
+        `• 🚀 *¿Pensando en subir de plan?* Si este mes quieres ampliar capacidad o activar más módulos, avísanos por aquí y te lo ajustamos con beneficio preferencial de cliente fundador.\n` +
+        `• 🎁 *Referidos:* Por cada negocio que nos recomiendes y active su plan ($60.000+/mes), recibes *$15.000 COP de descuento* (50% sobre el plan base de $30k o saldo a favor si subes de plan) en tu próxima renovación.`
+      : '')
     : `\n\n🎁 *Programa de Referidos:* Por cada tienda o negocio que nos recomiendes y active su bot, recibes un descuento especial en tu próxima renovación.`;
 
   return (
