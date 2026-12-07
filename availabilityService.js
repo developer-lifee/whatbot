@@ -36,7 +36,7 @@ function normalizeStreamingName(name) {
     }
     if (clean.toLowerCase().includes('claude')) {
         const lower = clean.toLowerCase();
-        // 0. Claude Personal / Espacio Privado ($60.000 - $70k en créditos)
+        // 0. Claude Personal / Espacio Privado ($60.000 - $100k en créditos)
         if (/personal|privad|espacio\s*privado|workspace|60\s*k|60\.?000/i.test(lower)) {
             return 'claude_personal';
         }

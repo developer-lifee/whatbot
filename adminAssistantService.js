@@ -62,8 +62,8 @@ function loadAdminDocs(query = '') {
                            (kLower === 'chatgpt' && (qLower.includes('gpt') || qLower.includes('chat') || qLower.includes('openai'))) ||
                            (kLower === 'youtube' && (qLower.includes('yt') || qLower.includes('premium') || qLower.includes('invitacion'))) ||
                            (kLower === 'spotify' && (qLower.includes('musica') || qLower.includes('spoti'))) ||
-                           (kLower === 'claude' && (qLower.includes('anthropic') || qLower.includes('code'))) ||
-                           (kLower === 'gemini' && (qLower.includes('google') || qLower.includes('advanced')));
+                           (kLower === 'claude' && (qLower.includes('anthropic') || qLower.includes('code') || qLower.includes('personal') || qLower.includes('workspace') || qLower.includes('saldo'))) ||
+                           (kLower === 'gemini' && (qLower.includes('google') || qLower.includes('advanced') || qLower.includes('ultra')));
                 });
 
                 // Si no hay coincidencia específica o la consulta es general, incluir los capítulos esenciales de operaciones
@@ -87,6 +87,34 @@ function loadAdminDocs(query = '') {
         }
     }
     return docs;
+}
+
+/**
+ * Consult real-time live catalog (platforms + platform_plans) from MariaDB.
+ */
+async function getLiveCatalogContext() {
+    try {
+        const { getPlatformsFromDb } = require('./platformsDbService');
+        const platforms = await getPlatformsFromDb();
+        if (!Array.isArray(platforms) || platforms.length === 0) {
+            return 'Catálogo vacío en MariaDB (platforms / platform_plans).';
+        }
+        return platforms.map(p => {
+            const basePrice = Number(p.price || 0).toLocaleString('es-CO');
+            const plans = Array.isArray(p.plans) && p.plans.length > 0
+                ? p.plans.map(pl => {
+                    const plPrice = Number(pl.price || 0).toLocaleString('es-CO');
+                    const emailTag = pl.isPersonalEmail ? ' [Correo Propio]' : '';
+                    const detail = pl.detalles ? ` — ${String(pl.detalles).slice(0, 120)}` : '';
+                    return `    • ${pl.name}: $${plPrice} COP${emailTag}${detail}`;
+                }).join('\n')
+                : `    • Plan único/base: $${basePrice} COP`;
+            return `- **${p.name}** (desde $${basePrice} COP):\n${plans}`;
+        }).join('\n');
+    } catch (e) {
+        console.warn('[Admin Assistant] Error consultando catálogo vivo MariaDB:', e.message);
+        return 'No se pudo consultar el catálogo vivo de MariaDB (platforms + platform_plans).';
+    }
 }
 
 /**
@@ -355,7 +383,10 @@ async function getLiveAdminContext({ query = '', agentName = '', agentEmail = ''
     // 6. Horarios & Turnos Históricos (agent_schedules + resolved_tickets_log)
     const scheduleSummary = await getScheduleLookupContext(query, history);
 
-    // 7. Admin Knowledge docs & Semantic RAG Chunks
+    // 7. Catálogo vivo de plataformas y planes (MariaDB: platforms + platform_plans)
+    const catalogSummary = await getLiveCatalogContext();
+
+    // 8. Admin Knowledge docs & Semantic RAG Chunks
     const ragKnowledge = formatChunksForPrompt(query, 4);
     const standardDocs = loadAdminDocs(query).map(d => `[${d.category}] ${d.text}`).join('\n\n');
     const adminDocs = [standardDocs, ragKnowledge].filter(Boolean).join('\n\n---\n\n');
@@ -367,6 +398,7 @@ async function getLiveAdminContext({ query = '', agentName = '', agentEmail = ''
         renewalsSummary,
         emailVaultSummary,
         scheduleSummary,
+        catalogSummary,
         adminDocs
     };
 }
@@ -415,7 +447,7 @@ async function processAdminAssistantQuery({ query, activeTab = 'home', agentName
         };
     }
 
-    const { recentAudit, twoFaSummary, stockOverrides, renewalsSummary, emailVaultSummary, scheduleSummary, adminDocs } = await getLiveAdminContext({ query, agentName, agentEmail, isAuthenticatedTeam, history });
+    const { recentAudit, twoFaSummary, stockOverrides, renewalsSummary, emailVaultSummary, scheduleSummary, catalogSummary, adminDocs } = await getLiveAdminContext({ query, agentName, agentEmail, isAuthenticatedTeam, history });
 
     const safeAdminDocs = String(adminDocs || '').length > 42000
         ? `${String(adminDocs).slice(0, 42000)}\n...[Wiki resumida para CLI]`
@@ -447,6 +479,9 @@ ${emailVaultSummary}
 --- 📅 PLANILLA HISTÓRICA DE HORARIOS, TURNOS Y RESOLUCIONES ---
 ${scheduleSummary}
 
+--- 🏷️ CATÁLOGO VIVO DE PLATAFORMAS Y PLANES (MARIADB: platforms + platform_plans) ---
+${catalogSummary}
+
 --- INFORMACIÓN DE LA SESIÓN ACTUAL ---
 Asesor consultando: ${agentName} (${agentEmail || 'correo no especificado'})
 Sección activa del panel: ${activeTab}
@@ -467,8 +502,9 @@ REGLAS DE RESPUESTA:
 4. Formatea tu respuesta con Markdown enriquecido, emojis elegantes, viñetas claras y negritas.
 5. Siempre sé resolutivo, claro y profesional.
 6. Si un miembro del equipo autenticado pregunta por la contraseña de un correo, clave de aplicación (App Password), servidor IMAP/SMTP o datos de recuperación, responde exactamente con la información registrada en la Bóveda Privada de Correos (recordando brevemente que es información confidencial interna del equipo).
-7. Tienes capacidad real de EJECUCIÓN DIRECTA sobre TODOS los módulos del panel cuando el equipo te lo pide: (a) Contabilidad y Renovaciones maestras (guardar en account_renewals, caja y Excel), (b) Labores/Tareas (crear, asignar a asesores, listar pendientes y completar), (c) Flujo de Caja (registrar ingresos/gastos manuales), (d) Base de Datos de clientes (consultar servicios/claves, cambiar vencimientos, editar campos/contraseñas y cortar servicios dejando casilla virgen), (e) Stock y Disponibilidad en tiempo real, (f) Dispositivos IA de Claude/GPT (consultar sesiones y resetear a 0/3), (g) Bóveda Cifrada de Correos AES-256 (consultar y guardar claves), (h) Recordatorios automáticos de WhatsApp, (i) Campaña Win-Back (estado, pausar, reanudar, ajustar ritmo/plantilla), (j) Bots SaaS /mi-bot (estado de Kromex y resolver tickets), y (k) Envío de WhatsApp a clientes (quejas recientes, cuentas afectadas o números puntuales con vista previa y confirmación obligatoria "sí, enviar").
-8. PROHIBIDO generar imágenes, banners o archivos gráficos (nunca invoques herramientas de generación de imágenes ni devuelvas enlaces file://). Si te piden generar una imagen, indica brevemente que este chat es solo para soporte operativo y análisis de imágenes adjuntas. Cuando el asesor adjunte una o más imágenes (capturas de pantalla, comprobantes, errores), analízalas directamente y responde con precisión.`;
+7. Tienes capacidad real de EJECUCIÓN DIRECTA sobre TODOS los módulos del panel cuando el equipo te lo pide: (a) Contabilidad y Renovaciones maestras (guardar en account_renewals, caja y Excel), (b) Labores/Tareas (crear, asignar a asesores, listar pendientes y completar), (c) Flujo de Caja (registrar ingresos/gastos manuales), (d) Base de Datos de clientes (consultar servicios/claves, cambiar vencimientos, editar campos/contraseñas y cortar servicios dejando casilla virgen), (e) Stock y Disponibilidad en tiempo real, (f) Dispositivos IA de Claude/GPT (consultar sesiones y resetear a 0/3), (g) Bóveda Cifrada de Correos AES-256 (consultar y guardar claves), (h) Recordatorios automáticos de WhatsApp, (i) Campaña Win-Back (estado, pausar, reanudar, ajustar ritmo/plantilla), (j) Bots SaaS /mi-bot (estado de Kromex y resolver tickets), (k) Envío de WhatsApp a clientes (quejas recientes, cuentas afectadas o números puntuales con vista previa y confirmación obligatoria "sí, enviar"), y (l) Claude Personal / Workspace (sheerit.co/claude: consultar usuarios y saldos en claude_workspace_users, crear cuentas, recargar saldo y renovar días).
+8. PROHIBIDO generar imágenes, banners o archivos gráficos (nunca invoques herramientas de generación de imágenes ni devuelvas enlaces file://). Si te piden generar una imagen, indica brevemente que este chat es solo para soporte operativo y análisis de imágenes adjuntas. Cuando el asesor adjunte una o más imágenes (capturas de pantalla, comprobantes, errores), analízalas directamente y responde con precisión.
+9. INSPECCIÓN DE CÓDIGO EN SOLO LECTURA: Si te preguntan por una función nueva, comportamiento reciente del bot/panel, precios nuevos o algo que no aparezca en la Wiki ni en el contexto anterior, PUEDES inspeccionar en modo ESTRICTAMENTE SOLO LECTURA los archivos de /root/whatbot (por ejemplo routes/, services/, platforms.json, index.js, o ejecutar "git log -n 10" para ver cambios recientes). PROHIBIDO modificar archivos, hacer commits o reiniciar servicios/PM2 durante esta inspección.`;
 
     try {
         const { callPanelCliWithFallback } = require('./services/adminAssistantActions');

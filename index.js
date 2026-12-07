@@ -1825,7 +1825,7 @@ async function approveBoldOrder(orderId) {
             const onlyClaudeWorkspace = deliveredSuccess.length > 0 && deliveredSuccess.every(res => res.isClaudeWorkspace);
             const customerName = customerData.firstName || "";
             const profileTip = customerName ? `\n💡 *Importante:* Por favor crea tu perfil usando exactamente el nombre *${customerName}* (como está registrado en nuestro sistema) para poder llevar el control de tu cuenta. 😊` : `\n💡 *Importante:* Por favor crea tu perfil usando tu nombre registrado en nuestro sistema para poder llevar el control de tu cuenta. 😊`;
-            const claudeTip = `\n💡 *Tip:* Ingresa en https://sheerit.co/claude con tu usuario y contraseña. Incluye *$70.000 COP en créditos reales* ($16.67 USD/mes) con *Claude Sonnet 5.5* y *Claude Haiku 5.5* + saldo en tiempo real. Puedes cambiar tu contraseña desde el ícono 🔑.`;
+            const claudeTip = `\n💡 *Tip:* Ingresa en https://sheerit.co/claude con tu usuario y contraseña. Incluye *$100.000 COP en créditos reales* ($23.81 USD/mes) con *Claude Sonnet 5.5* y *Claude Haiku 5.5* + saldo en tiempo real. Puedes cambiar tu contraseña desde el ícono 🔑.`;
 
             if (onlyClaudeWorkspace) {
                 credentialsMsg += claudeTip;

@@ -248,7 +248,23 @@ ACCIONES DISPONIBLES:
     params: { "platform": "opcional (ej. APPLE ONE, NETFLIX, SPOTIFY, GPT — vacío para todas)", "days_overdue_min": número opcional (default 0 para incluir vencidos hoy y días anteriores; usa 3 si piden explícitamente >3 días o corte estricto), "limit": número opcional (default 35) }
 
 17. "create_and_deliver_sale": Crear y asignar una cuenta nueva de streaming a un cliente (tomando un cupo libre del inventario en MariaDB/Excel) y enviarle sus credenciales por WhatsApp (ej. "enviale una de disney a 57 314 3974813 se llama luisa y haz la cuenta", "creale una cuenta de netflix a Juan 3101234567 y enviasela"). Si en el historial pidieron crear/enviar una cuenta y en el mensaje actual dan el número y nombre, usa esta acción. NUNCA uses prepare_whatsapp_dispatch para crear y entregar cuentas nuevas.
-    params: { "phone": "teléfono del cliente (solo dígitos)", "name": "nombre del cliente", "platform": "plataforma (DISNEY, NETFLIX, SPOTIFY, AMAZON, HBO, etc.)", "duration_months": número opcional (default 1), "total": número opcional (default 0), "payment_method": "opcional (default Asistente IA)", "send_whatsapp": boolean opcional (default true) }`;
+    params: { "phone": "teléfono del cliente (solo dígitos)", "name": "nombre del cliente", "platform": "plataforma (DISNEY, NETFLIX, SPOTIFY, AMAZON, HBO, etc.)", "duration_months": número opcional (default 1), "total": número opcional (default 0), "payment_method": "opcional (default Asistente IA)", "send_whatsapp": boolean opcional (default true) }
+
+18. "manage_claude_workspace": Consultar usuarios/saldos, crear usuario nuevo, recargar saldo/presupuesto o renovar/extender días de Claude Personal (sheerit.co/claude, tabla claude_workspace_users en MariaDB). Úsala cuando pregunten por usuarios de Claude Personal/Workspace, su saldo, consumo o vencimiento, o pidan crear, recargar saldo o renovar un usuario de sheerit.co/claude.
+    params: {
+      "subaction": "query | create | recharge | renew",
+      "user_query": "opcional: username, nombre, teléfono o 'all' para listar todos",
+      "username": "opcional para create (si no se da, se autogenera)",
+      "display_name": "nombre del cliente (para create)",
+      "phone": "teléfono del cliente (opcional)",
+      "password": "opcional para create (si no se da, se autogenera)",
+      "plan_name": "opcional (default 'Claude Personal 60K')",
+      "monthly_price": número opcional en COP (default 60000),
+      "days": número opcional de días para create o renew (default 30),
+      "amount_cop": número opcional en COP para recargar saldo (ej. 30000, 70000),
+      "amount_usd": número opcional en USD para recargar saldo (ej. 5, 10),
+      "notes": "opcional"
+    }`;
 
   const prompt = `${recentHistory ? `Historial reciente:\n${recentHistory}\n\n` : ''}Mensaje actual de ${agentName}: "${query}"\n\nDevuelve únicamente el JSON:`;
   return await callPanelCliWithFallback(prompt, systemPrompt, { expectJson: true, timeoutMs: 45000 });
@@ -1154,6 +1170,351 @@ async function handlePendingWhatsappConfirmation(query, { agentName, agentEmail,
   };
 }
 
+async function findClaudeWorkspaceUsers(userQuery, phone) {
+  const rawQuery = String(userQuery || '').trim();
+  const digits = String(phone || rawQuery).replace(/\D/g, '');
+  const last10 = digits.length >= 7 ? digits.slice(-10) : '';
+
+  let whereSql = '';
+  const sqlParams = [];
+  if (rawQuery && !['all', 'todos', 'todas', '*'].includes(rawQuery.toLowerCase())) {
+    const clauses = ['u.username LIKE ?', 'u.display_name LIKE ?'];
+    sqlParams.push(`%${rawQuery}%`, `%${rawQuery}%`);
+    if (last10) {
+      clauses.push("REPLACE(REPLACE(COALESCE(u.phone, ''), ' ', ''), '+', '') LIKE ?");
+      sqlParams.push(`%${last10}`);
+    }
+    whereSql = `WHERE ${clauses.join(' OR ')}`;
+  }
+
+  const [rows] = await pool.query(
+    `SELECT u.*,
+      (
+        SELECT COALESCE(SUM(l.cost_usd), 0)
+        FROM claude_workspace_usage_logs l
+        WHERE l.user_id = u.id
+          AND YEAR(CONVERT_TZ(l.created_at, '+00:00', '-05:00')) = YEAR(CONVERT_TZ(NOW(), '+00:00', '-05:00'))
+          AND MONTH(CONVERT_TZ(l.created_at, '+00:00', '-05:00')) = MONTH(CONVERT_TZ(NOW(), '+00:00', '-05:00'))
+      ) AS cost_month_usd,
+      (
+        SELECT COUNT(*)
+        FROM claude_workspace_usage_logs l
+        WHERE l.user_id = u.id
+          AND DATE(CONVERT_TZ(l.created_at, '+00:00', '-05:00')) = DATE(CONVERT_TZ(NOW(), '+00:00', '-05:00'))
+      ) AS messages_today
+     FROM claude_workspace_users u
+     ${whereSql}
+     ORDER BY (u.status = 'active') DESC, u.id DESC
+     LIMIT 15`,
+    sqlParams
+  );
+  return rows || [];
+}
+
+function computeClaudeBudgetStats(user) {
+  const USD_TO_COP = 4200;
+  const DEFAULT_USD = 23.81;
+  const explicitUsd = Number(user.monthly_budget_usd || 0);
+  const priceCop = Number(user.monthly_price || 0);
+  const budgetUsd = (Number.isFinite(explicitUsd) && explicitUsd > 0)
+    ? Number(explicitUsd.toFixed(2))
+    : (priceCop <= 60000 ? DEFAULT_USD : Number((priceCop / USD_TO_COP).toFixed(2)));
+  const budgetCop = budgetUsd === DEFAULT_USD ? 100000 : Math.round(budgetUsd * USD_TO_COP);
+  const usedUsd = Number(user.cost_month_usd || 0);
+  const remainingUsd = Math.max(0, Number((budgetUsd - usedUsd).toFixed(4)));
+  const remainingCop = Math.min(budgetCop, Math.max(0, Math.round(remainingUsd * USD_TO_COP)));
+  return { budgetUsd, budgetCop, usedUsd, remainingUsd, remainingCop };
+}
+
+async function executeManageClaudeWorkspace(params, ctx) {
+  const { agentName, agentEmail } = ctx;
+  const {
+    ensureClaudeWorkspaceTables,
+    provisionClaudeWorkspaceAccount
+  } = require('../routes/claudeWorkspaceRoutes');
+  const { hashPassword } = require('../authService');
+  const crypto = require('crypto');
+
+  await ensureClaudeWorkspaceTables();
+
+  const subaction = String(params.subaction || 'query').trim().toLowerCase();
+  const userQuery = String(params.user_query || params.username || params.display_name || '').trim();
+  const phone = String(params.phone || '').trim();
+  const todayIso = getBogotaDateIso(0);
+
+  if (subaction === 'query') {
+    const users = await findClaudeWorkspaceUsers(userQuery, phone);
+    if (users.length === 0) {
+      return {
+        executed: true,
+        action: 'manage_claude_workspace',
+        answer: userQuery || phone
+          ? `🔍 No encontré usuarios en **Claude Personal (sheerit.co/claude)** que coincidan con "${userQuery || phone}".`
+          : '📭 No hay usuarios registrados aún en **Claude Personal (sheerit.co/claude)**.',
+        buttons: [{ label: '🤖 Ir a Claude Workspace', tab: 'claude-workspace' }]
+      };
+    }
+
+    const lines = users.map(u => {
+      const stats = computeClaudeBudgetStats(u);
+      const expStr = u.expires_at ? new Date(u.expires_at).toLocaleDateString('es-CO', { timeZone: 'America/Bogota' }) : 'Sin vencimiento';
+      const statusIcon = u.status === 'active' ? '🟢' : (u.status === 'suspended' ? '🟡' : '🔴');
+      return `${statusIcon} **${u.display_name}** (\`${u.username}\`) — ${u.status.toUpperCase()}\n` +
+        `   • Tel: ${u.phone || 'N/A'} | Plan: ${u.plan_name} | Vence: **${expStr}**\n` +
+        `   • Saldo mes: **$${stats.remainingCop.toLocaleString('es-CO')} COP** ($${stats.remainingUsd.toFixed(2)} / $${stats.budgetUsd.toFixed(2)} USD) | Hoy: ${Number(u.messages_today || 0)} msgs | CLI: ${Number(u.cli_enabled ?? 1) ? 'Activo' : 'Off'}`;
+    });
+
+    return {
+      executed: true,
+      action: 'manage_claude_workspace',
+      answer: `🤖 **Usuarios de Claude Personal (sheerit.co/claude)** (${users.length} encontrados):\n\n${lines.join('\n\n')}`,
+      buttons: [{ label: '🤖 Abrir Claude Workspace', tab: 'claude-workspace' }]
+    };
+  }
+
+  if (subaction === 'create') {
+    const displayName = String(params.display_name || params.username || '').trim();
+    const customUsername = String(params.username || '').trim().toLowerCase().replace(/\s+/g, '');
+    const customPassword = String(params.password || '').trim();
+    const days = Math.max(1, Math.min(3650, parseInt(params.days, 10) || 30));
+    const monthlyPrice = Math.max(0, parseInt(params.monthly_price, 10) || 60000);
+    const planName = String(params.plan_name || 'Claude Personal 60K').trim().slice(0, 80);
+    const notes = String(params.notes || '').trim();
+
+    if (!displayName && !phone) {
+      return {
+        executed: false,
+        answer: '⚠️ Para crear un usuario en **Claude Personal (sheerit.co/claude)** necesito al menos el **nombre** del cliente (y opcionalmente su teléfono, usuario o contraseña).',
+        buttons: [{ label: '🤖 Ir a Claude Workspace', tab: 'claude-workspace' }]
+      };
+    }
+
+    if (customUsername || customPassword || days !== 30) {
+      const finalUsername = customUsername || (displayName.toLowerCase().replace(/[^a-z0-9]+/g, '.').replace(/^\.+|\.+$/g, '').slice(0, 40) || `claude.${Date.now().toString().slice(-4)}`);
+      const [dup] = await pool.query('SELECT id FROM claude_workspace_users WHERE username = ? LIMIT 1', [finalUsername]);
+      if (dup && dup.length > 0) {
+        return {
+          executed: false,
+          answer: `⚠️ Ya existe un usuario en **Claude Personal** con el username \`${finalUsername}\`. Si deseas renovarlo o recargarle saldo, indícamelo.`,
+          buttons: [{ label: '🤖 Ver Claude Workspace', tab: 'claude-workspace' }]
+        };
+      }
+
+      const plainPassword = customPassword.length >= 6
+        ? customPassword
+        : crypto.randomBytes(6).toString('base64').replace(/[^a-zA-Z0-9]/g, '').slice(0, 10) + 'A1!';
+      const passwordHash = await hashPassword(plainPassword);
+      const expiresAt = new Date(Date.now() + days * 86400000);
+      const budgetUsd = monthlyPrice <= 60000 ? 23.81 : Number((monthlyPrice / 4200).toFixed(2));
+      const cleanPhone = normalizeWaPhone(phone) || (phone ? phone.slice(0, 32) : null);
+
+      const [ins] = await pool.query(
+        `INSERT INTO claude_workspace_users
+         (username, display_name, phone, password_hash, plan_name, monthly_price, status, expires_at,
+          daily_message_limit, monthly_token_budget, monthly_budget_usd, allowed_models, max_concurrent_sessions, cli_enabled, notes, created_by)
+         VALUES (?, ?, ?, ?, ?, ?, 'active', ?, 300, 2000000, ?, ?, 2, 1, ?, ?)`,
+        [
+          finalUsername,
+          (displayName || finalUsername).slice(0, 120),
+          cleanPhone,
+          passwordHash,
+          planName,
+          monthlyPrice,
+          expiresAt,
+          budgetUsd,
+          JSON.stringify(['claude-sonnet-5-5', 'claude-haiku-5-5']),
+          notes ? notes.slice(0, 1000) : `Creado por Asistente IA (${agentName}) ${todayIso}`,
+          (agentEmail || agentName || 'Admin').slice(0, 120)
+        ]
+      );
+
+      logAdminAction({
+        agentEmail,
+        agentName,
+        action: 'AI_ASSISTANT_CLAUDE_CREATE',
+        target: finalUsername,
+        details: { userId: ins.insertId, phone: cleanPhone, days, monthlyPrice, budgetUsd }
+      });
+
+      return {
+        executed: true,
+        action: 'manage_claude_workspace',
+        answer: `✅ **Usuario creado en Claude Personal (sheerit.co/claude)**\n\n` +
+          `• **Cliente:** ${displayName || finalUsername}\n` +
+          `• **URL:** https://sheerit.co/claude\n` +
+          `• **Usuario:** \`${finalUsername}\`\n` +
+          `• **Contraseña:** \`${plainPassword}\`\n` +
+          `• **Plan:** ${planName} ($${monthlyPrice.toLocaleString('es-CO')} COP)\n` +
+          `• **Presupuesto mensual:** $${budgetUsd.toFixed(2)} USD\n` +
+          `• **Vencimiento:** ${expiresAt.toISOString().slice(0, 10)} (${days} días)`,
+        buttons: [{ label: '🤖 Abrir Claude Workspace', tab: 'claude-workspace' }]
+      };
+    }
+
+    const provisioned = await provisionClaudeWorkspaceAccount({
+      phone: normalizeWaPhone(phone) || phone,
+      displayName: displayName || 'Cliente Sheerit',
+      months: 1,
+      monthlyPrice,
+      paymentMethod: `Asistente IA (${agentName})`,
+      notes: notes || `Creado desde Asistente IA por ${agentName}`,
+      createdBy: agentEmail || agentName
+    });
+
+    logAdminAction({
+      agentEmail,
+      agentName,
+      action: provisioned.isRenewal ? 'AI_ASSISTANT_CLAUDE_RENEW' : 'AI_ASSISTANT_CLAUDE_CREATE',
+      target: provisioned.username,
+      details: { userId: provisioned.userId, phone, monthlyPrice }
+    });
+
+    return {
+      executed: true,
+      action: 'manage_claude_workspace',
+      answer: provisioned.isRenewal
+        ? `✅ **Usuario existente renovado automáticamente en Claude Personal**\n\n` +
+          `• **Cliente:** ${provisioned.displayName} (\`${provisioned.username}\`)\n` +
+          `• **URL:** ${provisioned.url}\n` +
+          `• **Nuevo vencimiento:** ${provisioned.expiresIso}\n` +
+          `• **Presupuesto mensual:** $${Number(provisioned.monthlyBudgetUsd || 23.81).toFixed(2)} USD`
+        : `✅ **Usuario creado en Claude Personal (sheerit.co/claude)**\n\n` +
+          `• **Cliente:** ${provisioned.displayName}\n` +
+          `• **URL:** ${provisioned.url}\n` +
+          `• **Usuario:** \`${provisioned.username}\`\n` +
+          `• **Contraseña:** \`${provisioned.password}\`\n` +
+          `• **Presupuesto mensual:** $${Number(provisioned.monthlyBudgetUsd || 23.81).toFixed(2)} USD ($100.000 COP)\n` +
+          `• **Vencimiento:** ${provisioned.expiresIso}`,
+      buttons: [{ label: '🤖 Abrir Claude Workspace', tab: 'claude-workspace' }]
+    };
+  }
+
+  if (subaction === 'recharge' || subaction === 'renew') {
+    if (!userQuery && !phone) {
+      return {
+        executed: false,
+        answer: `⚠️ Indícame el **usuario, nombre o teléfono** del cliente en **Claude Personal** para ${subaction === 'recharge' ? 'recargarle saldo' : 'renovar su suscripción'}.`,
+        buttons: [{ label: '🤖 Ir a Claude Workspace', tab: 'claude-workspace' }]
+      };
+    }
+
+    const matches = await findClaudeWorkspaceUsers(userQuery, phone);
+    if (matches.length === 0) {
+      return {
+        executed: false,
+        answer: `⚠️ No encontré ningún usuario en **Claude Personal** que coincida con "${userQuery || phone}".`,
+        buttons: [{ label: '🤖 Ver Claude Workspace', tab: 'claude-workspace' }]
+      };
+    }
+    if (matches.length > 1) {
+      const list = matches.slice(0, 6).map(m => `• \`${m.username}\` — ${m.display_name} (${m.phone || 'sin tel'})`).join('\n');
+      return {
+        executed: false,
+        answer: `🔎 Encontré varios usuarios que coinciden con "${userQuery || phone}". Dime el **username exacto**:\n\n${list}`,
+        buttons: [{ label: '🤖 Ver Claude Workspace', tab: 'claude-workspace' }]
+      };
+    }
+
+    const target = matches[0];
+    const stats = computeClaudeBudgetStats(target);
+
+    if (subaction === 'recharge') {
+      const amountUsdParam = Number(params.amount_usd || 0);
+      const amountCopParam = Number(params.amount_cop || 0);
+      const addUsd = amountUsdParam > 0
+        ? Number(amountUsdParam.toFixed(2))
+        : (amountCopParam > 0 ? Number((amountCopParam / 4200).toFixed(2)) : 0);
+
+      if (addUsd <= 0) {
+        return {
+          executed: false,
+          answer: `⚠️ Indícame cuánto saldo deseas recargarle a **${target.display_name}** (\`${target.username}\`) en COP o USD (ej. *"recarga 30000 COP a ${target.username}"* o *"recarga 10 USD a ${target.username}"*).`,
+          buttons: [{ label: '🤖 Ver Claude Workspace', tab: 'claude-workspace' }]
+        };
+      }
+
+      const newBudgetUsd = Number((stats.budgetUsd + addUsd).toFixed(2));
+      const newBudgetCop = Math.round(newBudgetUsd * 4200);
+      const newRemainingUsd = Math.max(0, Number((newBudgetUsd - stats.usedUsd).toFixed(2)));
+      const newRemainingCop = Math.round(newRemainingUsd * 4200);
+      const addCop = amountCopParam > 0 ? Math.round(amountCopParam) : Math.round(addUsd * 4200);
+      const noteLine = `Recarga +$${addUsd.toFixed(2)} USD (~$${addCop.toLocaleString('es-CO')} COP) por ${agentName} (${todayIso})`;
+      const mergedNotes = [target.notes, noteLine].filter(Boolean).join(' | ').slice(0, 1000);
+
+      await pool.query(
+        `UPDATE claude_workspace_users
+         SET monthly_budget_usd = ?,
+             status = IF(status = 'expired', 'active', status),
+             notes = ?,
+             updated_at = NOW()
+         WHERE id = ?`,
+        [newBudgetUsd, mergedNotes, target.id]
+      );
+
+      logAdminAction({
+        agentEmail,
+        agentName,
+        action: 'AI_ASSISTANT_CLAUDE_RECHARGE',
+        target: target.username,
+        details: { userId: target.id, addUsd, addCop, prevBudgetUsd: stats.budgetUsd, newBudgetUsd }
+      });
+
+      return {
+        executed: true,
+        action: 'manage_claude_workspace',
+        answer: `✅ **Saldo recargado en Claude Personal (sheerit.co/claude)**\n\n` +
+          `• **Usuario:** ${target.display_name} (\`${target.username}\`)\n` +
+          `• **Recarga aplicada:** +$${addUsd.toFixed(2)} USD (~$${addCop.toLocaleString('es-CO')} COP)\n` +
+          `• **Presupuesto anterior:** $${stats.budgetUsd.toFixed(2)} USD\n` +
+          `• **Nuevo presupuesto mensual:** **$${newBudgetUsd.toFixed(2)} USD** (~$${newBudgetCop.toLocaleString('es-CO')} COP)\n` +
+          `• **Saldo disponible actual:** **$${newRemainingCop.toLocaleString('es-CO')} COP** ($${newRemainingUsd.toFixed(2)} USD)`,
+        buttons: [{ label: '🤖 Abrir Claude Workspace', tab: 'claude-workspace' }]
+      };
+    }
+
+    // subaction === 'renew'
+    const extraDays = Math.max(1, Math.min(3650, parseInt(params.days, 10) || 30));
+    const baseMs = target.expires_at && new Date(target.expires_at).getTime() > Date.now()
+      ? new Date(target.expires_at).getTime()
+      : Date.now();
+    const newExpiresAt = new Date(baseMs + extraDays * 86400000);
+    const noteLine = `Renovado +${extraDays} días por ${agentName} (${todayIso})`;
+    const mergedNotes = [target.notes, noteLine].filter(Boolean).join(' | ').slice(0, 1000);
+
+    await pool.query(
+      `UPDATE claude_workspace_users
+       SET expires_at = ?, status = 'active', notes = ?, updated_at = NOW()
+       WHERE id = ?`,
+      [newExpiresAt, mergedNotes, target.id]
+    );
+
+    logAdminAction({
+      agentEmail,
+      agentName,
+      action: 'AI_ASSISTANT_CLAUDE_RENEW',
+      target: target.username,
+      details: { userId: target.id, extraDays, newExpiresAt: newExpiresAt.toISOString() }
+    });
+
+    return {
+      executed: true,
+      action: 'manage_claude_workspace',
+      answer: `✅ **Suscripción renovada en Claude Personal (sheerit.co/claude)**\n\n` +
+        `• **Usuario:** ${target.display_name} (\`${target.username}\`)\n` +
+        `• **Días agregados:** +${extraDays} días\n` +
+        `• **Estado:** 🟢 ACTIVO\n` +
+        `• **Nuevo vencimiento:** **${newExpiresAt.toISOString().slice(0, 10)}**`,
+      buttons: [{ label: '🤖 Abrir Claude Workspace', tab: 'claude-workspace' }]
+    };
+  }
+
+  return {
+    executed: false,
+    answer: '⚠️ Subacción no reconocida para Claude Personal. Puedo **consultar** usuarios/saldos, **crear** un usuario, **recargar saldo** o **renovar** días.',
+    buttons: [{ label: '🤖 Ir a Claude Workspace', tab: 'claude-workspace' }]
+  };
+}
+
 async function tryExecuteAdminAction({ query, history = [], agentName = 'Asesor', agentEmail = '', agentRole = '', waClient = null }) {
   const ctx = { agentName, agentEmail, agentRole, waClient };
 
@@ -1206,6 +1567,8 @@ async function tryExecuteAdminAction({ query, history = [], agentName = 'Asesor'
         return await executeListOverdueClients(params);
       case 'create_and_deliver_sale':
         return await executeCreateAndDeliverSale(params, ctx);
+      case 'manage_claude_workspace':
+        return await executeManageClaudeWorkspace(params, ctx);
       default:
         return null;
     }

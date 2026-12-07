@@ -1096,7 +1096,7 @@ async function parsePurchaseIntent(messageContent, chatHistory = "") {
     - **REGLA CRÍTICA PARA SPOTIFY:** 
         * Si el usuario dice "Spotify" a secas o "cuenta de spotify", el plan es "Cuenta Sheerit (Nuestro Correo)".
     - **REGLA CRÍTICA PARA CLAUDE:**
-        * Si el usuario menciona "claude personal", "espacio privado", "claude privado", "claude workspace", "sheerit.co/claude", el precio $60.000 / 60000 / 60 mil, o los $70.000 en créditos, el plan DEBE ser "Claude Personal (Espacio Privado)".
+        * Si el usuario menciona "claude personal", "espacio privado", "claude privado", "claude workspace", "sheerit.co/claude", el precio $60.000 / 60000 / 60 mil, o los $100.000 en créditos, el plan DEBE ser "Claude Personal (Espacio Privado)".
     - **REGLA CRÍTICA PARA PLATZI:**
         * Platzi tiene 2 planes (ambos en PROMO activa): "Compartida" ($20.000 COP/mes; 🔥 promo $18.000 COP el primer mes) y "Trimestral Personal" ($150.000 COP/3 meses; 🔥 promo $135.000 COP).
         * Si el usuario pide "Platzi" a secas, "Platzi personal", "en mi correo", o menciona $135.000 / 135 mil / $150.000, el plan es "Trimestral Personal" y "subscriptionType" DEBE ser "trimestral".
