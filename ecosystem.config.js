@@ -43,6 +43,20 @@ module.exports = {
       max_memory_restart: '1500M',
       restart_delay: 3000,
       kill_timeout: 15000
+    },
+    {
+      name: 'sheerit-claude',
+      script: 'claudeWorker.js',
+      cwd: '/root/whatbot',
+      env: {
+        NODE_ENV: 'production',
+        PROCESS_ROLE: 'claude',
+        PORT: 3003,
+        CLAUDE_WORKER_PORT: 3003
+      },
+      max_memory_restart: '500M',
+      restart_delay: 1500,
+      kill_timeout: 8000
     }
   ]
 };
