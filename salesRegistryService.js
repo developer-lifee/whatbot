@@ -430,6 +430,23 @@ async function recordNewSale(userId, userState, paymentMethod, overrideMonths = 
         // Obtener todos los datos crudos para buscar cupos o validar nombres reales en filas de Excel
         const allRows = await fetchRawData();
 
+        const phoneDigitsForCount = (phone || "").toString().replace(/\D/g, '');
+        const phoneLast10ForCount = phoneDigitsForCount.length >= 10 ? phoneDigitsForCount.slice(-10) : phoneDigitsForCount;
+        const clientActiveAccountsCount = (phoneLast10ForCount && phoneLast10ForCount.length >= 7)
+            ? allRows.filter(r => {
+                const st = (r.Streaming || r.Plataforma || "").toString().trim();
+                if (!st) return false;
+                const rPhone = (r.numero || r.Numero || "").toString().replace(/\D/g, '');
+                const rWa = (r.whatsapp || "").toString().replace(/\D/g, '');
+                return (rPhone && rPhone.includes(phoneLast10ForCount)) || (rWa && rWa.includes(phoneLast10ForCount));
+            }).length
+            : 0;
+        const hasExplicitDuration = Boolean(
+            (overrideMonths && Number(overrideMonths) > 1) ||
+            (userState.durationMonths && Number(userState.durationMonths) > 1) ||
+            userState.customExpirationDate
+        );
+
         // VALIDACIÓN DE SEGURIDAD / DISCREPANCIA:
         // Si el cliente tiene cuentas activas y el pago coincide exactamente con un plan individual distinto,
         // o si se detecta ambigüedad en los ítems a procesar, transferir a validación manual.
@@ -581,6 +598,7 @@ async function recordNewSale(userId, userState, paymentMethod, overrideMonths = 
                 } catch (_) {}
 
                 // Respaldo de duración multimensual: si itemMonths es null o 1 pero userState.total supera claramente el precio mensual de la fila, derivar meses proporcionales
+                let blockedMultiMonthAmbiguity = false;
                 if ((!itemMonths || itemMonths === 1) && Number(userState.total) > 0) {
                     try {
                         const { getPlatformPriceFromExcel } = require('./billingService');
@@ -597,6 +615,11 @@ async function recordNewSale(userId, userState, paymentMethod, overrideMonths = 
 
                         for (const monthlyUnit of unitCandidates) {
                             if (paidPerItem >= monthlyUnit * 1.8) {
+                                if (!hasExplicitDuration && clientActiveAccountsCount >= 2 && itemsCount === 1) {
+                                    blockedMultiMonthAmbiguity = true;
+                                    console.warn(`[Sales Registry] 🛡️ Bloqueado respaldo multimensual automático para ${realStreamingName} (${phone}): cliente tiene ${clientActiveAccountsCount} cuentas activas y pagó $${paidPerItem} sin durationMonths explícito.`);
+                                    break;
+                                }
                                 const approxMonths = Math.round(paidPerItem / monthlyUnit);
                                 if (approxMonths >= 2 && approxMonths <= 12) {
                                     const expectedTotal = monthlyUnit * approxMonths;
@@ -610,6 +633,15 @@ async function recordNewSale(userId, userState, paymentMethod, overrideMonths = 
                             }
                         }
                     } catch (_) {}
+                }
+
+                if (blockedMultiMonthAmbiguity) {
+                    results.push({
+                        name: realStreamingName,
+                        status: 'manual_validation_required',
+                        reason: `Cliente con ${clientActiveAccountsCount} cuentas activas pagó $${Number(userState.total)} sin confirmar qué plataformas o meses renovar`
+                    });
+                    continue;
                 }
 
                 const manualExpIso = (userState.customExpirationDate && /^\d{4}-\d{2}-\d{2}$/.test(String(userState.customExpirationDate).trim()))
@@ -874,6 +906,7 @@ async function recordNewSale(userId, userState, paymentMethod, overrideMonths = 
                 } catch (_) {}
 
                 // Respaldo de duración multimensual para renovación auto-detectada
+                let blockedAutoMultiMonthAmbiguity = false;
                 if (matchedRow && (!itemMonths || itemMonths === 1) && Number(userState.total) > 0) {
                     try {
                         const { getPlatformPriceFromExcel } = require('./billingService');
@@ -890,6 +923,11 @@ async function recordNewSale(userId, userState, paymentMethod, overrideMonths = 
 
                         for (const monthlyUnit of unitCandidates) {
                             if (paidPerItem >= monthlyUnit * 1.8) {
+                                if (!hasExplicitDuration && clientActiveAccountsCount >= 2 && itemsCount === 1) {
+                                    blockedAutoMultiMonthAmbiguity = true;
+                                    console.warn(`[Sales Registry] 🛡️ Bloqueado respaldo multimensual automático (auto-detección) para ${(matchedRow && matchedRow.Streaming) || platformName} (${phone}): cliente tiene ${clientActiveAccountsCount} cuentas activas y pagó $${paidPerItem} sin durationMonths explícito.`);
+                                    break;
+                                }
                                 const approxMonths = Math.round(paidPerItem / monthlyUnit);
                                 if (approxMonths >= 2 && approxMonths <= 12) {
                                     const expectedTotal = monthlyUnit * approxMonths;
@@ -903,6 +941,15 @@ async function recordNewSale(userId, userState, paymentMethod, overrideMonths = 
                             }
                         }
                     } catch (_) {}
+                }
+
+                if (blockedAutoMultiMonthAmbiguity) {
+                    results.push({
+                        name: (matchedRow && matchedRow.Streaming) || platformName,
+                        status: 'manual_validation_required',
+                        reason: `Cliente con ${clientActiveAccountsCount} cuentas activas pagó $${Number(userState.total)} sin confirmar qué plataformas o meses renovar`
+                    });
+                    continue;
                 }
 
                 const manualExpIsoAuto = (userState.customExpirationDate && /^\d{4}-\d{2}-\d{2}$/.test(String(userState.customExpirationDate).trim()))

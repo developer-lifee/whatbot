@@ -8168,7 +8168,7 @@ REGLAS:
         console.log(`[BOT MUTE BYPASS - OFFLINE] Fuera de horario de asesores y última intervención humana hace ${minsSinceHumanRaw.toFixed(1)} min para @${userId}. Dejando que el bot atienda el chat.`);
     }
 
-    if (effectiveHasRecentHuman && !isAwaitingNetflixOperator && !message.body?.toLowerCase().includes('@bot') && message.body?.trim().toLowerCase() !== 'menu') {
+    if (effectiveHasRecentHuman && !isAwaitingNetflixOperator && currentState !== 'awaiting_code_account_selection' && !message.body?.toLowerCase().includes('@bot') && message.body?.trim().toLowerCase() !== 'menu') {
         // En lugar de una lista de keywords frágil, usamos la IA para decidir si el mensaje
         // es algo que el bot puede resolver solo (credenciales, código 2FA, etc.)
         // Si la intención es claramente resoluble, el bot responde aunque haya un asesor activo.
@@ -12813,13 +12813,29 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
                 userStates.delete(userId);
                 return;
             }
-            const selectionIdx = parseInt(cleanTxt) - 1;
             const candidates = currentStateData.candidates || [];
-            if (isNaN(selectionIdx) || selectionIdx < 0 || selectionIdx >= candidates.length) {
+            const numMatch = cleanTxt.match(/^\s*(\d+)\s*$/);
+            const selectionIdx = numMatch ? (parseInt(numMatch[1], 10) - 1) : -1;
+            let selectedAccount = (selectionIdx >= 0 && selectionIdx < candidates.length) ? candidates[selectionIdx] : null;
+            if (!selectedAccount && cleanTxt) {
+                const textMatches = candidates.filter(acc => {
+                    const plat = (acc.Streaming || "").toLowerCase().trim();
+                    const mail = (acc.correo || "").toLowerCase().trim();
+                    const mailUser = mail.split('@')[0];
+                    const baseWord = plat.split(/[\s+(]/)[0].replace(/[^a-z0-9]/g, '');
+                    return (plat && cleanTxt.includes(plat)) ||
+                        (baseWord.length >= 3 && cleanTxt.includes(baseWord)) ||
+                        (mail && cleanTxt.includes(mail)) ||
+                        (mailUser.length > 3 && cleanTxt.includes(mailUser));
+                });
+                if (textMatches.length === 1) {
+                    selectedAccount = textMatches[0];
+                }
+            }
+            if (!selectedAccount) {
                 await message.reply(`🤖 Por favor, responde con el número de la cuenta que deseas (1 a ${candidates.length}).`);
                 return;
             }
-            const selectedAccount = candidates[selectionIdx];
             await processAccountVerificationCode(message, userId, selectedAccount, realPhone, client, userStates, currentStateData.codeOptions || {});
             break;
         case 'main_menu':
