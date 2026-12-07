@@ -2,6 +2,14 @@ const express = require('express');
 const crypto = require('crypto');
 const { pool } = require('../database');
 const { hashPassword, verifyAgentPassword, signSessionToken, verifySessionToken } = require('../authService');
+const {
+  registerClaudePcBridgeRoutes,
+  PC_BRIDGE_ANTHROPIC_TOOLS,
+  isPcBridgeOnline,
+  getPcBridgeInfo,
+  disconnectPcBridge,
+  dispatchPcToolCall
+} = require('./claudePcBridgeRoutes');
 
 const CLAUDE_MODELS = [
   {
@@ -158,6 +166,23 @@ async function ensureClaudeWorkspaceTables() {
       }
     }
 
+    const cliColumns = [
+      'ALTER TABLE claude_workspace_users ADD COLUMN cli_enabled TINYINT(1) NOT NULL DEFAULT 1 AFTER max_concurrent_sessions',
+      'ALTER TABLE claude_workspace_users ADD COLUMN cli_api_key_hash VARCHAR(64) NULL AFTER cli_enabled',
+      'ALTER TABLE claude_workspace_users ADD COLUMN cli_api_key_enc TEXT NULL AFTER cli_api_key_hash',
+      'ALTER TABLE claude_workspace_users ADD COLUMN cli_api_key_prefix VARCHAR(32) NULL AFTER cli_api_key_enc',
+      'CREATE UNIQUE INDEX idx_cwu_cli_key_hash ON claude_workspace_users (cli_api_key_hash)'
+    ];
+    for (const ddl of cliColumns) {
+      try {
+        await pool.query(ddl);
+      } catch (alterErr) {
+        if (alterErr?.code !== 'ER_DUP_FIELDNAME' && alterErr?.code !== 'ER_DUP_KEYNAME') {
+          console.warn('[ClaudeWorkspace] Aviso migración CLI:', alterErr.message);
+        }
+      }
+    }
+
     await pool.query(`
       CREATE TABLE IF NOT EXISTS claude_workspace_sessions (
         id BIGINT AUTO_INCREMENT PRIMARY KEY,
@@ -306,6 +331,57 @@ function maskApiKey(key) {
   const trimmed = key.trim();
   if (trimmed.length <= 12) return 'sk-ant-****';
   return `${trimmed.slice(0, 10)}...${trimmed.slice(-4)}`;
+}
+
+function hashCliKey(rawKey) {
+  return crypto.createHash('sha256').update(String(rawKey || '')).digest('hex');
+}
+
+function formatCliKeyPrefix(rawKey) {
+  const s = String(rawKey || '').trim();
+  if (s.length <= 20) return 'sk-sheerit-****';
+  return `${s.slice(0, 15)}...${s.slice(-4)}`;
+}
+
+function generateCliApiKey() {
+  return `sk-sheerit-${crypto.randomBytes(24).toString('hex')}`;
+}
+
+async function ensureUserCliApiKey(userOrId, { forceRotate = false } = {}) {
+  const userObj = typeof userOrId === 'object' && userOrId !== null ? userOrId : { id: Number(userOrId) };
+  const uid = Number(userObj.id);
+  if (!uid) throw new Error('Usuario inválido para generar llave CLI.');
+
+  let current = userObj;
+  if (!forceRotate && (!current.cli_api_key_enc || !current.cli_api_key_hash)) {
+    const [rows] = await pool.query(
+      'SELECT id, cli_api_key_hash, cli_api_key_enc, cli_api_key_prefix FROM claude_workspace_users WHERE id = ? LIMIT 1',
+      [uid]
+    );
+    if (rows && rows[0]) current = rows[0];
+  }
+
+  if (!forceRotate && current.cli_api_key_hash && current.cli_api_key_enc) {
+    const decrypted = decryptSecret(current.cli_api_key_enc);
+    if (decrypted && decrypted.startsWith('sk-sheerit-')) {
+      return {
+        apiKey: decrypted,
+        prefix: current.cli_api_key_prefix || formatCliKeyPrefix(decrypted)
+      };
+    }
+  }
+
+  const rawKey = generateCliApiKey();
+  const keyHash = hashCliKey(rawKey);
+  const keyEnc = encryptSecret(rawKey);
+  const keyPrefix = formatCliKeyPrefix(rawKey);
+
+  await pool.query(
+    'UPDATE claude_workspace_users SET cli_api_key_hash = ?, cli_api_key_enc = ?, cli_api_key_prefix = ? WHERE id = ?',
+    [keyHash, keyEnc, keyPrefix, uid]
+  );
+
+  return { apiKey: rawKey, prefix: keyPrefix };
 }
 
 async function getSystemConfigValue(key) {
@@ -539,6 +615,7 @@ function sanitizeUserForClient(user, quota, defaultModel) {
     status: user.status,
     expiresAt: user.expires_at,
     maxConcurrentSessions: Number(user.max_concurrent_sessions || 2),
+    cliEnabled: Number(user.cli_enabled ?? 1) === 1,
     allowedModels: CLAUDE_MODELS.filter((m) => allowedIds.includes(m.id)),
     defaultModel: allowedIds.includes(defaultModel) ? defaultModel : allowedIds[0],
     quota
@@ -723,7 +800,8 @@ function registerClaudeWorkspaceRoutes(app) {
         SELECT
           u.id, u.username, u.display_name, u.phone, u.plan_name, u.monthly_price,
           u.status, u.expires_at, u.daily_message_limit, u.monthly_token_budget, u.monthly_budget_usd,
-          u.allowed_models, u.max_concurrent_sessions, u.notes, u.created_by,
+          u.allowed_models, u.max_concurrent_sessions, u.cli_enabled, u.cli_api_key_prefix,
+          u.notes, u.created_by,
           u.last_login_at, u.last_login_ip, u.created_at,
           (
             SELECT COUNT(*) FROM claude_workspace_usage_logs l
@@ -758,8 +836,12 @@ function registerClaudeWorkspaceRoutes(app) {
         const budgetUsedPct = monthlyBudgetUsd > 0
           ? Math.min(100, Math.round((costUsd / monthlyBudgetUsd) * 1000) / 10)
           : 0;
+        const bridgeInfo = getPcBridgeInfo(u.id);
         return {
           ...u,
+          cli_enabled: Number(u.cli_enabled ?? 1),
+          pc_bridge_online: Boolean(bridgeInfo.online),
+          pc_bridge_hostname: bridgeInfo.hostname || null,
           allowed_models: parseAllowedModels(u.allowed_models),
           messages_today: Number(u.messages_today || 0),
           tokens_month: Number(u.tokens_month || 0),
@@ -848,8 +930,8 @@ function registerClaudeWorkspaceRoutes(app) {
       const [ins] = await pool.query(
         `INSERT INTO claude_workspace_users
          (username, display_name, phone, password_hash, plan_name, monthly_price, status, expires_at,
-          daily_message_limit, monthly_token_budget, monthly_budget_usd, allowed_models, max_concurrent_sessions, notes, created_by)
-         VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?)`,
+          daily_message_limit, monthly_token_budget, monthly_budget_usd, allowed_models, max_concurrent_sessions, cli_enabled, notes, created_by)
+         VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
         [
           cleanUsername,
           cleanDisplay.slice(0, 120),
@@ -867,6 +949,8 @@ function registerClaudeWorkspaceRoutes(app) {
           req.adminAgent.email || req.adminAgent.name || 'Admin'
         ]
       );
+
+      await ensureUserCliApiKey({ id: ins.insertId }).catch(() => {});
 
       res.json({
         success: true,
@@ -950,6 +1034,18 @@ function registerClaudeWorkspaceRoutes(app) {
       if (body.maxConcurrentSessions !== undefined) {
         sets.push('max_concurrent_sessions = ?');
         params.push(Math.max(1, Math.min(10, parseInt(body.maxConcurrentSessions, 10) || 2)));
+      }
+      if (body.cliEnabled !== undefined) {
+        const nextCli = body.cliEnabled ? 1 : 0;
+        sets.push('cli_enabled = ?');
+        params.push(nextCli);
+        if (!nextCli) {
+          disconnectPcBridge(id);
+        }
+      }
+      if (body.rotateCliKey === true) {
+        await ensureUserCliApiKey(current, { forceRotate: true });
+        disconnectPcBridge(id);
       }
       if (body.allowedModels !== undefined) {
         sets.push('allowed_models = ?');
@@ -1647,6 +1743,7 @@ function registerClaudeWorkspaceRoutes(app) {
         style_profile: styleProfile = null,
         system_prompt: reqSystemPrompt = '',
         folder_id: reqFolderId = null,
+        use_pc_bridge: usePcBridge = false,
         attachments = []
       } = req.body || {};
 
@@ -1786,31 +1883,22 @@ function registerClaudeWorkspaceRoutes(app) {
       const isAdaptiveModel = modelMeta?.thinkingMode === 'adaptive';
       const maxTokens = thinkingLevel === 'off' ? 4096 : 8192;
 
+      const pcBridgeInfo = usePcBridge && Number(user.cli_enabled ?? 1) === 1 ? getPcBridgeInfo(user.id) : null;
+      const pcToolsActive = Boolean(pcBridgeInfo && pcBridgeInfo.online);
+
       const systemBlocks = [{ type: 'text', text: systemPrompt, cache_control: { type: 'ephemeral' } }];
       if (contextSystemText) {
         systemBlocks.push({ type: 'text', text: contextSystemText, cache_control: { type: 'ephemeral' } });
       }
-
-      const anthropicPayload = {
-        model: activeModel,
-        max_tokens: maxTokens,
-        stream: true,
-        system: systemBlocks,
-        messages: anthropicMessages
-      };
-      if (isAdaptiveModel) {
-        if (thinkingLevel === 'off') {
-          if (modelMeta?.supportsDisabledThinking) {
-            anthropicPayload.thinking = { type: 'disabled' };
-          }
-          anthropicPayload.output_config = { effort: 'low' };
-        } else {
-          anthropicPayload.thinking = { type: 'adaptive' };
-          anthropicPayload.output_config = { effort: thinkingLevel };
-        }
-      } else if (budget > 0 && Boolean(modelMeta?.supportsThinking)) {
-        anthropicPayload.thinking = { type: 'enabled', budget_tokens: budget };
-        anthropicPayload.max_tokens = budget + 4096;
+      if (pcToolsActive) {
+        systemBlocks.push({
+          type: 'text',
+          text:
+            `## Puente directo al PC del usuario CONECTADO\n` +
+            `Equipo: ${pcBridgeInfo.hostname || 'PC'} (${pcBridgeInfo.platform || 'OS'}) · Carpeta activa: ${pcBridgeInfo.cwd || '~'}\n` +
+            `Tienes herramientas reales para trabajar en este PC: pc_list_files, pc_read_file, pc_write_file, pc_edit_file y pc_run_command.\n` +
+            `Cuando el usuario te pida revisar archivos, crear/editar código, buscar errores o ejecutar comandos en su computadora, usa estas herramientas directamente sin pedirle que copie y pegue salidas.`
+        });
       }
 
       const abortController = new AbortController();
@@ -1818,74 +1906,205 @@ function registerClaudeWorkspaceRoutes(app) {
         if (!res.writableEnded) abortController.abort();
       });
 
-      const upstream = await fetch('https://api.anthropic.com/v1/messages', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-api-key': apiCfg.key,
-          'anthropic-version': '2023-06-01'
-        },
-        body: JSON.stringify(anthropicPayload),
-        signal: abortController.signal
-      });
-
-      if (!upstream.ok) {
-        const errTxt = await upstream.text();
-        let friendlyErr = `Anthropic respondió HTTP ${upstream.status}`;
-        try {
-          const parsedErr = JSON.parse(errTxt);
-          friendlyErr = parsedErr?.error?.message || friendlyErr;
-        } catch {
-          // keep default
-        }
-        sendSse({ type: 'error', error: friendlyErr });
-        return res.end();
-      }
-
-      const reader = upstream.body.getReader();
-      const decoder = new TextDecoder('utf-8');
-      let lineBuffer = '';
       let assistantText = '';
       let assistantThinking = '';
       let inputTokens = 0;
       let outputTokens = 0;
       let cacheReadTokens = 0;
+      const maxToolSteps = pcToolsActive ? 10 : 1;
 
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        lineBuffer += decoder.decode(value, { stream: true });
-        const lines = lineBuffer.split('\n');
-        lineBuffer = lines.pop() || '';
-
-        for (const rawLine of lines) {
-          const line = rawLine.trim();
-          if (!line.startsWith('data:')) continue;
-          const payloadStr = line.slice(5).trim();
-          if (!payloadStr || payloadStr === '[DONE]') continue;
-
-          try {
-            const evt = JSON.parse(payloadStr);
-            if (evt.type === 'message_start' && evt.message?.usage) {
-              inputTokens = Number(evt.message.usage.input_tokens || 0);
-              cacheReadTokens = Number(evt.message.usage.cache_read_input_tokens || 0);
-            } else if (evt.type === 'content_block_delta' && evt.delta) {
-              if (evt.delta.type === 'thinking_delta' && evt.delta.thinking) {
-                assistantThinking += evt.delta.thinking;
-                sendSse({ type: 'thinking', delta: evt.delta.thinking });
-              } else if (evt.delta.type === 'text_delta' && evt.delta.text) {
-                assistantText += evt.delta.text;
-                sendSse({ type: 'token', delta: evt.delta.text });
-              }
-            } else if (evt.type === 'message_delta' && evt.usage) {
-              outputTokens = Number(evt.usage.output_tokens || outputTokens);
-            } else if (evt.type === 'error') {
-              sendSse({ type: 'error', error: evt.error?.message || 'Error durante la respuesta de Claude.' });
+      for (let step = 0; step < maxToolSteps; step += 1) {
+        const anthropicPayload = {
+          model: activeModel,
+          max_tokens: maxTokens,
+          stream: true,
+          system: systemBlocks,
+          messages: anthropicMessages
+        };
+        if (pcToolsActive) {
+          anthropicPayload.tools = PC_BRIDGE_ANTHROPIC_TOOLS;
+        }
+        if (isAdaptiveModel) {
+          if (thinkingLevel === 'off') {
+            if (modelMeta?.supportsDisabledThinking) {
+              anthropicPayload.thinking = { type: 'disabled' };
             }
+            anthropicPayload.output_config = { effort: 'low' };
+          } else {
+            anthropicPayload.thinking = { type: 'adaptive' };
+            anthropicPayload.output_config = { effort: thinkingLevel };
+          }
+        } else if (budget > 0 && Boolean(modelMeta?.supportsThinking)) {
+          anthropicPayload.thinking = { type: 'enabled', budget_tokens: budget };
+          anthropicPayload.max_tokens = budget + 4096;
+        }
+
+        const upstream = await fetch('https://api.anthropic.com/v1/messages', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-api-key': apiCfg.key,
+            'anthropic-version': '2023-06-01'
+          },
+          body: JSON.stringify(anthropicPayload),
+          signal: abortController.signal
+        });
+
+        if (!upstream.ok) {
+          const errTxt = await upstream.text();
+          let friendlyErr = `Anthropic respondió HTTP ${upstream.status}`;
+          try {
+            const parsedErr = JSON.parse(errTxt);
+            friendlyErr = parsedErr?.error?.message || friendlyErr;
           } catch {
-            // ignorar evento malformado parcial
+            // keep default
+          }
+          sendSse({ type: 'error', error: friendlyErr });
+          return res.end();
+        }
+
+        const reader = upstream.body.getReader();
+        const decoder = new TextDecoder('utf-8');
+        let lineBuffer = '';
+        let stepIn = 0;
+        let stepOut = 0;
+        let stepCache = 0;
+        let stopReason = '';
+        const stepBlocks = [];
+        let emittedTextThisStep = false;
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          lineBuffer += decoder.decode(value, { stream: true });
+          const lines = lineBuffer.split('\n');
+          lineBuffer = lines.pop() || '';
+
+          for (const rawLine of lines) {
+            const line = rawLine.trim();
+            if (!line.startsWith('data:')) continue;
+            const payloadStr = line.slice(5).trim();
+            if (!payloadStr || payloadStr === '[DONE]') continue;
+
+            try {
+              const evt = JSON.parse(payloadStr);
+              if (evt.type === 'message_start' && evt.message?.usage) {
+                stepIn = Number(evt.message.usage.input_tokens || 0);
+                stepCache = Number(evt.message.usage.cache_read_input_tokens || 0);
+              } else if (evt.type === 'content_block_start' && evt.content_block) {
+                const idx = Number(evt.index ?? stepBlocks.length);
+                const cb = evt.content_block;
+                if (cb.type === 'tool_use') {
+                  stepBlocks[idx] = { type: 'tool_use', id: cb.id, name: cb.name, input: cb.input || {}, partialJson: '' };
+                } else if (cb.type === 'thinking') {
+                  stepBlocks[idx] = { type: 'thinking', thinking: cb.thinking || '', signature: cb.signature || '' };
+                } else if (cb.type === 'redacted_thinking') {
+                  stepBlocks[idx] = { type: 'redacted_thinking', data: cb.data || '' };
+                } else {
+                  stepBlocks[idx] = { type: 'text', text: cb.text || '' };
+                }
+              } else if (evt.type === 'content_block_delta' && evt.delta) {
+                const idx = Number(evt.index ?? Math.max(0, stepBlocks.length - 1));
+                const blk = stepBlocks[idx];
+                if (evt.delta.type === 'thinking_delta' && evt.delta.thinking) {
+                  if (blk && blk.type === 'thinking') blk.thinking += evt.delta.thinking;
+                  assistantThinking += evt.delta.thinking;
+                  sendSse({ type: 'thinking', delta: evt.delta.thinking });
+                } else if (evt.delta.type === 'signature_delta' && evt.delta.signature) {
+                  if (blk && blk.type === 'thinking') blk.signature += evt.delta.signature;
+                } else if (evt.delta.type === 'text_delta' && evt.delta.text) {
+                  if (step > 0 && !emittedTextThisStep && assistantText && !assistantText.endsWith('\n')) {
+                    assistantText += '\n\n';
+                    sendSse({ type: 'token', delta: '\n\n' });
+                  }
+                  emittedTextThisStep = true;
+                  if (blk && blk.type === 'text') blk.text += evt.delta.text;
+                  assistantText += evt.delta.text;
+                  sendSse({ type: 'token', delta: evt.delta.text });
+                } else if (evt.delta.type === 'input_json_delta' && evt.delta.partial_json) {
+                  if (blk && blk.type === 'tool_use') blk.partialJson += evt.delta.partial_json;
+                }
+              } else if (evt.type === 'content_block_stop') {
+                const idx = Number(evt.index ?? -1);
+                const blk = stepBlocks[idx];
+                if (blk && blk.type === 'tool_use') {
+                  if (blk.partialJson) {
+                    try {
+                      blk.input = JSON.parse(blk.partialJson);
+                    } catch {
+                      blk.input = blk.input || {};
+                    }
+                  }
+                  delete blk.partialJson;
+                }
+              } else if (evt.type === 'message_delta') {
+                if (evt.usage) stepOut = Number(evt.usage.output_tokens || stepOut);
+                if (evt.delta?.stop_reason) stopReason = evt.delta.stop_reason;
+              } else if (evt.type === 'error') {
+                sendSse({ type: 'error', error: evt.error?.message || 'Error durante la respuesta de Claude.' });
+              }
+            } catch {
+              // ignorar evento malformado parcial
+            }
           }
         }
+
+        inputTokens += stepIn;
+        outputTokens += stepOut;
+        cacheReadTokens += stepCache;
+
+        const toolUses = stepBlocks.filter((b) => b && b.type === 'tool_use');
+        if (!pcToolsActive || stopReason !== 'tool_use' || toolUses.length === 0) {
+          break;
+        }
+
+        const runningCost = computeCostUsd(activeModel, inputTokens, outputTokens, cacheReadTokens);
+        if (quotaBefore.remainingBudgetUsd - runningCost <= 0) {
+          const msg = '\n\n⚠️ Se alcanzó el saldo mensual mientras se ejecutaban herramientas en el PC.';
+          assistantText += msg;
+          sendSse({ type: 'token', delta: msg });
+          break;
+        }
+
+        const assistantContent = stepBlocks
+          .filter(Boolean)
+          .map((b) => {
+            if (b.type === 'thinking') {
+              return b.signature
+                ? { type: 'thinking', thinking: b.thinking, signature: b.signature }
+                : { type: 'thinking', thinking: b.thinking };
+            }
+            if (b.type === 'redacted_thinking') return { type: 'redacted_thinking', data: b.data };
+            if (b.type === 'tool_use') return { type: 'tool_use', id: b.id, name: b.name, input: b.input || {} };
+            return b.text ? { type: 'text', text: b.text } : null;
+          })
+          .filter(Boolean);
+
+        const toolResultsContent = [];
+        for (const tu of toolUses) {
+          sendSse({ type: 'tool_start', toolId: tu.id, name: tu.name, input: tu.input || {} });
+          const toolRes = await dispatchPcToolCall(user.id, tu.name, tu.input || {});
+          const resultStr = toolRes.ok
+            ? (toolRes.output || 'OK')
+            : `ERROR: ${toolRes.error || 'No se pudo ejecutar en el PC'}`;
+          sendSse({
+            type: 'tool_result',
+            toolId: tu.id,
+            name: tu.name,
+            ok: Boolean(toolRes.ok),
+            preview: String(resultStr).slice(0, 600),
+            cwd: toolRes.cwd || null
+          });
+          toolResultsContent.push({
+            type: 'tool_result',
+            tool_use_id: tu.id,
+            content: String(resultStr).slice(0, 45000),
+            ...(toolRes.ok ? {} : { is_error: true })
+          });
+        }
+
+        anthropicMessages.push({ role: 'assistant', content: assistantContent });
+        anthropicMessages.push({ role: 'user', content: toolResultsContent });
       }
 
       const costUsd = computeCostUsd(activeModel, inputTokens, outputTokens, cacheReadTokens);
@@ -1927,6 +2146,21 @@ function registerClaudeWorkspaceRoutes(app) {
         res.status(500).json({ success: false, message: err.message });
       }
     }
+  });
+
+  // Registrar rutas de Claude Code CLI Proxy (/api/claude-code/*) y Puente PC (/api/claude-workspace/pc-link*)
+  registerClaudePcBridgeRoutes(app, {
+    pool,
+    CLAUDE_MODELS,
+    DEFAULT_CLAUDE_MODEL,
+    ensureClaudeWorkspaceTables,
+    resolveAnthropicApiKey,
+    getUserQuotaSnapshot,
+    parseAllowedModels,
+    computeCostUsd,
+    requireClaudeUser,
+    ensureUserCliApiKey,
+    hashCliKey
   });
 }
 
@@ -2038,8 +2272,8 @@ async function provisionClaudeWorkspaceAccount({
   const [ins] = await pool.query(
     `INSERT INTO claude_workspace_users
      (username, display_name, phone, password_hash, plan_name, monthly_price, status, expires_at,
-      daily_message_limit, monthly_token_budget, monthly_budget_usd, allowed_models, max_concurrent_sessions, notes, created_by)
-     VALUES (?, ?, ?, ?, 'Claude Personal 60K', ?, 'active', ?, 300, 2000000, ?, ?, 2, ?, ?)`,
+      daily_message_limit, monthly_token_budget, monthly_budget_usd, allowed_models, max_concurrent_sessions, cli_enabled, notes, created_by)
+     VALUES (?, ?, ?, ?, 'Claude Personal 60K', ?, 'active', ?, 300, 2000000, ?, ?, 2, 1, ?, ?)`,
     [
       finalUsername,
       cleanDisplay,
@@ -2053,6 +2287,8 @@ async function provisionClaudeWorkspaceAccount({
       String(createdBy || 'Bot Auto').slice(0, 120)
     ]
   );
+
+  await ensureUserCliApiKey({ id: ins.insertId }).catch(() => {});
 
   return {
     isRenewal: false,
