@@ -1092,10 +1092,10 @@ async function parsePurchaseIntent(messageContent, chatHistory = "") {
         * Si el usuario dice "Apple tv", el plan es "Apple TV+".
     - **REGLA CRÍTICA PARA SPOTIFY:** 
         * Si el usuario dice "Spotify" a secas o "cuenta de spotify", el plan es "Cuenta Sheerit (Nuestro Correo)".
-    - **REGLA CRÍTICA PARA PLATZI:** 
-        * Platzi tiene 2 planes: "Compartida" ($20.000 COP/mes) and "Trimestral Personal" ($150.000 COP/3 meses).
-        * Si el usuario pide "Platzi" a secas, "Platzi personal", "en mi correo", o menciona $150.000, el plan es "Trimestral Personal" y "subscriptionType" DEBE ser "trimestral".
-        * Si el usuario pide "Platzi compartida" o menciona $20.000, el plan es "Compartida" y "subscriptionType" es "mensual".
+    - **REGLA CRÍTICA PARA PLATZI:**
+        * Platzi tiene 2 planes (ambos en PROMO activa): "Compartida" ($20.000 COP/mes; 🔥 promo $18.000 COP el primer mes) y "Trimestral Personal" ($150.000 COP/3 meses; 🔥 promo $135.000 COP).
+        * Si el usuario pide "Platzi" a secas, "Platzi personal", "en mi correo", o menciona $135.000 / 135 mil / $150.000, el plan es "Trimestral Personal" y "subscriptionType" DEBE ser "trimestral".
+        * Si el usuario pide "Platzi compartida" o menciona $18.000 / 18 mil / $20.000, el plan es "Compartida" y "subscriptionType" es "mensual".
     - Si no se especifica plan para otras plataformas, pon null en "plan".
     - Si detectas "ChatGPT", normalizalo como platform: "ChatGPT".
     - Revisa las fechas/horas en el contexto. Si ha pasado mucho tiempo (varias horas o 1 día) entre el último mensaje del usuario y la respuesta (Hora actual del sistema), genera un breve "empathyGreeting". Si no hay demora significativa, déjalo en null.

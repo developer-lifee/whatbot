@@ -504,6 +504,7 @@
     "image": "https://latamlist.com/wp-content/uploads/2018/05/platzi-logo-huge.png",
     "price": 20000,
     "characteristics": [
+      "🔥 Promo activa: Trimestral Personal $135.000 · Compartida $18.000 (1er mes)",
       "Acceso a 1200+ cursos",
       "Rutas de aprendizaje",
       "Certificados profesionales",
@@ -516,22 +517,26 @@
         "price": 20000,
         "isPersonalEmail": false,
         "characteristics": [
+          "🔥 Promo: $18.000 el primer mes (regular $20.000/mes)",
           "Acceso a 1200+ cursos",
           "Rutas de aprendizaje",
           "Certificados profesionales",
           "Comunidad y eventos"
-        ]
+        ],
+        "detalles": "🔥 ¡Estamos en promo! La compartida mensual queda en $18.000 COP el primer mes (renovación regular $20.000 COP/mes). Acceso completo a 1200+ cursos, rutas de aprendizaje y certificados."
       },
       {
         "id": 1602,
         "name": "Trimestral Personal",
         "price": 150000,
+        "isPersonalEmail": true,
         "characteristics": [
+          "🔥 Promo: $135.000 COP total (regular $150.000)",
           "Compra mínima 3 meses",
-          "Precio total $150.000",
           "Certificados a tu nombre",
           "Acceso Expert completo"
-        ]
+        ],
+        "detalles": "🔥 ¡Estamos en promo! La trimestral personal (3 meses en tu correo) queda en $135.000 COP (precio regular $150.000 COP). Acceso Expert completo y certificados a tu nombre."
       }
     ]
   },
