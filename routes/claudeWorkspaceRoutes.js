@@ -70,8 +70,13 @@ function resolveUserMonthlyBudgetUsd(user) {
   return Number((effectiveCop / USD_TO_COP).toFixed(2));
 }
 
-function buildModelEstimates(remainingUsd, fullBudgetUsd) {
-  const costs = CLAUDE_MODELS.map((m) => {
+function buildModelEstimates(remainingUsd, fullBudgetUsd, allowedModelIds = null) {
+  const targetModels = Array.isArray(allowedModelIds) && allowedModelIds.length > 0
+    ? CLAUDE_MODELS.filter((m) => allowedModelIds.includes(m.id))
+    : CLAUDE_MODELS;
+  const list = targetModels.length > 0 ? targetModels : CLAUDE_MODELS;
+
+  const costs = list.map((m) => {
     const avgCostPerMsgUsd =
       (AVG_TURN_INPUT_TOKENS / 1000000) * m.inputUsdPerM +
       (AVG_TURN_OUTPUT_TOKENS / 1000000) * m.outputUsdPerM;
@@ -79,7 +84,7 @@ function buildModelEstimates(remainingUsd, fullBudgetUsd) {
   });
   const minCost = Math.min(...costs);
 
-  return CLAUDE_MODELS.map((m, idx) => {
+  return list.map((m, idx) => {
     const safePerMsg = costs[idx];
     const estimatedMsgsRemaining = Math.max(0, Math.floor(Math.max(0, remainingUsd) / safePerMsg));
     const estimatedMsgsFullPlan = Math.max(0, Math.floor(Math.max(0, fullBudgetUsd) / safePerMsg));
@@ -414,7 +419,7 @@ function parseAllowedModels(raw) {
     }
   }
   const valid = list.filter((id) => MODEL_MAP.has(id));
-  return valid.length > 0 ? valid : CLAUDE_MODELS.map((m) => m.id);
+  return valid.length > 0 ? valid : ['claude-sonnet-5-5', 'claude-haiku-5-5'];
 }
 
 async function getUserQuotaSnapshot(user) {
@@ -449,7 +454,8 @@ async function getUserQuotaSnapshot(user) {
   const budgetUsedPct = monthlyBudgetUsd > 0
     ? Math.min(100, Math.round((costMonthUsd / monthlyBudgetUsd) * 1000) / 10)
     : 0;
-  const modelEstimates = buildModelEstimates(remainingBudgetUsd, monthlyBudgetUsd);
+  const allowedIds = parseAllowedModels(user.allowed_models);
+  const modelEstimates = buildModelEstimates(remainingBudgetUsd, monthlyBudgetUsd, allowedIds);
 
   return {
     messagesToday,
