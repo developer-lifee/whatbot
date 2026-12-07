@@ -5,10 +5,13 @@ const { hashPassword, verifyAgentPassword, signSessionToken, verifySessionToken 
 const {
   registerClaudePcBridgeRoutes,
   PC_BRIDGE_ANTHROPIC_TOOLS,
+  PC_SCREEN_ANTHROPIC_TOOLS,
   isPcBridgeOnline,
   getPcBridgeInfo,
   disconnectPcBridge,
-  dispatchPcToolCall
+  dispatchPcToolCall,
+  getActiveUserMcpTools,
+  callUserMcpTool
 } = require('./claudePcBridgeRoutes');
 
 const CLAUDE_MODELS = [
@@ -65,7 +68,7 @@ const CLAUDE_MODELS = [
 const MODEL_MAP = new Map(CLAUDE_MODELS.map((m) => [m.id, m]));
 const DEFAULT_CLAUDE_MODEL = 'claude-sonnet-5-5';
 const USD_TO_COP = 4200;
-const DEFAULT_MONTHLY_CREDIT_COP = 70000;
+const DEFAULT_MONTHLY_CREDIT_COP = 100000;
 const DEFAULT_MONTHLY_BUDGET_USD = Number((DEFAULT_MONTHLY_CREDIT_COP / USD_TO_COP).toFixed(2));
 const AVG_TURN_INPUT_TOKENS = 2000;
 const AVG_TURN_OUTPUT_TOKENS = 600;
@@ -279,6 +282,29 @@ async function ensureClaudeWorkspaceTables() {
         FOREIGN KEY (user_id) REFERENCES claude_workspace_users(id) ON DELETE CASCADE
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
     `);
+
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS claude_workspace_mcps (
+        id VARCHAR(64) PRIMARY KEY,
+        user_id INT NOT NULL,
+        name VARCHAR(120) NOT NULL,
+        url VARCHAR(500) NOT NULL,
+        auth_header_enc TEXT NULL,
+        tools_cache JSON NULL,
+        enabled TINYINT(1) NOT NULL DEFAULT 1,
+        last_synced_at DATETIME NULL,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+        INDEX idx_cw_mcp_user (user_id, enabled),
+        FOREIGN KEY (user_id) REFERENCES claude_workspace_users(id) ON DELETE CASCADE
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+    `);
+
+    try {
+      await pool.query(
+        'UPDATE claude_workspace_users SET daily_message_limit = 2000 WHERE monthly_price > 0 AND daily_message_limit < 2000'
+      );
+    } catch {}
 
     try {
       await pool.query(
@@ -901,7 +927,7 @@ function registerClaudeWorkspaceRoutes(app) {
         planName = 'Claude Pro 60K',
         monthlyPrice = 60000,
         days = 30,
-        dailyMessageLimit = 300,
+        dailyMessageLimit = 2000,
         monthlyTokenBudget = 2000000,
         monthlyBudgetUsd = null,
         maxConcurrentSessions = 2,
@@ -1760,6 +1786,7 @@ function registerClaudeWorkspaceRoutes(app) {
         system_prompt: reqSystemPrompt = '',
         folder_id: reqFolderId = null,
         use_pc_bridge: usePcBridge = false,
+        allow_screen_control: allowScreenControl = true,
         attachments = []
       } = req.body || {};
 
@@ -1901,6 +1928,24 @@ function registerClaudeWorkspaceRoutes(app) {
 
       const pcBridgeInfo = usePcBridge && Number(user.cli_enabled ?? 1) === 1 ? getPcBridgeInfo(user.id) : null;
       const pcToolsActive = Boolean(pcBridgeInfo && pcBridgeInfo.online);
+      const screenToolsActive = Boolean(pcToolsActive && allowScreenControl !== false);
+
+      let mcpTools = [];
+      let mcpLookup = new Map();
+      try {
+        const mcpRes = await getActiveUserMcpTools(pool, decryptSecret, user.id);
+        mcpTools = mcpRes.anthropicTools;
+        mcpLookup = mcpRes.toolLookup;
+      } catch (mcpErr) {
+        console.warn('[Claude Workspace MCP] Error cargando MCPs activos:', mcpErr.message);
+      }
+
+      const combinedTools = [
+        ...(pcToolsActive ? PC_BRIDGE_ANTHROPIC_TOOLS : []),
+        ...(screenToolsActive ? PC_SCREEN_ANTHROPIC_TOOLS : []),
+        ...mcpTools
+      ];
+      const hasAnyTools = combinedTools.length > 0;
 
       const systemBlocks = [{ type: 'text', text: systemPrompt, cache_control: { type: 'ephemeral' } }];
       if (contextSystemText) {
@@ -1912,8 +1957,18 @@ function registerClaudeWorkspaceRoutes(app) {
           text:
             `## Puente directo al PC del usuario CONECTADO\n` +
             `Equipo: ${pcBridgeInfo.hostname || 'PC'} (${pcBridgeInfo.platform || 'OS'}) · Carpeta activa: ${pcBridgeInfo.cwd || '~'}\n` +
-            `Tienes herramientas reales para trabajar en este PC: pc_list_files, pc_read_file, pc_write_file, pc_edit_file y pc_run_command.\n` +
-            `Cuando el usuario te pida revisar archivos, crear/editar código, buscar errores o ejecutar comandos en su computadora, usa estas herramientas directamente sin pedirle que copie y pegue salidas.`
+            `Tienes herramientas reales para trabajar en este PC: pc_list_files, pc_read_file, pc_write_file, pc_edit_file y pc_run_command` +
+            (screenToolsActive
+              ? `, además de control de pantalla (pc_screenshot para ver la pantalla, pc_mouse para mover/hacer clic/scroll y pc_keyboard para escribir o presionar teclas/atajos).\nAntes de hacer clic en pantalla, toma primero una captura con pc_screenshot para obtener las coordenadas exactas.`
+              : `.\n`) +
+            `\nCuando el usuario te pida revisar archivos, crear/editar código, ejecutar comandos o interactuar con su computadora, usa estas herramientas directamente.`
+        });
+      } else {
+        systemBlocks.push({
+          type: 'text',
+          text:
+            `## Nota sobre acciones locales en el PC del usuario\n` +
+            `En este momento el PC del usuario NO está conectado a este chat. Si el usuario pide leer/editar archivos de su computadora, ejecutar comandos locales o controlar su pantalla/mouse/teclado, indícale claramente que haga clic en el botón **Conectar PC** en la barra superior de sheerit.co/claude y pegue el comando de 1 solo paso una única vez; en segundos aparecerá **Mi PC** en verde y podrás trabajar directo sobre su computadora desde este chat.`
         });
       }
 
@@ -1927,7 +1982,7 @@ function registerClaudeWorkspaceRoutes(app) {
       let inputTokens = 0;
       let outputTokens = 0;
       let cacheReadTokens = 0;
-      const maxToolSteps = pcToolsActive ? 10 : 1;
+      const maxToolSteps = hasAnyTools ? 15 : 1;
 
       for (let step = 0; step < maxToolSteps; step += 1) {
         const anthropicPayload = {
@@ -1937,8 +1992,8 @@ function registerClaudeWorkspaceRoutes(app) {
           system: systemBlocks,
           messages: anthropicMessages
         };
-        if (pcToolsActive) {
-          anthropicPayload.tools = PC_BRIDGE_ANTHROPIC_TOOLS;
+        if (hasAnyTools) {
+          anthropicPayload.tools = combinedTools;
         }
         if (isAdaptiveModel) {
           if (thinkingLevel === 'off') {
@@ -2070,13 +2125,13 @@ function registerClaudeWorkspaceRoutes(app) {
         cacheReadTokens += stepCache;
 
         const toolUses = stepBlocks.filter((b) => b && b.type === 'tool_use');
-        if (!pcToolsActive || stopReason !== 'tool_use' || toolUses.length === 0) {
+        if (!hasAnyTools || stopReason !== 'tool_use' || toolUses.length === 0) {
           break;
         }
 
         const runningCost = computeCostUsd(activeModel, inputTokens, outputTokens, cacheReadTokens);
         if (quotaBefore.remainingBudgetUsd - runningCost <= 0) {
-          const msg = '\n\n⚠️ Se alcanzó el saldo mensual mientras se ejecutaban herramientas en el PC.';
+          const msg = '\n\n⚠️ Se alcanzó el saldo mensual mientras se ejecutaban herramientas.';
           assistantText += msg;
           sendSse({ type: 'token', delta: msg });
           break;
@@ -2098,23 +2153,45 @@ function registerClaudeWorkspaceRoutes(app) {
 
         const toolResultsContent = [];
         for (const tu of toolUses) {
-          sendSse({ type: 'tool_start', toolId: tu.id, name: tu.name, input: tu.input || {} });
-          const toolRes = await dispatchPcToolCall(user.id, tu.name, tu.input || {});
+          const mcpEntry = mcpLookup.get(tu.name);
+          const displayToolName = mcpEntry ? `${mcpEntry.mcpName}:${mcpEntry.originalName}` : tu.name;
+          sendSse({ type: 'tool_start', toolId: tu.id, name: displayToolName, input: tu.input || {} });
+          const toolRes = mcpEntry
+            ? await callUserMcpTool(mcpEntry, tu.input || {})
+            : await dispatchPcToolCall(user.id, tu.name, tu.input || {});
           const resultStr = toolRes.ok
             ? (toolRes.output || 'OK')
-            : `ERROR: ${toolRes.error || 'No se pudo ejecutar en el PC'}`;
+            : `ERROR: ${toolRes.error || 'No se pudo ejecutar la herramienta'}`;
+          const imageDataUrl =
+            toolRes.imageBase64 && toolRes.imageMime
+              ? `data:${toolRes.imageMime};base64,${toolRes.imageBase64}`
+              : null;
           sendSse({
             type: 'tool_result',
             toolId: tu.id,
-            name: tu.name,
+            name: displayToolName,
             ok: Boolean(toolRes.ok),
             preview: String(resultStr).slice(0, 600),
-            cwd: toolRes.cwd || null
+            cwd: toolRes.cwd || null,
+            ...(imageDataUrl ? { imageDataUrl } : {})
           });
+          const resultPayload = toolRes.imageBase64
+            ? [
+                { type: 'text', text: String(resultStr).slice(0, 20000) },
+                {
+                  type: 'image',
+                  source: {
+                    type: 'base64',
+                    media_type: toolRes.imageMime || 'image/jpeg',
+                    data: toolRes.imageBase64
+                  }
+                }
+              ]
+            : String(resultStr).slice(0, 45000);
           toolResultsContent.push({
             type: 'tool_result',
             tool_use_id: tu.id,
-            content: String(resultStr).slice(0, 45000),
+            content: resultPayload,
             ...(toolRes.ok ? {} : { is_error: true })
           });
         }
@@ -2176,7 +2253,9 @@ function registerClaudeWorkspaceRoutes(app) {
     computeCostUsd,
     requireClaudeUser,
     ensureUserCliApiKey,
-    hashCliKey
+    hashCliKey,
+    encryptSecret,
+    decryptSecret
   });
 }
 
@@ -2220,7 +2299,7 @@ async function provisionClaudeWorkspaceAccount({
 
       await pool.query(
         `UPDATE claude_workspace_users
-         SET expires_at = ?, status = 'active', daily_message_limit = GREATEST(daily_message_limit, 300),
+         SET expires_at = ?, status = 'active', daily_message_limit = GREATEST(daily_message_limit, 2000),
              notes = ?, updated_at = NOW()
          WHERE id = ?`,
         [newExpiresAt, mergedNotes, existing.id]
@@ -2289,7 +2368,7 @@ async function provisionClaudeWorkspaceAccount({
     `INSERT INTO claude_workspace_users
      (username, display_name, phone, password_hash, plan_name, monthly_price, status, expires_at,
       daily_message_limit, monthly_token_budget, monthly_budget_usd, allowed_models, max_concurrent_sessions, cli_enabled, notes, created_by)
-     VALUES (?, ?, ?, ?, 'Claude Personal 60K', ?, 'active', ?, 300, 2000000, ?, ?, 2, 1, ?, ?)`,
+     VALUES (?, ?, ?, ?, 'Claude Personal 60K', ?, 'active', ?, 2000, 2000000, ?, ?, 2, 1, ?, ?)`,
     [
       finalUsername,
       cleanDisplay,

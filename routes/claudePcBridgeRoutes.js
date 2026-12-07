@@ -118,6 +118,75 @@ const PC_BRIDGE_ANTHROPIC_TOOLS = [
   }
 ];
 
+const PC_SCREEN_ANTHROPIC_TOOLS = [
+  {
+    name: 'pc_screenshot',
+    description:
+      'Toma una captura de pantalla actual del monitor principal del PC conectado del usuario y la devuelve como imagen junto con sus dimensiones (imgW x imgH). Úsala siempre antes de hacer clic o escribir en pantalla.',
+    input_schema: {
+      type: 'object',
+      properties: {}
+    }
+  },
+  {
+    name: 'pc_mouse',
+    description:
+      'Controla el mouse en el PC conectado del usuario (mover, clic, doble clic, clic derecho o scroll). Usa coordenadas (x, y) relativas a la última captura de pc_screenshot.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['move', 'click', 'double_click', 'right_click', 'scroll'],
+          description: 'Acción de mouse a realizar.'
+        },
+        x: {
+          type: 'number',
+          description: 'Coordenada horizontal X en píxeles de la captura.'
+        },
+        y: {
+          type: 'number',
+          description: 'Coordenada vertical Y en píxeles de la captura.'
+        },
+        deltaY: {
+          type: 'number',
+          description: 'Solo para scroll: negativo baja, positivo sube (ej. -5 o 5).'
+        }
+      },
+      required: ['action', 'x', 'y']
+    }
+  },
+  {
+    name: 'pc_keyboard',
+    description:
+      'Controla el teclado en el PC conectado del usuario: escribe texto literal (action: "type") o presiona una tecla/atajo (action: "key", ej. return, escape, tab, c con modifiers: ["command"]).',
+    input_schema: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['type', 'key'],
+          description: '"type" para escribir texto completo; "key" para una tecla especial o atajo.'
+        },
+        text: {
+          type: 'string',
+          description: 'Texto a escribir cuando action es "type".'
+        },
+        key: {
+          type: 'string',
+          description: 'Tecla cuando action es "key" (ej: return, enter, escape, tab, delete, backspace, space, up, down, left, right, o una letra como a, c, v, l, t, w).'
+        },
+        modifiers: {
+          type: 'array',
+          items: { type: 'string', enum: ['command', 'control', 'alt', 'option', 'shift'] },
+          description: 'Modificadores opcionales para atajos (ej. ["command"] en Mac o ["control"] en Windows).'
+        }
+      },
+      required: ['action']
+    }
+  }
+];
+
 function getOrCreateBridgeState(userId) {
   let state = bridgeRegistry.get(userId);
   if (!state) {
@@ -239,13 +308,28 @@ function buildBridgeAgentScript() {
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import { exec } from 'node:child_process';
+import { exec, execFile } from 'node:child_process';
 
 const HOME = os.homedir();
 const CONFIG_DIR = path.join(HOME, '.sheerit-claude');
 const CONFIG_FILE = path.join(CONFIG_DIR, 'config.json');
-const BRIDGE_VERSION = '1.0.0';
+const BRIDGE_VERSION = '1.1.0';
 const IGNORE_DIRS = new Set(['node_modules', '.git', '.next', 'dist', 'build', '.cache', '__pycache__', '.venv', 'venv']);
+let lastScreenMeta = { logicalW: 1440, logicalH: 900, imgW: 1280, imgH: 800 };
+
+function execFileAsync(bin, args, opts = {}) {
+  return new Promise((resolve, reject) => {
+    execFile(bin, args, { timeout: 30000, maxBuffer: 10 * 1024 * 1024, ...opts }, (err, stdout, stderr) => {
+      if (err) {
+        err.stdout = stdout;
+        err.stderr = stderr;
+        reject(err);
+      } else {
+        resolve({ stdout: String(stdout || ''), stderr: String(stderr || '') });
+      }
+    });
+  });
+}
 
 function loadConfig() {
   if (!fs.existsSync(CONFIG_FILE)) {
@@ -405,6 +489,186 @@ async function executeJob(job, cfg) {
       });
     }
 
+    if (toolName === 'pc_screenshot') {
+      const tmpImg = path.join(os.tmpdir(), 'sheerit_scr_' + Date.now() + '.jpg');
+      try {
+        if (process.platform === 'darwin') {
+          let logicalW = 1440;
+          let logicalH = 900;
+          try {
+            const { stdout: szOut } = await execFileAsync('osascript', [
+              '-l', 'JavaScript', '-e',
+              'ObjC.import("AppKit"); const f = $.NSScreen.mainScreen.frame.size; JSON.stringify({ w: f.width, h: f.height });'
+            ]);
+            const parsed = JSON.parse(szOut.trim());
+            if (parsed.w > 0 && parsed.h > 0) { logicalW = parsed.w; logicalH = parsed.h; }
+          } catch {}
+          await execFileAsync('screencapture', ['-x', '-t', 'jpg', tmpImg]);
+          await execFileAsync('sips', ['-Z', '1280', tmpImg]).catch(() => {});
+          let imgW = logicalW;
+          let imgH = logicalH;
+          try {
+            const { stdout: metaOut } = await execFileAsync('sips', ['-g', 'pixelWidth', '-g', 'pixelHeight', tmpImg]);
+            const wm = metaOut.match(/pixelWidth:\\s*(\\d+)/);
+            const hm = metaOut.match(/pixelHeight:\\s*(\\d+)/);
+            if (wm) imgW = Number(wm[1]);
+            if (hm) imgH = Number(hm[1]);
+          } catch {}
+          lastScreenMeta = { logicalW, logicalH, imgW, imgH };
+          const b64 = fs.readFileSync(tmpImg).toString('base64');
+          return {
+            ok: true,
+            output: 'Captura de pantalla tomada (imagen ' + imgW + 'x' + imgH + ', pantalla lógica ' + logicalW + 'x' + logicalH + '). Usa coordenadas X en [0..' + imgW + '] y Y en [0..' + imgH + '].',
+            imageBase64: b64,
+            imageMime: 'image/jpeg',
+            cwd: currentCwd
+          };
+        }
+
+        if (process.platform === 'win32') {
+          const ps = [
+            'Add-Type -AssemblyName System.Windows.Forms,System.Drawing;',
+            '$b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds;',
+            '$bmp = New-Object System.Drawing.Bitmap($b.Width, $b.Height);',
+            '$g = [System.Drawing.Graphics]::FromImage($bmp);',
+            '$g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size);',
+            '$g.Dispose();',
+            '$scale = if ($b.Width -gt 1280) { 1280.0 / $b.Width } else { 1.0 };',
+            '$nw = [int][Math]::Round($b.Width * $scale);',
+            '$nh = [int][Math]::Round($b.Height * $scale);',
+            '$res = New-Object System.Drawing.Bitmap($nw, $nh);',
+            '$g2 = [System.Drawing.Graphics]::FromImage($res);',
+            '$g2.DrawImage($bmp, 0, 0, $nw, $nh);',
+            '$g2.Dispose(); $bmp.Dispose();',
+            '$res.Save("' + tmpImg.replace(/\\\\/g, '\\\\\\\\') + '", [System.Drawing.Imaging.ImageFormat]::Jpeg);',
+            '$res.Dispose();',
+            'Write-Output (@{ logicalW=$b.Width; logicalH=$b.Height; imgW=$nw; imgH=$nh } | ConvertTo-Json -Compress);'
+          ].join(' ');
+          const { stdout } = await execFileAsync('powershell.exe', ['-NoProfile', '-Command', ps]);
+          const parsed = JSON.parse(stdout.trim());
+          lastScreenMeta = parsed;
+          const b64 = fs.readFileSync(tmpImg).toString('base64');
+          return {
+            ok: true,
+            output: 'Captura tomada (' + parsed.imgW + 'x' + parsed.imgH + ', pantalla ' + parsed.logicalW + 'x' + parsed.logicalH + ').',
+            imageBase64: b64,
+            imageMime: 'image/jpeg',
+            cwd: currentCwd
+          };
+        }
+
+        await execFileAsync('scrot', [tmpImg]).catch(() => execFileAsync('import', ['-window', 'root', tmpImg]));
+        const b64 = fs.readFileSync(tmpImg).toString('base64');
+        return { ok: true, output: 'Captura de pantalla tomada en Linux.', imageBase64: b64, imageMime: 'image/jpeg', cwd: currentCwd };
+      } catch (scrErr) {
+        return {
+          ok: false,
+          error: 'No se pudo capturar la pantalla (en macOS verifica Privacidad -> Grabación de pantalla para Terminal/Node): ' + (scrErr.stderr || scrErr.message),
+          cwd: currentCwd
+        };
+      } finally {
+        try { if (fs.existsSync(tmpImg)) fs.unlinkSync(tmpImg); } catch {}
+      }
+    }
+
+    if (toolName === 'pc_mouse') {
+      const action = String(input.action || 'click');
+      const rawX = Number(input.x || 0);
+      const rawY = Number(input.y || 0);
+      const scaleX = lastScreenMeta.imgW > 0 ? lastScreenMeta.logicalW / lastScreenMeta.imgW : 1;
+      const scaleY = lastScreenMeta.imgH > 0 ? lastScreenMeta.logicalH / lastScreenMeta.imgH : 1;
+      const x = Math.round(rawX * scaleX);
+      const y = Math.round(rawY * scaleY);
+      const deltaY = Number(input.deltaY || -5);
+
+      if (process.platform === 'darwin') {
+        const jxa = [
+          'ObjC.import("CoreGraphics");',
+          'const pt = { x: ' + x + ', y: ' + y + ' };',
+          'function post(type, btn, clickCount) {',
+          '  const e = $.CGEventCreateMouseEvent(null, type, pt, btn);',
+          '  if (clickCount) $.CGEventSetIntegerValueField(e, $.kCGMouseEventClickState, clickCount);',
+          '  $.CGEventPost($.kCGHIDEventTap, e);',
+          '}',
+          'post($.kCGEventMouseMoved, $.kCGMouseButtonLeft, 0);',
+          action === 'click' ? 'post($.kCGEventLeftMouseDown, $.kCGMouseButtonLeft, 1); post($.kCGEventLeftMouseUp, $.kCGMouseButtonLeft, 1);' : '',
+          action === 'double_click' ? 'post($.kCGEventLeftMouseDown, $.kCGMouseButtonLeft, 1); post($.kCGEventLeftMouseUp, $.kCGMouseButtonLeft, 1); post($.kCGEventLeftMouseDown, $.kCGMouseButtonLeft, 2); post($.kCGEventLeftMouseUp, $.kCGMouseButtonLeft, 2);' : '',
+          action === 'right_click' ? 'post($.kCGEventRightMouseDown, $.kCGMouseButtonRight, 1); post($.kCGEventRightMouseUp, $.kCGMouseButtonRight, 1);' : '',
+          action === 'scroll' ? 'const se = $.CGEventCreateScrollWheelEvent(null, $.kCGScrollEventUnitLine, 1, ' + Math.round(deltaY) + '); $.CGEventPost($.kCGHIDEventTap, se);' : ''
+        ].filter(Boolean).join(' ');
+        await execFileAsync('osascript', ['-l', 'JavaScript', '-e', jxa]);
+        return { ok: true, output: 'Mouse ' + action + ' ejecutado en (' + x + ', ' + y + ').', cwd: currentCwd };
+      }
+
+      if (process.platform === 'win32') {
+        const ps = [
+          '$sig = "[DllImport(\\"user32.dll\\")] public static extern bool SetCursorPos(int X, int Y); [DllImport(\\"user32.dll\\")] public static extern void mouse_event(uint f, uint dx, uint dy, int d, UIntPtr e);";',
+          '$u = Add-Type -MemberDefinition $sig -Name WinMouse -Namespace Sheerit -PassThru;',
+          '$u::SetCursorPos(' + x + ', ' + y + ') | Out-Null;',
+          action === 'click' ? '$u::mouse_event(2,0,0,0,[UIntPtr]::Zero); $u::mouse_event(4,0,0,0,[UIntPtr]::Zero);' : '',
+          action === 'double_click' ? '$u::mouse_event(2,0,0,0,[UIntPtr]::Zero); $u::mouse_event(4,0,0,0,[UIntPtr]::Zero); Start-Sleep -Milliseconds 60; $u::mouse_event(2,0,0,0,[UIntPtr]::Zero); $u::mouse_event(4,0,0,0,[UIntPtr]::Zero);' : '',
+          action === 'right_click' ? '$u::mouse_event(8,0,0,0,[UIntPtr]::Zero); $u::mouse_event(16,0,0,0,[UIntPtr]::Zero);' : '',
+          action === 'scroll' ? '$u::mouse_event(2048,0,0,' + Math.round(deltaY * 120) + ',[UIntPtr]::Zero);' : ''
+        ].filter(Boolean).join(' ');
+        await execFileAsync('powershell.exe', ['-NoProfile', '-Command', ps]);
+        return { ok: true, output: 'Mouse ' + action + ' ejecutado en (' + x + ', ' + y + ').', cwd: currentCwd };
+      }
+
+      const xdoArgs = ['mousemove', String(x), String(y)];
+      if (action === 'click') xdoArgs.push('click', '1');
+      else if (action === 'double_click') xdoArgs.push('click', '--repeat', '2', '1');
+      else if (action === 'right_click') xdoArgs.push('click', '3');
+      else if (action === 'scroll') xdoArgs.push('click', deltaY < 0 ? '5' : '4');
+      await execFileAsync('xdotool', xdoArgs);
+      return { ok: true, output: 'Mouse ' + action + ' ejecutado en (' + x + ', ' + y + ').', cwd: currentCwd };
+    }
+
+    if (toolName === 'pc_keyboard') {
+      const action = String(input.action || 'type');
+      const modifiers = Array.isArray(input.modifiers) ? input.modifiers.map((m) => String(m).toLowerCase()) : [];
+
+      if (process.platform === 'darwin') {
+        if (action === 'type') {
+          const text = String(input.text || '');
+          const escaped = text.replace(/\\\\/g, '\\\\\\\\').replace(/"/g, '\\\\"');
+          await execFileAsync('osascript', ['-e', 'tell application "System Events" to keystroke "' + escaped + '"']);
+          return { ok: true, output: 'Texto escrito (' + text.length + ' chars).', cwd: currentCwd };
+        }
+        const keyLower = String(input.key || 'return').toLowerCase();
+        const keyCodes = { return: 36, enter: 36, tab: 48, space: 49, delete: 51, backspace: 51, escape: 53, left: 123, right: 124, down: 125, up: 126 };
+        const modList = modifiers.map((m) => (m === 'alt' ? 'option down' : m + ' down'));
+        const usingClause = modList.length > 0 ? ' using {' + modList.join(', ') + '}' : '';
+        const stmt = keyCodes[keyLower] !== undefined
+          ? 'tell application "System Events" to key code ' + keyCodes[keyLower] + usingClause
+          : 'tell application "System Events" to keystroke "' + keyLower.replace(/"/g, '') + '"' + usingClause;
+        await execFileAsync('osascript', ['-e', stmt]);
+        return { ok: true, output: 'Tecla ejecutada: ' + (modifiers.length ? modifiers.join('+') + '+' : '') + keyLower, cwd: currentCwd };
+      }
+
+      if (process.platform === 'win32') {
+        let sendStr = '';
+        if (action === 'type') {
+          sendStr = String(input.text || '').replace(/[+^%~(){}]/g, '{$&}');
+        } else {
+          const keyLower = String(input.key || 'enter').toLowerCase();
+          const map = { return: '{ENTER}', enter: '{ENTER}', tab: '{TAB}', escape: '{ESC}', delete: '{DEL}', backspace: '{BS}', space: ' ', up: '{UP}', down: '{DOWN}', left: '{LEFT}', right: '{RIGHT}' };
+          const prefix = modifiers.map((m) => (m === 'control' || m === 'command' ? '^' : m === 'shift' ? '+' : m === 'alt' || m === 'option' ? '%' : '')).join('');
+          sendStr = prefix + (map[keyLower] || keyLower);
+        }
+        const ps = "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('" + sendStr.replace(/'/g, "''") + "')";
+        await execFileAsync('powershell.exe', ['-NoProfile', '-Command', ps]);
+        return { ok: true, output: 'Teclado ejecutado en Windows.', cwd: currentCwd };
+      }
+
+      if (action === 'type') {
+        await execFileAsync('xdotool', ['type', '--delay', '10', String(input.text || '')]);
+      } else {
+        const combo = [...modifiers.map((m) => (m === 'command' ? 'super' : m === 'control' ? 'ctrl' : m)), String(input.key || 'Return')].join('+');
+        await execFileAsync('xdotool', ['key', combo]);
+      }
+      return { ok: true, output: 'Teclado ejecutado en Linux.', cwd: currentCwd };
+    }
+
     return { ok: false, error: 'Herramienta desconocida: ' + toolName, cwd: currentCwd };
   } catch (err) {
     return { ok: false, error: err?.message || String(err), cwd: currentCwd };
@@ -456,7 +720,8 @@ async function main() {
             ok: Boolean(result.ok),
             output: result.output || '',
             error: result.error || '',
-            cwd: result.cwd || cwd
+            cwd: result.cwd || cwd,
+            ...(result.imageBase64 ? { imageBase64: result.imageBase64, imageMime: result.imageMime || 'image/jpeg' } : {})
           })
         }).catch(() => {});
       }
@@ -669,6 +934,220 @@ Write-Host ""
 Write-Host "Listo! Tu PC quedo conectado con sheerit.co/claude." -ForegroundColor Green
 Write-Host "Carpeta activa: $defaultCwd" -ForegroundColor Gray
 `;
+}
+
+function assertSafeMcpUrl(rawUrl) {
+  let parsed;
+  try {
+    parsed = new URL(String(rawUrl || '').trim());
+  } catch {
+    throw new Error('La URL del servidor MCP no es válida.');
+  }
+  if (parsed.protocol !== 'https:') {
+    throw new Error('Solo se permiten servidores MCP sobre HTTPS (https://...).');
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (
+    host === 'localhost' ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    host === '0.0.0.0' ||
+    host === '::1' ||
+    host.startsWith('127.') ||
+    host.startsWith('10.') ||
+    host.startsWith('192.168.') ||
+    host.startsWith('169.254.') ||
+    /^172\.(1[6-9]|2\d|3[0-1])\./.test(host) ||
+    host.startsWith('fc') ||
+    host.startsWith('fd') ||
+    host.startsWith('fe80')
+  ) {
+    throw new Error('Por seguridad no se permiten direcciones privadas o locales en servidores MCP remotos.');
+  }
+  return parsed.toString();
+}
+
+function buildMcpAuthHeaders(authHeader) {
+  const headers = {
+    'Content-Type': 'application/json',
+    Accept: 'application/json, text/event-stream'
+  };
+  if (authHeader && String(authHeader).trim()) {
+    const clean = String(authHeader).trim();
+    const colonIdx = clean.indexOf(':');
+    if (colonIdx > 0 && !clean.toLowerCase().startsWith('bearer ') && /^[a-zA-Z0-9-]+$/.test(clean.slice(0, colonIdx).trim())) {
+      headers[clean.slice(0, colonIdx).trim()] = clean.slice(colonIdx + 1).trim();
+    } else if (/^(bearer|basic|token)\s+/i.test(clean)) {
+      headers.Authorization = clean;
+    } else {
+      headers.Authorization = `Bearer ${clean}`;
+    }
+  }
+  return headers;
+}
+
+async function parseMcpRpcResponse(res) {
+  const ctype = String(res.headers.get('content-type') || '').toLowerCase();
+  const rawText = await res.text();
+  if (!res.ok) {
+    throw new Error(`El servidor MCP respondió HTTP ${res.status}: ${rawText.slice(0, 220)}`);
+  }
+  if (ctype.includes('text/event-stream') || rawText.includes('data:')) {
+    const lines = rawText.split('\n');
+    let lastJson = null;
+    for (const ln of lines) {
+      const t = ln.trim();
+      if (!t.startsWith('data:')) continue;
+      const payload = t.slice(5).trim();
+      if (!payload || payload === '[DONE]') continue;
+      try {
+        lastJson = JSON.parse(payload);
+      } catch {}
+    }
+    if (lastJson) return lastJson;
+  }
+  try {
+    return JSON.parse(rawText);
+  } catch {
+    throw new Error('Respuesta no JSON del servidor MCP: ' + rawText.slice(0, 180));
+  }
+}
+
+async function mcpJsonRpc(url, authHeader, method, params = {}, sessionId = null) {
+  const headers = buildMcpAuthHeaders(authHeader);
+  if (sessionId) headers['mcp-session-id'] = sessionId;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 25000);
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: Date.now() + Math.floor(Math.random() * 1000),
+        method,
+        params
+      }),
+      signal: controller.signal
+    });
+    const nextSessionId = res.headers.get('mcp-session-id') || sessionId;
+    const rpc = await parseMcpRpcResponse(res);
+    if (rpc?.error) {
+      throw new Error(rpc.error.message || JSON.stringify(rpc.error));
+    }
+    return { result: rpc?.result ?? rpc, sessionId: nextSessionId };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function discoverMcpTools(url, authHeader = null) {
+  let sessionId = null;
+  try {
+    const init = await mcpJsonRpc(url, authHeader, 'initialize', {
+      protocolVersion: '2024-11-05',
+      capabilities: {},
+      clientInfo: { name: 'sheerit-claude-workspace', version: '1.0.0' }
+    });
+    sessionId = init.sessionId;
+  } catch {
+    // Algunos servidores MCP stateless responden directo a tools/list
+  }
+  const listed = await mcpJsonRpc(url, authHeader, 'tools/list', {}, sessionId);
+  const rawTools = Array.isArray(listed.result?.tools) ? listed.result.tools : [];
+  return rawTools.slice(0, 40).map((t) => ({
+    name: String(t.name || '').trim().slice(0, 80),
+    description: String(t.description || '').trim().slice(0, 600),
+    input_schema:
+      t.inputSchema && typeof t.inputSchema === 'object'
+        ? t.inputSchema
+        : { type: 'object', properties: {} }
+  })).filter((t) => t.name);
+}
+
+async function getActiveUserMcpTools(pool, decryptSecret, userId) {
+  const anthropicTools = [];
+  const toolLookup = new Map();
+  const [rows] = await pool.query(
+    'SELECT id, name, url, auth_header_enc, tools_cache FROM claude_workspace_mcps WHERE user_id = ? AND enabled = 1 ORDER BY updated_at DESC LIMIT 10',
+    [Number(userId)]
+  );
+  for (const row of rows || []) {
+    let tools = [];
+    try {
+      tools = typeof row.tools_cache === 'string' ? JSON.parse(row.tools_cache) : (Array.isArray(row.tools_cache) ? row.tools_cache : []);
+    } catch {}
+    const shortId = String(row.id || '').replace(/[^a-zA-Z0-9]/g, '').slice(-6) || 'srv';
+    const authHeader = row.auth_header_enc ? decryptSecret(row.auth_header_enc) : null;
+    for (const t of tools) {
+      if (!t || !t.name) continue;
+      const cleanName = String(t.name).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 46);
+      const anthropicName = `mcp_${shortId}_${cleanName}`.slice(0, 64);
+      if (toolLookup.has(anthropicName)) continue;
+      anthropicTools.push({
+        name: anthropicName,
+        description: `[MCP: ${row.name}] ${t.description || t.name}`.slice(0, 900),
+        input_schema:
+          t.input_schema && typeof t.input_schema === 'object' && t.input_schema.type === 'object'
+            ? t.input_schema
+            : { type: 'object', properties: {} }
+      });
+      toolLookup.set(anthropicName, {
+        mcpId: row.id,
+        mcpName: row.name,
+        url: row.url,
+        authHeader,
+        originalName: t.name
+      });
+    }
+  }
+  return { anthropicTools, toolLookup };
+}
+
+async function callUserMcpTool(toolEntry, args = {}) {
+  try {
+    const safeUrl = assertSafeMcpUrl(toolEntry.url);
+    let sessionId = null;
+    try {
+      const init = await mcpJsonRpc(safeUrl, toolEntry.authHeader, 'initialize', {
+        protocolVersion: '2024-11-05',
+        capabilities: {},
+        clientInfo: { name: 'sheerit-claude-workspace', version: '1.0.0' }
+      });
+      sessionId = init.sessionId;
+    } catch {}
+
+    const called = await mcpJsonRpc(
+      safeUrl,
+      toolEntry.authHeader,
+      'tools/call',
+      { name: toolEntry.originalName, arguments: args && typeof args === 'object' ? args : {} },
+      sessionId
+    );
+    const contentArr = Array.isArray(called.result?.content) ? called.result.content : [];
+    const textParts = [];
+    let imageBase64 = null;
+    let imageMime = null;
+    for (const item of contentArr) {
+      if (item?.type === 'text' && item.text) textParts.push(String(item.text));
+      else if (item?.type === 'image' && item.data && !imageBase64) {
+        imageBase64 = String(item.data);
+        imageMime = String(item.mimeType || 'image/png');
+      } else if (item) {
+        textParts.push(JSON.stringify(item));
+      }
+    }
+    const output = textParts.length > 0 ? textParts.join('\n') : JSON.stringify(called.result || {});
+    return {
+      ok: !called.result?.isError,
+      output: output.slice(0, 45000),
+      error: called.result?.isError ? output.slice(0, 4000) : '',
+      imageBase64,
+      imageMime
+    };
+  } catch (err) {
+    return { ok: false, output: '', error: `Error MCP (${toolEntry.mcpName}): ${err.message}` };
+  }
 }
 
 function mapProxyModel(requestedModel, allowedModels, defaultModel) {
@@ -913,11 +1392,11 @@ function registerClaudePcBridgeRoutes(app, deps) {
     });
   });
 
-  app.post('/api/claude-code/bridge/result', express.json({ limit: '5mb' }), authenticateCliApiKey, (req, res) => {
+  app.post('/api/claude-code/bridge/result', express.json({ limit: '10mb' }), authenticateCliApiKey, (req, res) => {
     const user = req.cliUser;
     const state = getOrCreateBridgeState(user.id);
     state.lastSeenAt = Date.now();
-    const { jobId, ok, output = '', error = '', cwd = null } = req.body || {};
+    const { jobId, ok, output = '', error = '', cwd = null, imageBase64 = null, imageMime = null } = req.body || {};
     if (cwd) state.cwd = String(cwd).slice(0, 500);
 
     const entry = state.inflight.get(String(jobId || ''));
@@ -928,10 +1407,155 @@ function registerClaudePcBridgeRoutes(app, deps) {
         ok: Boolean(ok),
         output: String(output || ''),
         error: String(error || ''),
-        cwd: state.cwd || null
+        cwd: state.cwd || null,
+        imageBase64: typeof imageBase64 === 'string' && imageBase64.length > 0 ? imageBase64 : null,
+        imageMime: typeof imageMime === 'string' && imageMime.length > 0 ? imageMime : null
       });
     }
     res.json({ success: true });
+  });
+
+  // ==========================================
+  // 3B. SERVIDORES MCP REMOTOS (/api/claude-workspace/mcps*)
+  // ==========================================
+
+  app.get('/api/claude-workspace/mcps', requireClaudeUser, async (req, res) => {
+    try {
+      const [rows] = await pool.query(
+        `SELECT id, name, url, tools_cache, enabled, last_synced_at, created_at, updated_at,
+                (auth_header_enc IS NOT NULL AND auth_header_enc <> '') AS has_auth
+         FROM claude_workspace_mcps
+         WHERE user_id = ?
+         ORDER BY updated_at DESC`,
+        [req.claudeUser.id]
+      );
+      const mcps = (rows || []).map((r) => {
+        let tools = [];
+        try {
+          tools = typeof r.tools_cache === 'string' ? JSON.parse(r.tools_cache) : (Array.isArray(r.tools_cache) ? r.tools_cache : []);
+        } catch {}
+        return {
+          id: r.id,
+          name: r.name,
+          url: r.url,
+          enabled: Boolean(r.enabled),
+          hasAuth: Boolean(r.has_auth),
+          tools,
+          toolCount: tools.length,
+          lastSyncedAt: r.last_synced_at
+        };
+      });
+      res.json({ success: true, mcps });
+    } catch (err) {
+      res.status(500).json({ success: false, message: err.message });
+    }
+  });
+
+  app.post('/api/claude-workspace/mcps', express.json(), requireClaudeUser, async (req, res) => {
+    try {
+      const name = String(req.body?.name || '').trim().slice(0, 120);
+      const rawUrl = String(req.body?.url || '').trim().slice(0, 500);
+      const rawAuth = String(req.body?.authHeader || '').trim().slice(0, 1000);
+      if (!name) return res.status(400).json({ success: false, message: 'Escribe un nombre para el servidor MCP.' });
+      const safeUrl = assertSafeMcpUrl(rawUrl);
+
+      let discovered = [];
+      let syncWarning = null;
+      try {
+        discovered = await discoverMcpTools(safeUrl, rawAuth || null);
+      } catch (syncErr) {
+        syncWarning = syncErr.message;
+      }
+
+      const id = `mcp_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
+      const authEnc = rawAuth ? deps.encryptSecret(rawAuth) : null;
+      await pool.query(
+        `INSERT INTO claude_workspace_mcps (id, user_id, name, url, auth_header_enc, tools_cache, enabled, last_synced_at)
+         VALUES (?, ?, ?, ?, ?, ?, 1, NOW())`,
+        [id, req.claudeUser.id, name, safeUrl, authEnc, JSON.stringify(discovered)]
+      );
+
+      res.json({
+        success: true,
+        mcp: {
+          id,
+          name,
+          url: safeUrl,
+          enabled: true,
+          hasAuth: Boolean(authEnc),
+          tools: discovered,
+          toolCount: discovered.length
+        },
+        syncWarning
+      });
+    } catch (err) {
+      res.status(400).json({ success: false, message: err.message });
+    }
+  });
+
+  app.post('/api/claude-workspace/mcps/:id/sync', requireClaudeUser, async (req, res) => {
+    try {
+      const mcpId = String(req.params.id || '').trim();
+      const [rows] = await pool.query(
+        'SELECT * FROM claude_workspace_mcps WHERE id = ? AND user_id = ? LIMIT 1',
+        [mcpId, req.claudeUser.id]
+      );
+      if (!rows || rows.length === 0) {
+        return res.status(404).json({ success: false, message: 'Servidor MCP no encontrado.' });
+      }
+      const row = rows[0];
+      const safeUrl = assertSafeMcpUrl(row.url);
+      const authHeader = row.auth_header_enc ? deps.decryptSecret(row.auth_header_enc) : null;
+      const discovered = await discoverMcpTools(safeUrl, authHeader);
+      await pool.query(
+        'UPDATE claude_workspace_mcps SET tools_cache = ?, last_synced_at = NOW() WHERE id = ? AND user_id = ?',
+        [JSON.stringify(discovered), mcpId, req.claudeUser.id]
+      );
+      res.json({ success: true, tools: discovered, toolCount: discovered.length });
+    } catch (err) {
+      res.status(400).json({ success: false, message: err.message });
+    }
+  });
+
+  app.patch('/api/claude-workspace/mcps/:id', express.json(), requireClaudeUser, async (req, res) => {
+    try {
+      const mcpId = String(req.params.id || '').trim();
+      const sets = [];
+      const params = [];
+      if (req.body?.enabled !== undefined) {
+        sets.push('enabled = ?');
+        params.push(req.body.enabled ? 1 : 0);
+      }
+      if (req.body?.name !== undefined) {
+        const cleanName = String(req.body.name || '').trim().slice(0, 120);
+        if (cleanName) {
+          sets.push('name = ?');
+          params.push(cleanName);
+        }
+      }
+      if (req.body?.authHeader !== undefined) {
+        const rawAuth = String(req.body.authHeader || '').trim().slice(0, 1000);
+        sets.push('auth_header_enc = ?');
+        params.push(rawAuth ? deps.encryptSecret(rawAuth) : null);
+      }
+      if (sets.length > 0) {
+        params.push(mcpId, req.claudeUser.id);
+        await pool.query(`UPDATE claude_workspace_mcps SET ${sets.join(', ')} WHERE id = ? AND user_id = ?`, params);
+      }
+      res.json({ success: true });
+    } catch (err) {
+      res.status(500).json({ success: false, message: err.message });
+    }
+  });
+
+  app.delete('/api/claude-workspace/mcps/:id', requireClaudeUser, async (req, res) => {
+    try {
+      const mcpId = String(req.params.id || '').trim();
+      await pool.query('DELETE FROM claude_workspace_mcps WHERE id = ? AND user_id = ?', [mcpId, req.claudeUser.id]);
+      res.json({ success: true });
+    } catch (err) {
+      res.status(500).json({ success: false, message: err.message });
+    }
   });
 
   // ==========================================
@@ -1119,8 +1743,11 @@ function registerClaudePcBridgeRoutes(app, deps) {
 module.exports = {
   registerClaudePcBridgeRoutes,
   PC_BRIDGE_ANTHROPIC_TOOLS,
+  PC_SCREEN_ANTHROPIC_TOOLS,
   isPcBridgeOnline,
   getPcBridgeInfo,
   disconnectPcBridge,
-  dispatchPcToolCall
+  dispatchPcToolCall,
+  getActiveUserMcpTools,
+  callUserMcpTool
 };
