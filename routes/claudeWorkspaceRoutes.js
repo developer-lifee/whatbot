@@ -14,6 +14,13 @@ const {
   getActiveUserMcpTools,
   callUserMcpTool
 } = require('./claudePcBridgeRoutes');
+const {
+  registerClaudeBrowserBridgeRoutes,
+  BROWSER_EXTENSION_ANTHROPIC_TOOLS,
+  getBrowserBridgeInfo,
+  disconnectBrowserBridge,
+  dispatchBrowserToolCall
+} = require('./claudeBrowserBridgeRoutes');
 
 const CLAUDE_MODELS = [
   {
@@ -2192,6 +2199,8 @@ function registerClaudeWorkspaceRoutes(app) {
       const pcBridgeInfo = usePcBridge && Number(user.cli_enabled ?? 1) === 1 ? getPcBridgeInfo(user.id) : null;
       const pcToolsActive = Boolean(pcBridgeInfo && pcBridgeInfo.online);
       const screenToolsActive = Boolean(pcToolsActive && allowScreenControl !== false);
+      const browserBridgeInfo = req.body?.useBrowserBridge !== false ? getBrowserBridgeInfo(user.id) : null;
+      const browserToolsActive = Boolean(browserBridgeInfo && browserBridgeInfo.online);
 
       let mcpTools = [];
       let mcpLookup = new Map();
@@ -2206,6 +2215,7 @@ function registerClaudeWorkspaceRoutes(app) {
       const webToolsActive = req.body?.enableWeb !== false;
       const combinedTools = [
         ...(webToolsActive ? WEB_SERVER_TOOLS : []),
+        ...(browserToolsActive ? BROWSER_EXTENSION_ANTHROPIC_TOOLS : []),
         ...(pcToolsActive ? PC_BRIDGE_ANTHROPIC_TOOLS : []),
         ...(screenToolsActive ? PC_SCREEN_ANTHROPIC_TOOLS : []),
         ...mcpTools
@@ -2215,6 +2225,24 @@ function registerClaudeWorkspaceRoutes(app) {
       const systemBlocks = [{ type: 'text', text: systemPrompt, cache_control: { type: 'ephemeral' } }];
       if (contextSystemText) {
         systemBlocks.push({ type: 'text', text: contextSystemText, cache_control: { type: 'ephemeral' } });
+      }
+      if (browserToolsActive) {
+        systemBlocks.push({
+          type: 'text',
+          text:
+            `## Extensión de Navegador Chrome CONECTADA (Control DOM directo — ultra rápido)\n` +
+            `Pestañas abiertas: ${browserBridgeInfo.tabsCount || 0}` +
+            (browserBridgeInfo.activeTitle ? ` · Pestaña activa: "${browserBridgeInfo.activeTitle}" (${browserBridgeInfo.activeUrl || ''})` : '') +
+            `\nTienes control REAL y directo del DOM del navegador del usuario (con sus sesiones ya iniciadas): browser_list_tabs, browser_read_dom, browser_click, browser_type, browser_navigate, browser_scroll y browser_screenshot.\n` +
+            `REGLA DE ORO: Para cualquier tarea en páginas web (paneles, GitHub, Gmail, formularios, archivos web), usa SIEMPRE browser_read_dom + browser_click(ref) + browser_type(ref) en lugar de capturas de pantalla (pc_screenshot/pc_mouse), porque el DOM es 10x más rápido, preciso y económico. Usa browser_screenshot solo si realmente necesitas verificar algo visual.`
+        });
+      } else {
+        systemBlocks.push({
+          type: 'text',
+          text:
+            `## Nota sobre control directo del navegador (DOM)\n` +
+            `La extensión **Chrome** aún no está conectada en este chat. Si el usuario quiere que navegues, hagas clic o modifiques paneles web con su sesión abierta de forma rápida por DOM (sin capturas lentas), indícale que haga clic en el botón **Chrome** en la barra superior de sheerit.co/claude para descargar e instalar la extensión pre-configurada en 30 segundos.`
+        });
       }
       if (pcToolsActive) {
         systemBlocks.push({
@@ -2531,7 +2559,9 @@ function registerClaudeWorkspaceRoutes(app) {
           sendSse({ type: 'tool_start', toolId: tu.id, name: displayToolName, input: tu.input || {} });
           const toolRes = mcpEntry
             ? await callUserMcpTool(mcpEntry, tu.input || {})
-            : await dispatchPcToolCall(user.id, tu.name, tu.input || {});
+            : (String(tu.name || '').startsWith('browser_')
+              ? await dispatchBrowserToolCall(user.id, tu.name, tu.input || {})
+              : await dispatchPcToolCall(user.id, tu.name, tu.input || {}));
           const resultStr = toolRes.ok
             ? (toolRes.output || 'OK')
             : `ERROR: ${toolRes.error || 'No se pudo ejecutar la herramienta'}`;
@@ -2654,6 +2684,16 @@ function registerClaudeWorkspaceRoutes(app) {
     hashCliKey,
     encryptSecret,
     decryptSecret
+  });
+
+  // Registrar rutas de Extensión Chrome DOM (/api/claude-code/browser/* y /api/claude-workspace/browser-*)
+  registerClaudeBrowserBridgeRoutes(app, {
+    pool,
+    ensureClaudeWorkspaceTables,
+    requireClaudeUser,
+    verifySessionToken,
+    hashCliKey,
+    ensureUserCliApiKey
   });
 }
 
