@@ -1806,11 +1806,31 @@ async function sendBulkCharges(client, records, requesterId = null, userStates =
   }
 
   let exitosos = 0;
+  let consecutiveFailures = 0;
+  const MAX_CONSECUTIVE_FAILURES = 3;
+  const greetingVariants = [
+    (n, v) => `🤖 *Aviso de Cobro*\nHola ${n}, esperamos te encuentres muy bien.\nTe escribimos de Sheerit para recordarte que ${v}.`,
+    (n, v) => `🤖 *Recordatorio de Renovación*\n¡Hola ${n}! Esperamos que estés teniendo un excelente día.\nPasamos por aquí de parte de Sheerit para recordarte que ${v}.`,
+    (n, v) => `🤖 *Aviso de Renovación Sheerit*\nHola ${n}, ¿cómo estás?\nTe recordamos con cariño que ${v}.`,
+    (n, v) => `🤖 *Recordatorio Sheerit*\n¡Hola ${n}! Te saludamos desde el equipo de Sheerit.\nQueríamos avisarte que ${v}.`
+  ];
   for (const r of records) {
     if (!options?.ignoreSleep && isBotSleepingFromDisk()) {
       console.warn(`⏸️ [Auto-Billing] Bot puesto en pausa (bot_sleep_state.json). Deteniendo envío restante (${exitosos} enviado(s)).`);
       break;
     }
+
+    // Circuit-breaker de salud: verificar que WhatsApp Web siga CONNECTED antes de enviar otro cobro
+    try {
+      const waState = await Promise.race([
+        client.getState(),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('getState_timeout')), 8000))
+      ]).catch(() => null);
+      if (waState !== 'CONNECTED') {
+        console.error(`🛑 [Auto-Billing Circuit-Breaker] WhatsApp no está CONNECTED (estado=${waState}). Deteniendo lote tras ${exitosos} envío(s) para proteger la línea.`);
+        break;
+      }
+    } catch (_) {}
 
     const dest = r.phone + '@c.us';
     const p10 = normalizePhone10(r.phone);
@@ -1996,9 +2016,43 @@ async function sendBulkCharges(client, records, requesterId = null, userStates =
             console.log(`[Billing Anti-Ban] 🛑 Omitido cobro a ${r.name} (${r.phone}): ${deliverCheck.reason}`);
             continue;
         }
-        const customMessage = `🤖 *Aviso de Cobro*\nHola ${r.name}, esperamos te encuentres muy bien.\nTe escribimos de Sheerit para recordarte que ${vencimientoTxt}.\n\nServicio(s): ${servicesToPrint}${totalText}\n\nEscribe *3* en este chat para conocer el desglose detallado (precios, combos y correos) o ver otros medios. ¡Gracias por preferirnos!`;
-        await safeSend(null, customMessage, dest, client);
-        
+
+        // Si el cliente ya tiene un hilo único @lid activo en chats, enviar directamente a ese @lid
+        // para evitar crear sesiones Signal paralelas @c.us que producen "Esperando mensaje. Esto puede tomar tiempo".
+        let preferredSendJid = dest;
+        let resolvedLidJid = null;
+        try {
+            const { pool } = require('./database');
+            const cleanDigits = String(r.phone || '').replace(/\D/g, '');
+            const [chatRows] = await pool.query(
+                `SELECT chat_id FROM chats
+                 WHERE (customer_phone = ? OR customer_phone = ?)
+                   AND chat_id LIKE '%@lid'
+                 ORDER BY last_message_time DESC
+                 LIMIT 2`,
+                [cleanDigits, cleanDigits.startsWith('57') ? cleanDigits.slice(2) : `57${cleanDigits}`]
+            );
+            if (chatRows && chatRows.length === 1 && chatRows[0].chat_id) {
+                resolvedLidJid = chatRows[0].chat_id;
+                preferredSendJid = resolvedLidJid;
+            }
+        } catch (_) {}
+
+        const greetingFn = greetingVariants[exitosos % greetingVariants.length];
+        const customMessage = `${greetingFn(r.name, vencimientoTxt)}\n\nServicio(s): ${servicesToPrint}${totalText}\n\nEscribe *3* en este chat para conocer el desglose detallado (precios, combos y correos) o ver otros medios. ¡Gracias por preferirnos!`;
+        const sendResult = await safeSend(null, customMessage, preferredSendJid, client);
+        if (!sendResult) {
+            consecutiveFailures++;
+            console.warn(`[Billing Anti-Ban] ⚠️ Envío fallido/timeout para ${r.phone} (fallos seguidos: ${consecutiveFailures}/${MAX_CONSECUTIVE_FAILURES}).`);
+            if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
+                console.error(`🛑 [Auto-Billing Circuit-Breaker] ${consecutiveFailures} fallos consecutivos de envío. Abortando lote tras ${exitosos} cobro(s) exitoso(s) para proteger la línea.`);
+                break;
+            }
+            await new Promise(resolve => setTimeout(resolve, 15000));
+            continue;
+        }
+        consecutiveFailures = 0;
+
         if (userStates) {
             const st = userStates.get(dest);
             const stateStr = (typeof st === 'object') ? st.state : st;
@@ -2020,18 +2074,10 @@ async function sendBulkCharges(client, records, requesterId = null, userStates =
             console.log(`[Auto-Billing] Persisted cobro total $${totalSum} for ${dest} in userStates.`);
 
             // Sincronizar también con el JID tipo LID (@lid) si este cliente se comunica por privacidad LID
-            try {
-                const { pool } = require('./database');
-                const cleanDigits = String(r.phone).replace(/\D/g, '');
-                const [chatRows] = await pool.query(
-                    'SELECT chat_id FROM chats WHERE (customer_phone = ? OR customer_phone = ?) AND chat_id LIKE "%@lid" LIMIT 1',
-                    [cleanDigits, cleanDigits.startsWith('57') ? cleanDigits.slice(2) : `57${cleanDigits}`]
-                );
-                if (chatRows && chatRows.length > 0 && chatRows[0].chat_id) {
-                    userStates.set(chatRows[0].chat_id, cobroStateObj);
-                    console.log(`[Auto-Billing] Synchronized cobro state to LID chat: ${chatRows[0].chat_id}`);
-                }
-            } catch (syncErr) { }
+            if (resolvedLidJid) {
+                userStates.set(resolvedLidJid, cobroStateObj);
+                console.log(`[Auto-Billing] Synchronized cobro state to LID chat: ${resolvedLidJid}`);
+            }
         }
         exitosos++;
         if (p10) {
@@ -2039,11 +2085,23 @@ async function sendBulkCharges(client, records, requesterId = null, userStates =
             saveBillingSentTodaySet(todayIso, sentTodaySet);
         }
     } catch(e) {
-        console.error(`[Billing] Error enviando cobro a ${dest}:`, e.message);
+        consecutiveFailures++;
+        console.error(`[Billing] Error enviando cobro a ${dest} (fallos seguidos: ${consecutiveFailures}/${MAX_CONSECUTIVE_FAILURES}):`, e.message);
+        if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
+            console.error(`🛑 [Auto-Billing Circuit-Breaker] Abortando lote por ${consecutiveFailures} errores consecutivos.`);
+            break;
+        }
     }
-    
-    // Pausa de seguridad (3s anti-spam)
-    await new Promise(resolve => setTimeout(resolve, 3000));
+
+    // Ritmo humano anti-ban: 18 a 32 segundos aleatorios entre cada cobro + pausa larga (60-90s) cada 10 envíos
+    if (exitosos > 0 && exitosos % 10 === 0) {
+        const batchCooldownMs = 60000 + Math.floor(Math.random() * 30000);
+        console.log(`🛡️ [Billing Anti-Ban] Lote de ${exitosos} cobros completado. Pausa de respiración de ${(batchCooldownMs / 1000).toFixed(0)}s...`);
+        await new Promise(resolve => setTimeout(resolve, batchCooldownMs));
+    } else {
+        const humanDelayMs = 18000 + Math.floor(Math.random() * 14000);
+        await new Promise(resolve => setTimeout(resolve, humanDelayMs));
+    }
   }
   return exitosos;
 }

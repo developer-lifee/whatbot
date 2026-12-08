@@ -1526,8 +1526,49 @@ async function isPaymentReceipt(mediaData, chatHistory = "") {
 
     const hasExplicitBankPayment = ['pago realizado', 'transferencia exitosa', 'comprobante de transferencia', 'bold', 'nequi', 'daviplata', 'bancolombia'].some(term => descLower.includes(term));
     if (isLoginOrCodeScreen && !hasExplicitBankPayment) {
-      console.log(`[isPaymentReceipt] 🛡️ Imagen descartada como comprobante (es pantalla de login/2FA/código): "${descLower.slice(0, 100)}..."`);
-      return { isReceipt: false, amount: null, bank: null, destinationKey: null, destinationName: null, isCodeScreen: true };
+      let inferredCodePlatform = null;
+      if (descLower.includes('netflix') || descLower.includes('hogar con netflix') || descLower.includes('ver temporalmente') || descLower.includes('tu tv no forma parte')) {
+        inferredCodePlatform = 'netflix';
+      } else if (descLower.includes('disney') || descLower.includes('star+') || descLower.includes('estoy fuera de casa')) {
+        inferredCodePlatform = 'disney';
+      } else if (descLower.includes('claude') || descLower.includes('anthropic')) {
+        inferredCodePlatform = 'claude';
+      } else if (descLower.includes('prime video') || descLower.includes('amazon')) {
+        inferredCodePlatform = 'amazon';
+      } else if (descLower.includes('chatgpt') || descLower.includes('openai')) {
+        inferredCodePlatform = 'chatgpt';
+      } else if (descLower.includes('hbo') || /\bmax\b/.test(descLower)) {
+        inferredCodePlatform = 'max';
+      } else if (descLower.includes('apple')) {
+        inferredCodePlatform = 'apple';
+      }
+
+      const hasPreOtpTrigger = [
+        'ver temporalmente', 'estoy de viaje', 'fuera de casa', 'actualizar hogar',
+        'tu tv no forma parte', 'no forma parte del hogar', 'esta es mi cuenta',
+        'puedes obtener un código', 'puedes obtener un codigo', 'obtener código', 'obtener codigo',
+        'enviar código', 'enviar codigo', 'enviar correo', 'enviar email', 'send email', 'send code'
+      ].some(t => descLower.includes(t));
+      const hasAwaitingCodeInput = [
+        'ingresa el código', 'ingresa el codigo', 'introduce el código', 'introduce el codigo',
+        'enter the code', 'enter code', 'te enviamos un código', 'te enviamos un codigo',
+        'enviamos un código', 'enviamos un codigo', 'enviamos un enlace', 'código de 6 dígitos',
+        'codigo de 6 digitos', 'código de 4 dígitos', 'codigo de 4 digitos', 'casilla', 'campos para'
+      ].some(t => descLower.includes(t));
+      const screenStage = (hasPreOtpTrigger && !hasAwaitingCodeInput) ? 'pre_otp_action' : 'awaiting_code_input';
+
+      console.log(`[isPaymentReceipt] 🛡️ Imagen descartada como comprobante (pantalla=${inferredCodePlatform || 'desconocida'}, etapa=${screenStage}): "${descLower.slice(0, 100)}..."`);
+      return {
+        isReceipt: false,
+        amount: null,
+        bank: null,
+        destinationKey: null,
+        destinationName: null,
+        isCodeScreen: true,
+        inferredPlatform: inferredCodePlatform,
+        ocrDescription: imageDescription,
+        screenStage
+      };
     }
 
     // 2. Pasar la descripción a DeepSeek para la clasificación estructurada

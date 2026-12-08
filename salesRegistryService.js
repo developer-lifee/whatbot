@@ -521,6 +521,16 @@ async function recordNewSale(userId, userState, paymentMethod, overrideMonths = 
             }
 
             // 0. CASO CLAUDE PERSONAL (ESPACIO PRIVADO - sheerit.co/claude): Provisión automática en MariaDB
+            // Evaluar también totalPaidNum / checkAmount cuando expandedItems.length === 1 (ej. comprobante $60.000
+            // sin item.price explícito) para evitar entregar por error credenciales compartidas de CLAUDE PRO.
+            const effectiveClaudePrice = itemPriceNum > 0
+                ? itemPriceNum
+                : (expandedItems.length === 1 ? (totalPaidNum || Number(userState.checkAmount || userState.ocrAmount || 0)) : 0);
+            const isExplicitSharedHighClaude = lowerName.includes('max') || lowerName.includes('x5') || lowerName.includes('5x') || lowerName.includes('ultra') || lowerName.includes('20x') || lowerName.includes('25x');
+            const isClaudePersonalByPrice = !isExplicitSharedHighClaude && (
+                (effectiveClaudePrice >= 58000 && effectiveClaudePrice <= 62000) ||
+                (effectiveClaudePrice >= 3500 && effectiveClaudePrice <= 4500 && (lowerName.includes('prueba') || planName.toLowerCase().includes('prueba')))
+            );
             const isClaudePersonalItem = lowerName.includes('claude') && (
                 lowerName.includes('personal') ||
                 lowerName.includes('privad') ||
@@ -528,7 +538,8 @@ async function recordNewSale(userId, userState, paymentMethod, overrideMonths = 
                 lowerName.includes('workspace') ||
                 planName.toLowerCase().includes('personal') ||
                 planName.toLowerCase().includes('privad') ||
-                (itemPriceNum === 60000 && !lowerName.includes('max'))
+                planName.toLowerCase().includes('espacio') ||
+                isClaudePersonalByPrice
             );
 
             if (isClaudePersonalItem) {

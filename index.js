@@ -990,13 +990,14 @@ app.post('/api/netflix/verify', async (req, res) => {
                 ) : null;
 
                 // Priorizar enlace de actualización si existe o si no hay confirmación posterior
+                // NOTA: item.time son MINUTOS transcurridos desde que llegó el correo (menor = más reciente)
                 if (updateMail && confirmedMail) {
-                    const updateTime = new Date(updateMail.time || updateMail.date || 0).getTime();
-                    const confirmedTime = new Date(confirmedMail.time || confirmedMail.date || 0).getTime();
-                    if (updateTime >= confirmedTime || forceRefresh) {
+                    const updateMins = typeof updateMail.time === 'number' ? updateMail.time : 9999;
+                    const confirmedMins = typeof confirmedMail.time === 'number' ? confirmedMail.time : 9999;
+                    if (updateMins <= confirmedMins || forceRefresh) {
                         link = updateMail.link;
                         code = updateMail.code;
-                        console.log(`[NETFLIX API] Found newer Netflix Hogar link for ${netflixAcct.correo}: Link=${link}`);
+                        console.log(`[NETFLIX API] Found newer Netflix Hogar link for ${netflixAcct.correo} (${updateMins}m vs ${confirmedMins}m): Link=${link}`);
                         break;
                     } else {
                         isConfirmed = true;
@@ -9871,9 +9872,60 @@ REGLAS:
     }
 
     // --- GENERAL CODE INTERCEPTOR (Netflix, Disney+, Max, Amazon, GPT, Apple, etc.) ---
-    async function tryHandleVerificationCodeRequest(rawInputText, hasVisualMedia = false, isCodeScreenFromImage = false) {
+    async function tryHandleVerificationCodeRequest(rawInputText, hasVisualMedia = false, isCodeScreenFromImage = false, codeScreenMeta = null) {
         const lowerBody = String(rawInputText || '').trim().toLowerCase();
         if (!lowerBody && !isCodeScreenFromImage) return false;
+
+        // Si la imagen muestra una pantalla PREVIA a generar el código/enlace (ej. Netflix "Ver temporalmente" / "Actualizar Hogar",
+        // Disney+ "Estoy fuera de casa", botón "Enviar código/correo" aún sin presionar), indicar PRIMERO el paso a paso
+        // antes de consultar el buzón o preguntar genéricamente de qué cuenta necesita el código.
+        if (isCodeScreenFromImage && codeScreenMeta && codeScreenMeta.screenStage === 'pre_otp_action') {
+            const prePlat = String(codeScreenMeta.inferredPlatform || '').toLowerCase();
+            const preDesc = String(codeScreenMeta.ocrDescription || '').toLowerCase();
+            try {
+                const { getAccountsByPhone } = require('./apiService');
+                const preAccounts = await getAccountsByPhone(realPhone, foundName).catch(() => []);
+                const matchedAcc = prePlat
+                    ? (preAccounts || []).find(a => (a.Streaming || '').toLowerCase().includes(prePlat))
+                    : null;
+                const mailHint = matchedAcc && matchedAcc.correo
+                    ? `\n📧 *Tu cuenta registrada:* \`${String(matchedAcc.correo).trim().toLowerCase()}\``
+                    : '';
+
+                if (prePlat === 'netflix' || preDesc.includes('netflix') || preDesc.includes('ver temporalmente') || preDesc.includes('hogar')) {
+                    const phoneDigits = String(realPhone || '').replace(/\D/g, '');
+                    const portalLink = phoneDigits ? `https://sheerit.co/actualizar?tel=${phoneDigits}` : 'https://sheerit.co/actualizar';
+                    await message.reply(
+                        `🤖 ¡Hola! Veo en tu captura que todavía falta solicitar el código/enlace en pantalla (no es que tu clave esté mal 😉).${mailHint}\n\n` +
+                        `Sigue estos pasos primero:\n` +
+                        `1️⃣ En tu TV o pantalla, presiona *"Ver temporalmente"* (o *"Actualizar Hogar"* / *"Esta es mi cuenta"*).\n` +
+                        `2️⃣ En la siguiente pantalla, elige *"Enviar email"* o *"Enviar código"*.\n` +
+                        `3️⃣ Apenas lo envíes, entra aquí para recibir tu código/enlace al instante: ${portalLink} (o escríbeme *"ya lo envié"* / *"código"*). 📲✨`
+                    );
+                    return true;
+                }
+
+                if (prePlat === 'disney' || preDesc.includes('disney') || preDesc.includes('fuera de casa')) {
+                    await message.reply(
+                        `🤖 ¡Hola! Veo en tu captura que primero debes solicitar el código desde tu pantalla.${mailHint}\n\n` +
+                        `1️⃣ Selecciona *"Estoy fuera de casa"* o *"Actualizar Hogar"*.\n` +
+                        `2️⃣ Presiona *"Enviar código"* al correo.\n` +
+                        `3️⃣ Apenas te muestre la casilla para digitar el código, escríbeme *"código disney"* (o *"ya lo envié"*) y te lo entrego al instante. 📲✨`
+                    );
+                    return true;
+                }
+
+                const platTitle = prePlat ? prePlat.toUpperCase() : 'tu plataforma';
+                await message.reply(
+                    `🤖 ¡Hola! Veo en tu pantalla de *${platTitle}* que primero debes presionar el botón para enviar el código o enlace al correo.${mailHint}\n\n` +
+                    `1️⃣ Presiona *"Enviar código"* / *"Enviar correo"* / *"Continuar"* en tu pantalla.\n` +
+                    `2️⃣ Apenas lo presiones, escríbeme aquí *"código${prePlat ? ' ' + prePlat : ''}"* y validamos el buzón al instante para entregártelo. 📲✨`
+                );
+                return true;
+            } catch (preErr) {
+                console.warn('[Code Interceptor pre_otp_action] Error guiando paso a paso:', preErr.message);
+            }
+        }
 
         const wantsCodeKeywords = [
             'código', 'codigo', 'codigoo', 'codigooo', 'actualizar hogar', 'mi codigo', 'mi código',
@@ -10156,13 +10208,19 @@ REGLAS:
                     inferredPlatform: validChecks.map(c => c.inferredPlatform).find(Boolean) || validChecks[0].inferredPlatform || null
                 };
             }
-            const hasCodeScreenImage = checks.some(c => c && c.isCodeScreen === true);
-            const codeScreenPlatform = checks.map(c => c && c.inferredPlatform).find(Boolean) || check.inferredPlatform || '';
-            console.log(`[PAYMENT INTERCEPTOR DEBUG] Result check: isReceipt=${check.isReceipt}, isCodeScreen=${hasCodeScreenImage}, amount=${check.amount}, bank=${check.bank}, platform=${check.inferredPlatform}, receipts=${Array.isArray(check.receipts) ? check.receipts.length : 1}`);
+            const codeScreenCheck = checks.find(c => c && c.isCodeScreen === true) || null;
+            const hasCodeScreenImage = Boolean(codeScreenCheck);
+            const codeScreenPlatform = (codeScreenCheck && codeScreenCheck.inferredPlatform) || checks.map(c => c && c.inferredPlatform).find(Boolean) || check.inferredPlatform || '';
+            const codeScreenMeta = codeScreenCheck ? {
+                inferredPlatform: codeScreenPlatform,
+                ocrDescription: codeScreenCheck.ocrDescription || '',
+                screenStage: codeScreenCheck.screenStage || 'awaiting_code_input'
+            } : null;
+            console.log(`[PAYMENT INTERCEPTOR DEBUG] Result check: isReceipt=${check.isReceipt}, isCodeScreen=${hasCodeScreenImage}, stage=${codeScreenMeta?.screenStage || 'n/a'}, amount=${check.amount}, bank=${check.bank}, platform=${codeScreenPlatform || check.inferredPlatform}, receipts=${Array.isArray(check.receipts) ? check.receipts.length : 1}`);
 
             if (!check.isReceipt && (cleanBody || hasCodeScreenImage)) {
                 const codeInputText = [cleanBody, codeScreenPlatform].filter(Boolean).join(' ').trim();
-                if (await tryHandleVerificationCodeRequest(codeInputText, true, hasCodeScreenImage)) {
+                if (await tryHandleVerificationCodeRequest(codeInputText, true, hasCodeScreenImage, codeScreenMeta)) {
                     return;
                 }
             }
@@ -10516,12 +10574,28 @@ REGLAS:
                                 userId
                             });
 
-                            const match = await findMatchingPayment(check.amount, 60, userId, {
+                            const paymentMatchMeta = {
                                 reference: (typeof receiptCheck !== 'undefined' && receiptCheck && receiptCheck.ref) || check.transactionReference || null,
                                 receiptDateISO: (typeof receiptCheck !== 'undefined' && receiptCheck && receiptCheck.receiptDateISO) || check.receiptDate || null,
                                 bank: check.bank || null,
                                 payerName: check.payerName || (typeof foundName !== 'undefined' ? foundName : null) || null
-                            }); // Ventana de 60 min
+                            };
+                            let match = await findMatchingPayment(check.amount, 60, userId, paymentMatchMeta); // Ventana de 60 min
+                            // Si es Bre-V / QR Negocios / Bancolombia y el correo del banco viene retrasado unos segundos,
+                            // esperar 8s y reintentar silenciosamente ANTES de responder con el aviso manual.
+                            if (!match) {
+                                const rawKeyQuick = String(check.destinationKey || '').replace(/[\s\-\.]/g, '');
+                                const rawNameQuick = String(check.destinationName || '').toUpperCase();
+                                const rawBankQuick = String(check.bank || '').toLowerCase();
+                                const isFastAutoPayment = ['0087387259', '46772753713', '1032936324'].some(k => rawKeyQuick.includes(k)) ||
+                                    rawNameQuick.includes('SHEERIT') || rawNameQuick.includes('ESTEBAN AVILA') ||
+                                    /bancolombia|bre-?b|bre-?v/.test(rawBankQuick);
+                                if (isFastAutoPayment && check.amount) {
+                                    console.log(`[PAYMENT AUTO-VALIDATE] ⏳ Primer intento sin match para Bre-V/QR ($${check.amount}). Esperando 8s y reintentando antes de escalar...`);
+                                    await new Promise(r => setTimeout(r, 8000));
+                                    match = await findMatchingPayment(check.amount, 60, userId, paymentMatchMeta);
+                                }
+                            }
                             if (match) {
                                 console.log(`[PAYMENT AUTO-VALIDATE] ✅ Match encontrado en Gmail para @${userId} (${check.amount})`);
 
@@ -10933,9 +11007,15 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
                 await message.reply(replyText);
 
                 // Si el comprobante era de un método automático (Bre-V, QR, Bancolombia),
-                // programar reintentos en segundo plano (15s, 35s, 60s) por si el correo del banco viene con retraso
+                // programar reintentos en segundo plano (20s, 45s, 90s, 150s) por si el correo del banco viene con retraso
                 if (isAutoMethod && check.amount) {
-                    const retryDelays = [15000, 35000, 60000];
+                    const retryMeta = {
+                        reference: (typeof receiptCheck !== 'undefined' && receiptCheck && receiptCheck.ref) || check.transactionReference || null,
+                        receiptDateISO: (typeof receiptCheck !== 'undefined' && receiptCheck && receiptCheck.receiptDateISO) || check.receiptDate || null,
+                        bank: check.bank || null,
+                        payerName: check.payerName || (typeof foundName !== 'undefined' ? foundName : null) || null
+                    };
+                    const retryDelays = [20000, 45000, 90000, 150000];
                     retryDelays.forEach(delayMs => {
                         setTimeout(async () => {
                             try {
@@ -10943,7 +11023,7 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
                                 if (!currSt || currSt.state !== 'awaiting_payment_confirmation') return;
 
                                 const { findMatchingPayment } = require('./gmailService');
-                                const match = await findMatchingPayment(check.amount, 60, userId);
+                                const match = await findMatchingPayment(check.amount, 90, userId, retryMeta);
                                 if (match && match.id) {
                                     console.log(`[PAYMENT AUTO-RETRY] 🎉 ¡Pago encontrado en Gmail tras ${delayMs/1000}s para ${userId}!`);
                                     const valRes = await executePaymentValidation(
@@ -13398,6 +13478,12 @@ const globalMessageQueue = [];
 let isProcessingGlobalQueue = false;
 
 async function addToGlobalProcessingQueue(userId, batch) {
+    // Descartar lotes vacíos de sincronización/sistema antes de encolarlos para no trabar la cola con delays al cambiar de número
+    const msgsArr = Array.isArray(batch) ? batch : (batch ? [batch] : []);
+    const hasActionableMsg = msgsArr.some(m => m && ((m.body && String(m.body).trim() !== '') || m.hasMedia));
+    if (!hasActionableMsg) {
+        return;
+    }
     globalMessageQueue.push({ userId, batch });
     triggerGlobalQueueProcessing();
 }

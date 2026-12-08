@@ -237,9 +237,11 @@ async function findMatchingPaymentInAccount(email, query, targetAmount, toleranc
                         const emailDateISO = dateMatch
                             ? `${dateMatch[3]}-${dateMatch[2]}-${dateMatch[1]}`
                             : new Date(internalDate - 5 * 3600 * 1000).toISOString().slice(0, 10);
+                        const internalDateBogotaISO = new Date(internalDate - 5 * 3600 * 1000).toISOString().slice(0, 10);
 
-                        // Validar fecha del comprobante contra fecha real del correo
-                        if (expectedDateISO && emailDateISO !== expectedDateISO) {
+                        // Validar fecha del comprobante contra fecha real del correo (aceptar también fecha de recepción en Bogotá
+                        // por si el banco formatea Fecha: como MM/DD/YYYY en vez de DD/MM/YYYY)
+                        if (expectedDateISO && emailDateISO !== expectedDateISO && internalDateBogotaISO !== expectedDateISO) {
                             continue;
                         }
                         // Validar identificador único (Referencia o Tx ID) solo cuando el comprobante trae referencia nativa Nequi (M########).
