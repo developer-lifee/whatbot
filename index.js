@@ -5848,6 +5848,14 @@ client.on('ready', () => {
         console.error('❌ Error inicializando scheduler winback:', wbErr.message);
     }
 
+    // Iniciar Motor Automático de Prospección Software IA (Labor #23, solo en turno de Carol)
+    try {
+        const { initSoftwareUpsellScheduler } = require('./services/softwareUpsellCampaignService');
+        initSoftwareUpsellScheduler(() => client, () => currentWhatsappStatus, () => getGlobalBotSleepState(true));
+    } catch (suErr) {
+        console.error('❌ Error inicializando scheduler software-upsell:', suErr.message);
+    }
+
     // Iniciar Auto-Liquidación de Nómina (3 días de gracia después de fin de mes)
     try {
         const { initAutoPayrollScheduler } = require('./services/autoPayrollService');
