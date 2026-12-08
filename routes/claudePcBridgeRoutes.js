@@ -317,14 +317,259 @@ function buildBridgeAgentScript() {
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import { exec, execFile } from 'node:child_process';
+import { exec, execFile, spawn } from 'node:child_process';
 
 const HOME = os.homedir();
 const CONFIG_DIR = path.join(HOME, '.sheerit-claude');
 const CONFIG_FILE = path.join(CONFIG_DIR, 'config.json');
-const BRIDGE_VERSION = '1.1.1';
+const HUD_STATE_FILE = path.join(CONFIG_DIR, 'hud_state.json');
+const BRIDGE_VERSION = '1.2.0';
 const IGNORE_DIRS = new Set(['node_modules', '.git', '.next', 'dist', 'build', '.cache', '__pycache__', '.venv', 'venv']);
 let lastScreenMeta = { logicalW: 1440, logicalH: 900, imgW: 1280, imgH: 800 };
+
+let winWorkerProc = null;
+let winWorkerBuf = '';
+let winWorkerSeq = 0;
+const winWorkerPending = new Map();
+let winHudProc = null;
+let winHudScriptReady = false;
+
+function ensureWinWorkerScript() {
+  if (!fs.existsSync(CONFIG_DIR)) fs.mkdirSync(CONFIG_DIR, { recursive: true });
+  const scriptPath = path.join(CONFIG_DIR, 'win_worker_v120.ps1');
+  const lines = [
+    '[Console]::InputEncoding = [System.Text.Encoding]::UTF8',
+    '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
+    'Add-Type -AssemblyName System.Windows.Forms,System.Drawing',
+    "$sig = '[DllImport(\\"user32.dll\\")] public static extern bool SetCursorPos(int X, int Y); [DllImport(\\"user32.dll\\")] public static extern void mouse_event(uint f, uint dx, uint dy, int d, UIntPtr e);'",
+    '$winMouse = Add-Type -MemberDefinition $sig -Name WinMouseFast -Namespace Sheerit -PassThru',
+    '$jpegCodec = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object { $_.MimeType -eq "image/jpeg" } | Select-Object -First 1',
+    '$encParams = New-Object System.Drawing.Imaging.EncoderParameters(1)',
+    '$encParams.Param[0] = New-Object System.Drawing.Imaging.EncoderParameter([System.Drawing.Imaging.Encoder]::Quality, [long]65)',
+    'while (($line = [Console]::In.ReadLine()) -ne $null) {',
+    '  if ([string]::IsNullOrWhiteSpace($line)) { continue }',
+    '  $reqId = 0',
+    '  try {',
+    '    $req = $line | ConvertFrom-Json',
+    '    $reqId = $req.id',
+    '    if ($req.cmd -eq "screenshot") {',
+    '      $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds',
+    '      $bmp = New-Object System.Drawing.Bitmap($b.Width, $b.Height)',
+    '      $g = [System.Drawing.Graphics]::FromImage($bmp)',
+    '      $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)',
+    '      $g.Dispose()',
+    '      $scale = if ($b.Width -gt 1280) { 1280.0 / $b.Width } else { 1.0 }',
+    '      $nw = [int][Math]::Round($b.Width * $scale)',
+    '      $nh = [int][Math]::Round($b.Height * $scale)',
+    '      $res = New-Object System.Drawing.Bitmap($nw, $nh)',
+    '      $g2 = [System.Drawing.Graphics]::FromImage($res)',
+    '      $g2.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic',
+    '      $g2.DrawImage($bmp, 0, 0, $nw, $nh)',
+    '      $g2.Dispose(); $bmp.Dispose()',
+    '      if ($jpegCodec -ne $null) { $res.Save([string]$req.outPath, $jpegCodec, $encParams) } else { $res.Save([string]$req.outPath, [System.Drawing.Imaging.ImageFormat]::Jpeg) }',
+    '      $res.Dispose()',
+    '      Write-Output (@{ id=$reqId; ok=$true; logicalW=$b.Width; logicalH=$b.Height; imgW=$nw; imgH=$nh } | ConvertTo-Json -Compress)',
+    '    } elseif ($req.cmd -eq "mouse") {',
+    '      $x = [int]$req.x; $y = [int]$req.y',
+    '      $winMouse::SetCursorPos($x, $y) | Out-Null',
+    '      if ($req.action -eq "click") {',
+    '        $winMouse::mouse_event(2,0,0,0,[UIntPtr]::Zero); $winMouse::mouse_event(4,0,0,0,[UIntPtr]::Zero)',
+    '      } elseif ($req.action -eq "double_click") {',
+    '        $winMouse::mouse_event(2,0,0,0,[UIntPtr]::Zero); $winMouse::mouse_event(4,0,0,0,[UIntPtr]::Zero)',
+    '        Start-Sleep -Milliseconds 60',
+    '        $winMouse::mouse_event(2,0,0,0,[UIntPtr]::Zero); $winMouse::mouse_event(4,0,0,0,[UIntPtr]::Zero)',
+    '      } elseif ($req.action -eq "right_click") {',
+    '        $winMouse::mouse_event(8,0,0,0,[UIntPtr]::Zero); $winMouse::mouse_event(16,0,0,0,[UIntPtr]::Zero)',
+    '      } elseif ($req.action -eq "scroll") {',
+    '        $winMouse::mouse_event(2048,0,0,[int]$req.delta,[UIntPtr]::Zero)',
+    '      }',
+    '      Write-Output (@{ id=$reqId; ok=$true } | ConvertTo-Json -Compress)',
+    '    } elseif ($req.cmd -eq "keyboard") {',
+    '      [System.Windows.Forms.SendKeys]::SendWait([string]$req.sendStr)',
+    '      Write-Output (@{ id=$reqId; ok=$true } | ConvertTo-Json -Compress)',
+    '    } else {',
+    '      Write-Output (@{ id=$reqId; ok=$false; error="Comando desconocido" } | ConvertTo-Json -Compress)',
+    '    }',
+    '  } catch {',
+    '    Write-Output (@{ id=$reqId; ok=$false; error=$_.Exception.Message } | ConvertTo-Json -Compress)',
+    '  }',
+    '  [Console]::Out.Flush()',
+    '}'
+  ];
+  fs.writeFileSync(scriptPath, lines.join('\\r\\n'), 'utf8');
+  return scriptPath;
+}
+
+function getWinFastWorker() {
+  if (winWorkerProc && !winWorkerProc.killed && winWorkerProc.exitCode === null) {
+    return winWorkerProc;
+  }
+  const scriptPath = ensureWinWorkerScript();
+  winWorkerBuf = '';
+  const child = spawn('powershell.exe', ['-STA', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', scriptPath], {
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true
+  });
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', (chunk) => {
+    winWorkerBuf += chunk;
+    let idx;
+    while ((idx = winWorkerBuf.indexOf('\\n')) !== -1) {
+      const line = winWorkerBuf.slice(0, idx).trim();
+      winWorkerBuf = winWorkerBuf.slice(idx + 1);
+      if (!line) continue;
+      try {
+        const msg = JSON.parse(line);
+        const entry = winWorkerPending.get(msg.id);
+        if (entry) {
+          winWorkerPending.delete(msg.id);
+          clearTimeout(entry.timer);
+          if (msg.ok) entry.resolve(msg);
+          else entry.reject(new Error(msg.error || 'Error en worker Windows'));
+        }
+      } catch {}
+    }
+  });
+  const cleanupWorker = (reason) => {
+    if (winWorkerProc === child) winWorkerProc = null;
+    for (const [id, entry] of winWorkerPending.entries()) {
+      clearTimeout(entry.timer);
+      entry.reject(new Error(reason));
+      winWorkerPending.delete(id);
+    }
+  };
+  child.on('error', (err) => cleanupWorker('Win worker error: ' + err.message));
+  child.on('exit', (code) => cleanupWorker('Win worker closed (' + code + ')'));
+  winWorkerProc = child;
+  return child;
+}
+
+function callWinFastWorker(payload) {
+  return new Promise((resolve, reject) => {
+    try {
+      const child = getWinFastWorker();
+      const id = ++winWorkerSeq;
+      const timer = setTimeout(() => {
+        winWorkerPending.delete(id);
+        try { child.kill(); } catch {}
+        if (winWorkerProc === child) winWorkerProc = null;
+        reject(new Error('Timeout en worker rápido Windows'));
+      }, 8000);
+      winWorkerPending.set(id, { resolve, reject, timer });
+      child.stdin.write(JSON.stringify({ id, ...payload }) + '\\n', 'utf8');
+    } catch (err) {
+      reject(err);
+    }
+  });
+}
+
+function ensureWinHud() {
+  if (process.platform !== 'win32') return;
+  if (winHudProc && !winHudProc.killed && winHudProc.exitCode === null) return;
+  try {
+    if (!fs.existsSync(CONFIG_DIR)) fs.mkdirSync(CONFIG_DIR, { recursive: true });
+    const hudScript = path.join(CONFIG_DIR, 'win_hud_v120.ps1');
+    if (!winHudScriptReady) {
+      const psLines = [
+        'param([int]$ParentPid, [string]$StatePath)',
+        'Add-Type -AssemblyName System.Windows.Forms,System.Drawing',
+        '$cs = @"',
+        'using System;',
+        'using System.Windows.Forms;',
+        'public class SheeritHudForm : Form {',
+        '  protected override bool ShowWithoutActivation { get { return true; } }',
+        '  protected override CreateParams CreateParams {',
+        '    get {',
+        '      CreateParams cp = base.CreateParams;',
+        '      cp.ExStyle |= 0x08000000 | 0x00000080;',
+        '      return cp;',
+        '    }',
+        '  }',
+        '}',
+        '"@',
+        'Add-Type -TypeDefinition $cs -ReferencedAssemblies System.Windows.Forms',
+        '$form = New-Object SheeritHudForm',
+        '$form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None',
+        '$form.TopMost = $true',
+        '$form.ShowInTaskbar = $false',
+        '$form.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual',
+        '$form.Size = New-Object System.Drawing.Size(270, 34)',
+        '$form.BackColor = [System.Drawing.Color]::FromArgb(17, 24, 39)',
+        '$form.Opacity = 0.92',
+        '$wa = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea',
+        '$form.Location = New-Object System.Drawing.Point(($wa.Right - 286), ($wa.Top + 14))',
+        '$lbl = New-Object System.Windows.Forms.Label',
+        '$lbl.Dock = [System.Windows.Forms.DockStyle]::Fill',
+        '$lbl.TextAlign = [System.Drawing.ContentAlignment]::MiddleCenter',
+        '$lbl.Font = New-Object System.Drawing.Font("Segoe UI", 9, [System.Drawing.FontStyle]::Bold)',
+        '$lbl.ForeColor = [System.Drawing.Color]::FromArgb(251, 191, 36)',
+        '$lbl.Text = "Claude listo"',
+        '$form.Controls.Add($lbl)',
+        '$form.Visible = $false',
+        '$timer = New-Object System.Windows.Forms.Timer',
+        '$timer.Interval = 150',
+        '$lastTs = -1',
+        '$timer.Add_Tick({',
+        '  if ($ParentPid -gt 0) {',
+        '    $p = Get-Process -Id $ParentPid -ErrorAction SilentlyContinue',
+        '    if ($null -eq $p) { $timer.Stop(); $form.Close(); [System.Windows.Forms.Application]::Exit(); return }',
+        '  }',
+        '  if (-not (Test-Path $StatePath)) { return }',
+        '  try {',
+        '    $raw = Get-Content -LiteralPath $StatePath -Raw -Encoding UTF8 -ErrorAction Stop',
+        '    if ([string]::IsNullOrWhiteSpace($raw)) { return }',
+        '    $st = $raw | ConvertFrom-Json',
+        '    $nowMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()',
+        '    if ($st.mode -eq "hidden") {',
+        '      if ($form.Visible) { $form.Visible = $false }',
+        '      return',
+        '    }',
+        '    if ($st.mode -eq "idle" -and ($nowMs - [long]$st.ts) -gt 2200) {',
+        '      if ($form.Visible) { $form.Visible = $false }',
+        '      return',
+        '    }',
+        '    if ($st.ts -ne $lastTs) {',
+        '      $lastTs = $st.ts',
+        '      if ($st.mode -eq "idle") {',
+        '        $lbl.ForeColor = [System.Drawing.Color]::FromArgb(52, 211, 153)',
+        '      } else {',
+        '        $lbl.ForeColor = [System.Drawing.Color]::FromArgb(251, 191, 36)',
+        '      }',
+        '      $lbl.Text = [string]$st.label',
+        '    }',
+        '    if (-not $form.Visible) { $form.Visible = $true }',
+        '  } catch {}',
+        '})',
+        '$timer.Start()',
+        '[System.Windows.Forms.Application]::Run()'
+      ];
+      fs.writeFileSync(hudScript, psLines.join('\\r\\n'), 'utf8');
+      winHudScriptReady = true;
+    }
+    const hudProc = spawn('powershell.exe', [
+      '-STA', '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden',
+      '-ExecutionPolicy', 'Bypass', '-File', hudScript,
+      '-ParentPid', String(process.pid),
+      '-StatePath', HUD_STATE_FILE
+    ], {
+      stdio: 'ignore',
+      windowsHide: true,
+      detached: false
+    });
+    hudProc.on('exit', () => { if (winHudProc === hudProc) winHudProc = null; });
+    hudProc.on('error', () => { if (winHudProc === hudProc) winHudProc = null; });
+    winHudProc = hudProc;
+  } catch {}
+}
+
+function setDesktopHudState(mode, label = '') {
+  if (process.platform !== 'win32') return;
+  try {
+    if (!fs.existsSync(CONFIG_DIR)) fs.mkdirSync(CONFIG_DIR, { recursive: true });
+    fs.writeFileSync(HUD_STATE_FILE, JSON.stringify({ mode, label, ts: Date.now() }), 'utf8');
+    if (mode !== 'hidden') ensureWinHud();
+  } catch {}
+}
 
 function execFileAsync(bin, args, opts = {}) {
   return new Promise((resolve, reject) => {
@@ -540,31 +785,37 @@ async function executeJob(job, cfg) {
         }
 
         if (process.platform === 'win32') {
-          const ps = [
-            'Add-Type -AssemblyName System.Windows.Forms,System.Drawing',
-            '$b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds',
-            '$bmp = New-Object System.Drawing.Bitmap($b.Width, $b.Height)',
-            '$g = [System.Drawing.Graphics]::FromImage($bmp)',
-            '$g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)',
-            '$g.Dispose()',
-            '$scale = if ($b.Width -gt 1280) { 1280.0 / $b.Width } else { 1.0 }',
-            '$nw = [int][Math]::Round($b.Width * $scale)',
-            '$nh = [int][Math]::Round($b.Height * $scale)',
-            '$res = New-Object System.Drawing.Bitmap($nw, $nh)',
-            '$g2 = [System.Drawing.Graphics]::FromImage($res)',
-            '$g2.DrawImage($bmp, 0, 0, $nw, $nh)',
-            '$g2.Dispose(); $bmp.Dispose()',
-            "$res.Save('" + tmpImg.replace(/'/g, "''") + "', [System.Drawing.Imaging.ImageFormat]::Jpeg)",
-            '$res.Dispose()',
-            'Write-Output (@{ logicalW=$b.Width; logicalH=$b.Height; imgW=$nw; imgH=$nh } | ConvertTo-Json -Compress)'
-          ].join('\\n');
-          const { stdout } = await runWinPs(ps);
-          const parsed = JSON.parse(stdout.trim());
-          lastScreenMeta = parsed;
+          let parsed = null;
+          try {
+            parsed = await callWinFastWorker({ cmd: 'screenshot', outPath: tmpImg });
+          } catch {
+            const ps = [
+              'Add-Type -AssemblyName System.Windows.Forms,System.Drawing',
+              '$b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds',
+              '$bmp = New-Object System.Drawing.Bitmap($b.Width, $b.Height)',
+              '$g = [System.Drawing.Graphics]::FromImage($bmp)',
+              '$g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)',
+              '$g.Dispose()',
+              '$scale = if ($b.Width -gt 1280) { 1280.0 / $b.Width } else { 1.0 }',
+              '$nw = [int][Math]::Round($b.Width * $scale)',
+              '$nh = [int][Math]::Round($b.Height * $scale)',
+              '$res = New-Object System.Drawing.Bitmap($nw, $nh)',
+              '$g2 = [System.Drawing.Graphics]::FromImage($res)',
+              '$g2.DrawImage($bmp, 0, 0, $nw, $nh)',
+              '$g2.Dispose(); $bmp.Dispose()',
+              "$res.Save('" + tmpImg.replace(/'/g, "''") + "', [System.Drawing.Imaging.ImageFormat]::Jpeg)",
+              '$res.Dispose()',
+              'Write-Output (@{ logicalW=$b.Width; logicalH=$b.Height; imgW=$nw; imgH=$nh } | ConvertTo-Json -Compress)'
+            ].join('\\n');
+            const { stdout } = await runWinPs(ps);
+            parsed = JSON.parse(stdout.trim());
+          }
+          lastScreenMeta = { logicalW: parsed.logicalW, logicalH: parsed.logicalH, imgW: parsed.imgW, imgH: parsed.imgH };
           const b64 = fs.readFileSync(tmpImg).toString('base64');
+          try { fs.unlinkSync(tmpImg); } catch {}
           return {
             ok: true,
-            output: 'Captura tomada (' + parsed.imgW + 'x' + parsed.imgH + ', pantalla ' + parsed.logicalW + 'x' + parsed.logicalH + ').',
+            output: 'Captura tomada (' + lastScreenMeta.imgW + 'x' + lastScreenMeta.imgH + ', pantalla ' + lastScreenMeta.logicalW + 'x' + lastScreenMeta.logicalH + ').',
             imageBase64: b64,
             imageMime: 'image/jpeg',
             cwd: currentCwd
@@ -615,16 +866,20 @@ async function executeJob(job, cfg) {
       }
 
       if (process.platform === 'win32') {
-        const ps = [
-          "$sig = '[DllImport(\\"user32.dll\\")] public static extern bool SetCursorPos(int X, int Y); [DllImport(\\"user32.dll\\")] public static extern void mouse_event(uint f, uint dx, uint dy, int d, UIntPtr e);'",
-          '$u = Add-Type -MemberDefinition $sig -Name WinMouse -Namespace Sheerit -PassThru',
-          '$u::SetCursorPos(' + x + ', ' + y + ') | Out-Null',
-          action === 'click' ? '$u::mouse_event(2,0,0,0,[UIntPtr]::Zero); $u::mouse_event(4,0,0,0,[UIntPtr]::Zero)' : '',
-          action === 'double_click' ? '$u::mouse_event(2,0,0,0,[UIntPtr]::Zero); $u::mouse_event(4,0,0,0,[UIntPtr]::Zero); Start-Sleep -Milliseconds 60; $u::mouse_event(2,0,0,0,[UIntPtr]::Zero); $u::mouse_event(4,0,0,0,[UIntPtr]::Zero)' : '',
-          action === 'right_click' ? '$u::mouse_event(8,0,0,0,[UIntPtr]::Zero); $u::mouse_event(16,0,0,0,[UIntPtr]::Zero)' : '',
-          action === 'scroll' ? '$u::mouse_event(2048,0,0,' + Math.round(deltaY * 120) + ',[UIntPtr]::Zero)' : ''
-        ].filter(Boolean).join('\\n');
-        await runWinPs(ps);
+        try {
+          await callWinFastWorker({ cmd: 'mouse', action, x, y, delta: Math.round(deltaY * 120) });
+        } catch {
+          const ps = [
+            "$sig = '[DllImport(\\"user32.dll\\")] public static extern bool SetCursorPos(int X, int Y); [DllImport(\\"user32.dll\\")] public static extern void mouse_event(uint f, uint dx, uint dy, int d, UIntPtr e);'",
+            '$u = Add-Type -MemberDefinition $sig -Name WinMouse -Namespace Sheerit -PassThru',
+            '$u::SetCursorPos(' + x + ', ' + y + ') | Out-Null',
+            action === 'click' ? '$u::mouse_event(2,0,0,0,[UIntPtr]::Zero); $u::mouse_event(4,0,0,0,[UIntPtr]::Zero)' : '',
+            action === 'double_click' ? '$u::mouse_event(2,0,0,0,[UIntPtr]::Zero); $u::mouse_event(4,0,0,0,[UIntPtr]::Zero); Start-Sleep -Milliseconds 60; $u::mouse_event(2,0,0,0,[UIntPtr]::Zero); $u::mouse_event(4,0,0,0,[UIntPtr]::Zero)' : '',
+            action === 'right_click' ? '$u::mouse_event(8,0,0,0,[UIntPtr]::Zero); $u::mouse_event(16,0,0,0,[UIntPtr]::Zero)' : '',
+            action === 'scroll' ? '$u::mouse_event(2048,0,0,' + Math.round(deltaY * 120) + ',[UIntPtr]::Zero)' : ''
+          ].filter(Boolean).join('\\n');
+          await runWinPs(ps);
+        }
         return { ok: true, output: 'Mouse ' + action + ' ejecutado en (' + x + ', ' + y + ').', cwd: currentCwd };
       }
 
@@ -669,8 +924,12 @@ async function executeJob(job, cfg) {
           const prefix = modifiers.map((m) => (m === 'control' || m === 'command' ? '^' : m === 'shift' ? '+' : m === 'alt' || m === 'option' ? '%' : '')).join('');
           sendStr = prefix + (map[keyLower] || keyLower);
         }
-        const ps = "Add-Type -AssemblyName System.Windows.Forms\\n[System.Windows.Forms.SendKeys]::SendWait('" + sendStr.replace(/'/g, "''") + "')";
-        await runWinPs(ps);
+        try {
+          await callWinFastWorker({ cmd: 'keyboard', sendStr });
+        } catch {
+          const ps = "Add-Type -AssemblyName System.Windows.Forms\\n[System.Windows.Forms.SendKeys]::SendWait('" + sendStr.replace(/'/g, "''") + "')";
+          await runWinPs(ps);
+        }
         return { ok: true, output: 'Teclado ejecutado en Windows.', cwd: currentCwd };
       }
 
@@ -721,23 +980,42 @@ async function main() {
 
       const data = await res.json();
       const jobs = Array.isArray(data?.jobs) ? data.jobs : [];
-      for (const job of jobs) {
-        const result = await executeJob(job, cfg);
-        await fetch(baseUrl + '/bridge/result', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'x-api-key': cfg.apiKey
-          },
-          body: JSON.stringify({
-            jobId: job.jobId,
-            ok: Boolean(result.ok),
-            output: result.output || '',
-            error: result.error || '',
-            cwd: result.cwd || cwd,
-            ...(result.imageBase64 ? { imageBase64: result.imageBase64, imageMime: result.imageMime || 'image/jpeg' } : {})
-          })
-        }).catch(() => {});
+      if (jobs.length > 0) {
+        const hudLabels = {
+          pc_mouse: 'Claude usando mouse...',
+          pc_keyboard: 'Claude escribiendo...',
+          bash: 'Claude ejecutando comando...',
+          read_file: 'Claude leyendo archivo...',
+          write_file: 'Claude escribiendo archivo...',
+          edit_file: 'Claude editando archivo...',
+          list_dir: 'Claude explorando carpeta...',
+          search_files: 'Claude buscando archivos...'
+        };
+        for (const job of jobs) {
+          if (job.toolName === 'pc_screenshot') {
+            setDesktopHudState('hidden', '');
+            await new Promise((r) => setTimeout(r, 60));
+          } else {
+            setDesktopHudState('working', hudLabels[job.toolName] || 'Claude trabajando...');
+          }
+          const result = await executeJob(job, cfg);
+          await fetch(baseUrl + '/bridge/result', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'x-api-key': cfg.apiKey
+            },
+            body: JSON.stringify({
+              jobId: job.jobId,
+              ok: Boolean(result.ok),
+              output: result.output || '',
+              error: result.error || '',
+              cwd: result.cwd || cwd,
+              ...(result.imageBase64 ? { imageBase64: result.imageBase64, imageMime: result.imageMime || 'image/jpeg' } : {})
+            })
+          }).catch(() => {});
+        }
+        setDesktopHudState('idle', 'Claude quieto - Listo');
       }
     } catch {
       await new Promise((r) => setTimeout(r, 3000));
