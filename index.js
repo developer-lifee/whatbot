@@ -8024,6 +8024,37 @@ REGLAS:
         console.error("[Bot Demo WhatsApp] Error en interceptor de lead:", demoErr.message);
     }
 
+    // --- INTERCEPTOR SOPORTE TÉCNICO CLAUDE PERSONAL → CLI NEON (nice -n 10) ---
+    if (!message.fromMe && !userId.includes('@g.us') && !isFromAdmin) {
+        try {
+            const {
+                findActiveClaudePersonalUserByPhone,
+                isClaudePersonalTechnicalError,
+                dispatchClaudeIncidentToNeonCli
+            } = require('./services/claudeSupportAutoCliService');
+            const candidateText = (combinedBody || message.body || '').trim();
+            if (candidateText && isClaudePersonalTechnicalError(candidateText)) {
+                const claudeUser = await findActiveClaudePersonalUserByPhone(realPhone || userId);
+                if (claudeUser) {
+                    console.log(`[ClaudeAutoCLI] 🛠️ Reporte técnico detectado de cliente Claude Personal ${claudeUser.display_name} (${realPhone || userId}). Enviando a CLI Neon...`);
+                    const recentHist = await getChatHistoryText(message, 8).catch(() => '');
+                    await dispatchClaudeIncidentToNeonCli({
+                        claudeUser,
+                        phone: realPhone || userId.replace(/@.*/, ''),
+                        chatId: originalChatJid || userId,
+                        messageText: candidateText,
+                        recentHistory: recentHist,
+                        client,
+                        adminGroupId: GROUP_ID
+                    });
+                    return;
+                }
+            }
+        } catch (claudeAutoErr) {
+            console.error('[ClaudeAutoCLI] Error en interceptor:', claudeAutoErr.message);
+        }
+    }
+
 
     // --- IDENTIFICADOR DE ESTADO INICIAL ---
     if (currentStateData && typeof currentStateData === 'object') {

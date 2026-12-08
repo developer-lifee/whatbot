@@ -79,9 +79,13 @@ async function callAgyCli(prompt, systemInstruction = "Eres Antigravity CLI, asi
     const modelErrors = [];
     lastCliErrorDetails = null;
 
-    console.log(`[Antigravity CLI] ⏱️ Ejecutando CLI con timeout dinámico de ${timeoutSec}s${conversationId ? ` (conversación: ${conversationId})` : ''}...`);
+    const modelsToTry = (options && Array.isArray(options.models) && options.models.length > 0)
+        ? options.models
+        : AGY_CLI_MODELS;
 
-    for (const cliModel of AGY_CLI_MODELS) {
+    console.log(`[Antigravity CLI] ⏱️ Ejecutando CLI con timeout dinámico de ${timeoutSec}s (modelos: ${modelsToTry.join(', ')})${conversationId ? ` (conversación: ${conversationId})` : ''}...`);
+
+    for (const cliModel of modelsToTry) {
         try {
             const agyArgs = [
                 '-p', fullPrompt,
