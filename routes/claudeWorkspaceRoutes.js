@@ -2300,22 +2300,32 @@ function registerClaudeWorkspaceRoutes(app) {
             }
             anthropicPayload.output_config = { effort: 'low' };
           } else {
-            anthropicPayload.thinking = { type: 'adaptive' };
+            anthropicPayload.thinking = {
+              type: 'adaptive',
+              block_binding: { prefix_mismatch_behavior: 'drop_block' }
+            };
             anthropicPayload.output_config = { effort: thinkingLevel };
           }
         } else if (budget > 0 && Boolean(modelMeta?.supportsThinking)) {
-          anthropicPayload.thinking = { type: 'enabled', budget_tokens: budget };
+          anthropicPayload.thinking = {
+            type: 'enabled',
+            budget_tokens: budget,
+            block_binding: { prefix_mismatch_behavior: 'drop_block' }
+          };
           anthropicPayload.max_tokens = budget + 4096;
         }
 
+        const betaFlags = [];
+        if (useWebToolsForRequest) betaFlags.push('web-fetch-2025-09-10');
+        if (anthropicPayload.thinking && anthropicPayload.thinking.block_binding) {
+          betaFlags.push('thinking-binding-controls-2026-08-01');
+        }
         const anthropicHeaders = {
           'Content-Type': 'application/json',
           'x-api-key': apiCfg.key,
-          'anthropic-version': '2023-06-01'
+          'anthropic-version': '2023-06-01',
+          ...(betaFlags.length > 0 ? { 'anthropic-beta': betaFlags.join(',') } : {})
         };
-        if (useWebToolsForRequest) {
-          anthropicHeaders['anthropic-beta'] = 'web-fetch-2025-09-10';
-        }
 
         let upstream = await fetch('https://api.anthropic.com/v1/messages', {
           method: 'POST',
@@ -2324,16 +2334,36 @@ function registerClaudeWorkspaceRoutes(app) {
           signal: abortController.signal
         });
 
-        if (!upstream.ok && upstream.status === 400 && useWebToolsForRequest) {
+        if (!upstream.ok && upstream.status === 400) {
           const errProbe = await upstream.text();
-          if (/web_fetch|web_search|anthropic-beta/i.test(errProbe)) {
+          // Fallback 1: solo en step 0, si el modelo no soporta web_fetch/web_search
+          if (step === 0 && useWebToolsForRequest && /web_fetch|web_search/i.test(errProbe)) {
             useWebToolsForRequest = false;
             const fallbackTools = combinedTools.filter(
               (t) => t.type !== 'web_search_20250305' && t.type !== 'web_fetch_20250910'
             );
             if (fallbackTools.length > 0) anthropicPayload.tools = fallbackTools;
             else delete anthropicPayload.tools;
-            delete anthropicHeaders['anthropic-beta'];
+            const nextBetas = betaFlags.filter((b) => b !== 'web-fetch-2025-09-10');
+            if (nextBetas.length > 0) anthropicHeaders['anthropic-beta'] = nextBetas.join(',');
+            else delete anthropicHeaders['anthropic-beta'];
+            upstream = await fetch('https://api.anthropic.com/v1/messages', {
+              method: 'POST',
+              headers: anthropicHeaders,
+              body: JSON.stringify(anthropicPayload),
+              signal: abortController.signal
+            });
+          } else if (/block_binding|thinking-binding-controls/i.test(errProbe) && anthropicPayload.thinking?.block_binding) {
+            // Fallback 2: si algún modelo no soporta block_binding, limpiar bloques thinking viejos y reintentar sin esa beta
+            delete anthropicPayload.thinking.block_binding;
+            const nextBetas = betaFlags.filter((b) => b !== 'thinking-binding-controls-2026-08-01');
+            if (nextBetas.length > 0) anthropicHeaders['anthropic-beta'] = nextBetas.join(',');
+            else delete anthropicHeaders['anthropic-beta'];
+            for (const m of anthropicMessages) {
+              if (m.role === 'assistant' && Array.isArray(m.content)) {
+                m.content = m.content.filter((b) => b && b.type !== 'thinking' && b.type !== 'redacted_thinking');
+              }
+            }
             upstream = await fetch('https://api.anthropic.com/v1/messages', {
               method: 'POST',
               headers: anthropicHeaders,

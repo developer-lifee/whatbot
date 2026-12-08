@@ -1,7 +1,7 @@
 const crypto = require('crypto');
 const zlib = require('zlib');
 
-const BROWSER_BRIDGE_VERSION = '1.0.0';
+const BROWSER_BRIDGE_VERSION = '1.0.1';
 const POLL_TIMEOUT_MS = 22 * 1000;
 const ONLINE_GRACE_MS = 45 * 1000;
 const TOOL_TIMEOUT_MS = 35 * 1000;
@@ -472,6 +472,75 @@ async function setStatus(patch) {
   await chrome.storage.local.set({ ...patch, updatedAt: Date.now() });
 }
 
+function setActionBadge(mode) {
+  try {
+    if (mode === 'working') {
+      chrome.action.setBadgeText({ text: '⚡' });
+      chrome.action.setBadgeBackgroundColor({ color: '#f59e0b' });
+      chrome.action.setTitle({ title: 'Sheerit Claude — Trabajando en el navegador...' });
+    } else if (mode === 'idle') {
+      chrome.action.setBadgeText({ text: 'ON' });
+      chrome.action.setBadgeBackgroundColor({ color: '#10b981' });
+      chrome.action.setTitle({ title: 'Sheerit Claude — Conectado (En espera)' });
+    } else {
+      chrome.action.setBadgeText({ text: '' });
+      chrome.action.setTitle({ title: 'Sheerit Claude — En pausa / desconectado' });
+    }
+  } catch (_) {}
+}
+
+const TOOL_LABELS = {
+  browser_list_tabs: 'Revisando pestañas',
+  browser_read_dom: 'Leyendo página (DOM)',
+  browser_click: 'Haciendo clic',
+  browser_type: 'Escribiendo texto',
+  browser_navigate: 'Navegando a URL',
+  browser_scroll: 'Desplazando página',
+  browser_screenshot: 'Tomando captura'
+};
+
+async function setTabWorkingBanner(tabId, label) {
+  if (!tabId) return;
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      args: [String(label || '')],
+      func: (text) => {
+        const ID = '__sheerit_claude_working_pill__';
+        let el = document.getElementById(ID);
+        if (!text) {
+          if (el) el.remove();
+          return;
+        }
+        if (!el) {
+          el = document.createElement('div');
+          el.id = ID;
+          el.style.cssText = [
+            'position:fixed',
+            'bottom:16px',
+            'right:16px',
+            'z-index:2147483647',
+            'display:flex',
+            'align-items:center',
+            'gap:8px',
+            'padding:8px 14px',
+            'border-radius:999px',
+            'background:rgba(15,23,42,0.92)',
+            'color:#f8fafc',
+            'border:1px solid rgba(245,158,11,0.7)',
+            'box-shadow:0 8px 28px rgba(0,0,0,0.35)',
+            'font:600 12px/1.2 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif',
+            'pointer-events:none',
+            'backdrop-filter:blur(8px)'
+          ].join(';');
+          document.documentElement.appendChild(el);
+        }
+        el.innerHTML = '<span style="width:8px;height:8px;border-radius:99px;background:#f59e0b;display:inline-block;"></span><span>✨ Claude trabajando: ' + text.replace(/</g, '&lt;') + '</span>';
+      }
+    });
+  } catch (_) {}
+}
+
 async function resolveTargetTab(requestedTabId) {
   if (requestedTabId) {
     try {
@@ -766,7 +835,8 @@ async function runPollLoop() {
     while (true) {
       const cfg = await getConfig();
       if (!cfg.enabled || !cfg.apiKey) {
-        await setStatus({ connected: false, lastError: cfg.apiKey ? 'Pausado por el usuario' : 'Falta llave API' });
+        setActionBadge('off');
+        await setStatus({ connected: false, working: false, workingLabel: '', lastError: cfg.apiKey ? 'Pausado por el usuario' : 'Falta llave API' });
         break;
       }
 
@@ -799,11 +869,24 @@ async function runPollLoop() {
           continue;
         }
 
-        await setStatus({ connected: true, lastError: '', tabsCount: tabs.length, activeTitle: target?.title || '' });
+        setActionBadge('idle');
+        await setStatus({ connected: true, working: false, workingLabel: '', lastError: '', tabsCount: tabs.length, activeTitle: target?.title || '' });
         const data = await res.json();
         const jobs = Array.isArray(data?.jobs) ? data.jobs : [];
         for (const job of jobs) {
+          const label = TOOL_LABELS[job.toolName] || job.toolName || 'Ejecutando';
+          setActionBadge('working');
+          await setStatus({ connected: true, working: true, workingLabel: label });
+          const bannerTab = await resolveTargetTab(job.input?.tabId).catch(() => null);
+          if (bannerTab?.id && /^https?:\\/\\//i.test(String(bannerTab.url || ''))) {
+            setTabWorkingBanner(bannerTab.id, label);
+          }
           const result = await executeBrowserJob(job);
+          if (bannerTab?.id) {
+            setTimeout(() => setTabWorkingBanner(bannerTab.id, ''), 900);
+          }
+          setActionBadge('idle');
+          await setStatus({ connected: true, working: false, workingLabel: '' });
           await fetch(\`\${cfg.baseUrl}/browser/result\`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', 'x-api-key': cfg.apiKey },
@@ -905,7 +988,7 @@ function buildExtensionPopupHtml() {
 
 function buildExtensionPopupJs() {
   return `async function refreshUI() {
-  const data = await chrome.storage.local.get(['apiKey', 'enabled', 'connected', 'lastError', 'tabsCount', 'activeTitle']);
+  const data = await chrome.storage.local.get(['apiKey', 'enabled', 'connected', 'working', 'workingLabel', 'lastError', 'tabsCount', 'activeTitle']);
   const badge = document.getElementById('statusBadge');
   const statusText = document.getElementById('statusText');
   const tabInfo = document.getElementById('tabInfo');
@@ -916,13 +999,27 @@ function buildExtensionPopupJs() {
   const enabled = data.enabled !== false;
   toggleBtn.textContent = enabled ? 'Pausar' : 'Activar';
 
-  if (enabled && data.connected) {
+  if (enabled && data.connected && data.working) {
     badge.className = 'badge on';
-    badge.textContent = '● Conectado';
-    statusText.textContent = 'Control DOM activo en sheerit.co/claude';
+    badge.style.background = 'rgba(245,158,11,0.22)';
+    badge.style.color = '#fbbf24';
+    badge.style.borderColor = 'rgba(245,158,11,0.5)';
+    badge.textContent = '⚡ Trabajando';
+    statusText.textContent = 'Claude activo: ' + (data.workingLabel || 'operando pestaña...');
+    tabInfo.textContent = (data.tabsCount || 0) + ' pestañas · ' + (data.activeTitle || 'En progreso');
+  } else if (enabled && data.connected) {
+    badge.className = 'badge on';
+    badge.style.background = '';
+    badge.style.color = '';
+    badge.style.borderColor = '';
+    badge.textContent = '● Quieto (Listo)';
+    statusText.textContent = 'Conectado en espera · Control DOM listo';
     tabInfo.textContent = (data.tabsCount || 0) + ' pestañas · ' + (data.activeTitle || 'Listo');
   } else {
     badge.className = 'badge off';
+    badge.style.background = '';
+    badge.style.color = '';
+    badge.style.borderColor = '';
     badge.textContent = enabled ? 'Reconectando' : 'Pausado';
     statusText.textContent = data.lastError || (enabled ? 'Conectando con sheerit.co...' : 'Puente en pausa');
     tabInfo.textContent = 'Abre sheerit.co/claude para usar el navegador';
