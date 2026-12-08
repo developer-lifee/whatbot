@@ -88,6 +88,7 @@ function signClaudeSessionToken(payload) {
 }
 const AVG_TURN_INPUT_TOKENS = 2000;
 const AVG_TURN_OUTPUT_TOKENS = 600;
+const MAX_SINGLE_TURN_COST_USD = 2.0;
 const WEB_SEARCH_COST_USD = 0.01;
 const WEB_SERVER_TOOLS = [
   {
@@ -861,7 +862,7 @@ function buildClaudeSystemPrompt({
   return parts.join('\n\n');
 }
 
-function buildAnthropicContentParts(text, attachments = []) {
+async function buildAnthropicContentParts(text, attachments = []) {
   const blocks = [];
   const safeAtts = Array.isArray(attachments) ? attachments.slice(0, 6) : [];
   const textExtras = [];
@@ -874,6 +875,8 @@ function buildAnthropicContentParts(text, attachments = []) {
     const mimeType = match[1].toLowerCase().trim();
     const base64Data = match[2];
     const name = String(att.name || 'archivo').slice(0, 120);
+    const isAudioExt = /\.(mp3|wav|m4a|ogg|oga|opus|webm|aac|flac)$/i.test(name);
+    const isAudioMime = mimeType.startsWith('audio/') || (mimeType === 'application/octet-stream' && isAudioExt) || (mimeType === 'video/webm' && /\.webm$/i.test(name));
 
     if (['image/jpeg', 'image/png', 'image/gif', 'image/webp'].includes(mimeType)) {
       blocks.push({
@@ -884,6 +887,31 @@ function buildAnthropicContentParts(text, attachments = []) {
           data: base64Data
         }
       });
+    } else if (isAudioMime || isAudioExt) {
+      const extMimeMap = {
+        mp3: 'audio/mpeg',
+        wav: 'audio/wav',
+        m4a: 'audio/mp4',
+        ogg: 'audio/ogg',
+        oga: 'audio/ogg',
+        opus: 'audio/ogg',
+        webm: 'audio/webm',
+        aac: 'audio/aac',
+        flac: 'audio/flac'
+      };
+      const extKey = (name.split('.').pop() || '').toLowerCase();
+      const resolvedAudioMime = mimeType.startsWith('audio/') ? mimeType : (extMimeMap[extKey] || 'audio/mpeg');
+      try {
+        const transcript = await transcribeAudioWithGemini({ data: base64Data, mimeType: resolvedAudioMime });
+        if (transcript && String(transcript).trim()) {
+          textExtras.push(`--- Audio adjunto transcrito: ${name} ---\n${String(transcript).trim().slice(0, 35000)}\n--- Fin de ${name} ---`);
+        } else {
+          textExtras.push(`[Audio adjunto ${name}: no se detectó voz audible para transcribir]`);
+        }
+      } catch (audioErr) {
+        console.warn('[Claude Workspace Audio Attachment] Error transcribiendo:', audioErr?.message || audioErr);
+        textExtras.push(`[Audio adjunto ${name}: error temporal al transcribir (${audioErr?.message || 'sin detalle'})]`);
+      }
     } else if (mimeType === 'application/pdf') {
       blocks.push({
         type: 'document',
@@ -2086,7 +2114,7 @@ function registerClaudeWorkspaceRoutes(app) {
         }
       }
 
-      const userContentBlocks = buildAnthropicContentParts(cleanText, safeAttachments);
+      const userContentBlocks = await buildAnthropicContentParts(cleanText, safeAttachments);
       const anthropicMessages = [
         ...historyMsgs,
         { role: 'user', content: userContentBlocks }
@@ -2466,6 +2494,14 @@ function registerClaudeWorkspaceRoutes(app) {
           sendSse({ type: 'token', delta: msg });
           break;
         }
+        if (runningCost >= MAX_SINGLE_TURN_COST_USD) {
+          const isOpus = String(activeModel || '').toLowerCase().includes('opus');
+          const tip = isOpus ? ' (tip: para tareas largas con archivos o PC, **Claude Sonnet 5.5** cuesta 5× menos que Opus 5.5)' : '';
+          const msg = `\n\n🛡️ *Pausa de protección de saldo:* este turno ya consumió ~$${runningCost.toFixed(2)} USD. Escribe **"continúa"** si deseas seguir con los pasos restantes${tip}.`;
+          assistantText += msg;
+          sendSse({ type: 'token', delta: msg });
+          break;
+        }
 
         const assistantContent = stepBlocks
           .filter(Boolean)
@@ -2514,7 +2550,7 @@ function registerClaudeWorkspaceRoutes(app) {
           });
           const resultPayload = toolRes.imageBase64
             ? [
-                { type: 'text', text: String(resultStr).slice(0, 20000) },
+                { type: 'text', text: String(resultStr).slice(0, 12000) },
                 {
                   type: 'image',
                   source: {
@@ -2524,13 +2560,37 @@ function registerClaudeWorkspaceRoutes(app) {
                   }
                 }
               ]
-            : String(resultStr).slice(0, 45000);
+            : String(resultStr).slice(0, 18000);
           toolResultsContent.push({
             type: 'tool_result',
             tool_use_id: tu.id,
             content: resultPayload,
             ...(toolRes.ok ? {} : { is_error: true })
           });
+        }
+
+        // Ahorro agresivo de saldo en loops de herramientas:
+        // 1) Si llega una nueva captura de pantalla, podar imágenes base64 de pasos anteriores del mismo turno
+        const hasNewScreenshot = toolResultsContent.some(
+          (tr) => Array.isArray(tr.content) && tr.content.some((c) => c && c.type === 'image')
+        );
+        for (const prevMsg of anthropicMessages) {
+          if (prevMsg.role !== 'user' || !Array.isArray(prevMsg.content)) continue;
+          for (const blk of prevMsg.content) {
+            if (blk && blk.cache_control) delete blk.cache_control;
+            if (hasNewScreenshot && blk && blk.type === 'tool_result' && Array.isArray(blk.content)) {
+              const hadImg = blk.content.some((c) => c && c.type === 'image');
+              if (hadImg) {
+                blk.content = blk.content
+                  .filter((c) => c && c.type !== 'image')
+                  .concat([{ type: 'text', text: '[Captura anterior omitida para ahorrar saldo; usa la captura más reciente]' }]);
+              }
+            }
+          }
+        }
+        // 2) Activar Prompt Caching (90% descuento en input tokens) en el último tool_result del paso actual
+        if (toolResultsContent.length > 0) {
+          toolResultsContent[toolResultsContent.length - 1].cache_control = { type: 'ephemeral' };
         }
 
         anthropicMessages.push({ role: 'assistant', content: assistantContent });
