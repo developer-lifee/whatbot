@@ -416,19 +416,22 @@ async function getTodayScheduledShifts() {
 }
 
 async function getOfflineReplyMessage(userId, userStates) {
-  const config = getSupportScheduleConfig();
   const queuePos = getQueuePosition(userId, userStates);
-  let offlineMsg = config.offline_message || "Hola, nuestro horario de atención humana ha terminado. En este momento no hay asesores activos.";
-  
-  const shiftText = await getTodayScheduledShifts();
-  if (shiftText) {
-    offlineMsg += shiftText;
-  }
-  
+  let nextOpeningText = "en el próximo horario de atención";
+  try {
+    const dyn = await getDynamicSupportSchedule();
+    if (dyn && dyn.nextOpeningText) {
+      nextOpeningText = dyn.nextOpeningText;
+    }
+  } catch (e) { }
+
+  let offlineMsg = `🤖 En este momento nuestros asesores humanos no están en turno (regresan ${nextOpeningText}), pero *puedo intentar ayudarte a resolverlo ahora mismo*. 😊\n\n`;
+  offlineMsg += `Cuéntame qué ocurre o envíame una *foto o captura de pantalla del error* 📸 para revisar si puedo darte solución de inmediato (perfiles, credenciales, códigos de acceso o pasos para entrar).`;
+
   if (queuePos) {
-    offlineMsg += `\n\n📌 *Tu turno en la cola de espera:* #${queuePos}.\n⚠️ _(Nota: Dado que estamos fuera de nuestro horario de atención, tu turno no avanzará hasta que nuestros asesores inicien labores de nuevo)._`;
+    offlineMsg += `\n\nSi el caso requiere revisión de un asesor, ya quedaste registrado en fila *(turno #${queuePos})* para atenderte apenas volvamos.`;
   }
-  return offlineMsg + " 🤖";
+  return offlineMsg;
 }
 
 function formatTime12h(t) {

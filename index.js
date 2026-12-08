@@ -6447,8 +6447,8 @@ async function processFallbackWithEscalation(message, userId, isMedia, mediaData
             if (!replyText) {
                 const { getOfflineReplyMessage } = require('./supportScheduleService');
                 replyText = await getOfflineReplyMessage(userId, userStates);
-            } else {
-                replyText += `\n\n📌 *Nota:* Nuestro horario de atención con asesor humano en vivo se ha completado por hoy. He dejado tu caso registrado para que un asesor lo verifique si necesitas asistencia adicional. 😊`;
+            } else if (!/horario|asesor|descans|turno|mañana/i.test(replyText)) {
+                replyText += `\n\n📌 _Nota: en este momento no hay asesores humanos en turno, pero dejé tu caso registrado para revisión apenas iniciemos._`;
             }
         } else {
             const queuePos = getQueuePosition(userId, userStates);
@@ -11745,6 +11745,21 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
         }
     }
 
+    // Si el cliente está en main_menu pero envía lenguaje natural (no 1-5), o viene de awaiting_support_details / authenticated,
+    // delegar al enrutador contextual (case undefined) preservando nombre, realPhone y lastPaymentValidated.
+    if (currentState === 'main_menu' && !['1', '2', '3', '4', '5'].includes(inputToUse.trim())) {
+        currentState = undefined;
+    } else if (currentState === 'awaiting_support_details' || currentState === 'authenticated') {
+        if (currentStateData && currentStateData.state === 'awaiting_support_details') {
+            const preservedState = { ...currentStateData };
+            delete preservedState.state;
+            userStates.set(userId, preservedState);
+            if (cleanPhoneJid) userStates.set(cleanPhoneJid, preservedState);
+            if (realPhone) userStates.set(realPhone, preservedState);
+        }
+        currentState = undefined;
+    }
+
     switch (currentState) {
         case undefined:
             const cleanInput = inputToUse.trim();
@@ -11960,8 +11975,7 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
             const solvableIntents = ["comprar", "pagar", "credenciales", "catalogo", "renovar"];
             const cleanText = (message.body || "").toLowerCase().trim();
             const isExplicitHumanRequest = cleanText.includes('asesor') || cleanText.includes('humano') || cleanText === '5';
-            const isAwaitingDetails = currentStateData && currentStateData.state === 'awaiting_support_details';
-            const shouldForceHuman = (frustration >= 9 || unreads >= 10 || isExplicitHumanRequest || isAwaitingDetails);
+            const shouldForceHuman = (isExplicitHumanRequest || (!message.hasMedia && (frustration >= 9 || unreads >= 10)));
 
             if (shouldForceHuman && !solvableIntents.includes(detection.intent)) {
                 console.log(`[Flow Recovery] 🚨 Detectada alta frustración/insistencia para @${userId}. Pasando a waiting_human.`);
@@ -12342,7 +12356,7 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
                 }
                 const isExplicitHumanRequest = cleanText.includes('asesor') || cleanText.includes('humano') || cleanText === '5';
 
-                if (wasAwaitingDetails || isExplicitHumanRequest) {
+                if (isExplicitHumanRequest && !hasIncomingImage) {
                     const { isSupportOpen, getSupportScheduleConfig, getQueuePosition } = require('./supportScheduleService');
                     const supportStatus = await isSupportOpen();
 
@@ -12416,7 +12430,7 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
                         client,
                         message,
                         userId,
-                        userAccounts: (turnContext && turnContext.userAccounts) || [],
+                        userAccounts: (turnContext && (turnContext.accounts || turnContext.userAccounts)) || userAccounts || [],
                         replyText: fallbackMsg,
                         captionText: [message.body || '', precomputedDesc || ''].filter(Boolean).join(' '),
                         mediaData,
@@ -12492,7 +12506,7 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
                                     client,
                                     message,
                                     userId,
-                                    userAccounts: (turnContext && turnContext.userAccounts) || [],
+                                    userAccounts: (turnContext && (turnContext.accounts || turnContext.userAccounts)) || userAccounts || [],
                                     replyText: fallbackMsg,
                                     captionText: message.body || '',
                                     resolveJidForPhone,
@@ -13646,8 +13660,9 @@ async function handleMainMenuSelection(message, userId, detection, isMedia = fal
                     // Limpiar estado de menú para permitir conversación fluida
                     userStates.delete(userId);
                     const history = await getChatHistoryText(message);
+                    const phoneForAccounts = existingState.realPhone || userId.replace(/@.*/, '').replace(/\D/g, '');
                     let accounts = [];
-                    try { accounts = await getAccountsByPhone(realPhone, foundName); } catch (e) { }
+                    try { accounts = await getAccountsByPhone(phoneForAccounts, foundName); } catch (e) { }
                     const fallback = await generateEmpatheticFallback(message.body || "", isMedia, history, singleMediaData, accounts, userId, userStates);
                     if (fallback && fallback.replyMessage) {
                         await message.reply(fallback.replyMessage);
@@ -13659,6 +13674,27 @@ async function handleMainMenuSelection(message, userId, detection, isMedia = fal
                         userStates.set(userId, { state: 'waiting_human', waiting_human_mode: 'advisor', lastHumanInteraction: Date.now() });
                         return;
                     }
+                    const cleanMenuSupport = (message.body || '').toLowerCase().trim();
+                    const isExplicitHuman = cleanMenuSupport.includes('asesor') || cleanMenuSupport.includes('humano') || cleanMenuSupport === '5';
+
+                    if (!isExplicitHuman || isMedia || message.hasMedia) {
+                        const history = await getChatHistoryText(message);
+                        const phoneForAccounts = existingState.realPhone || userId.replace(/@.*/, '').replace(/\D/g, '');
+                        let accounts = [];
+                        try { accounts = await getAccountsByPhone(phoneForAccounts, foundName); } catch (e) { }
+                        const fallback = await generateEmpatheticFallback(message.body || "", isMedia || Boolean(message.hasMedia), history, singleMediaData, accounts, userId, userStates);
+                        if (fallback && fallback.replyMessage) {
+                            await safeReply(message, fallback.replyMessage, userId);
+                            if (fallback.needsEscalation) {
+                                userStates.set(userId, { ...existingState, state: 'waiting_human', waitingCount: 0, waiting_human_mode: 'bot', advisorReason: (message.body || '').trim() || 'Soporte técnico' });
+                            }
+                            return;
+                        }
+                        await safeReply(message, `🤖 ¡Hola! Para poder ayudarte a resolverlo de inmediato, por favor **cuéntame qué plataforma es y qué te aparece en pantalla, o envíame una foto o captura de pantalla del error**. 📸`, userId);
+                        userStates.set(userId, { ...existingState, state: 'awaiting_support_details', timestamp: Date.now(), nombre: foundName });
+                        return;
+                    }
+
                     const { isSupportOpen, getSupportScheduleConfig, getQueuePosition } = require('./supportScheduleService');
                     const supportStatus = await isSupportOpen();
 
@@ -13686,11 +13722,12 @@ async function handleMainMenuSelection(message, userId, detection, isMedia = fal
             }
             const history = await getChatHistoryText(message);
 
+            const phoneForAccounts = existingState.realPhone || userId.replace(/@.*/, '').replace(/\D/g, '');
             let accounts = [];
-            try { accounts = await getAccountsByPhone(realPhone, foundName); } catch (e) { }
+            try { accounts = await getAccountsByPhone(phoneForAccounts, foundName); } catch (e) { }
 
             const fallbackStart = Date.now();
-            const fallback = await generateEmpatheticFallback(message.body || "", isMedia, history, singleMediaData, accounts);
+            const fallback = await generateEmpatheticFallback(message.body || "", isMedia, history, singleMediaData, accounts, userId, userStates);
             const latestState = userStates.get(userId);
             if (latestState && (latestState.botMuted === true || (latestState.lastHumanInteraction && latestState.lastHumanInteraction >= fallbackStart))) {
                 console.log(`[Bypass Bot Reply] Abortando respuesta fallback para ${userId}: asesor intervino durante el procesamiento.`);
