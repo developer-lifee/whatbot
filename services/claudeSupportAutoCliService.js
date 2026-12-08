@@ -112,7 +112,7 @@ async function dispatchClaudeIncidentToNeonCli({
   };
 
   await notifyGroup(
-    `🚨 *INCIDENTE CLAUDE PERSONAL → CLI NEON (AUTO)*\n` +
+    `🤖 🚨 *INCIDENTE CLAUDE PERSONAL → CLI NEON (AUTO)*\n` +
     `👤 *Cliente:* ${claudeUser.display_name} (${claudeUser.username} · id=${claudeUser.id})\n` +
     `📱 *Teléfono:* ${phone}\n` +
     `⚙️ *Motor:* \`Gemini 4 Neon\` con \`nice -n 10\` (timeout 10 min)\n\n` +
@@ -147,21 +147,21 @@ async function dispatchClaudeIncidentToNeonCli({
       const summary = parseAgyJsonOrText(rawOut);
       if (summary) {
         await notifyGroup(
-          `✅ *DIAGNÓSTICO CLI NEON COMPLETADO (${claudeUser.display_name})*\n\n` +
+          `🤖 ✅ *DIAGNÓSTICO CLI NEON COMPLETADO (${claudeUser.display_name})*\n\n` +
           `${summary.slice(0, 3200)}\n\n` +
           `_Recuerda: no se reinició PM2 automáticamente. Revisa y autoriza reinicio si aplica._`
         );
       } else {
         const errInfo = getLastCliErrorDetails();
         await notifyGroup(
-          `⚠️ *CLI NEON SIN RESPUESTA PARA ${claudeUser.display_name}*\n` +
+          `🤖 ⚠️ *CLI NEON SIN RESPUESTA PARA ${claudeUser.display_name}*\n` +
           `Detalle: ${errInfo ? JSON.stringify(errInfo).slice(0, 800) : 'Sin detalle'}`
         );
       }
     } catch (err) {
       console.error('[ClaudeAutoCLI] Error ejecutando CLI Neon:', err.message);
       await notifyGroup(
-        `❌ *Error en CLI Neon (${claudeUser.display_name}):*\n${String(err.message || err).slice(0, 600)}`
+        `🤖 ❌ *Error en CLI Neon (${claudeUser.display_name}):*\n${String(err.message || err).slice(0, 600)}`
       );
     } finally {
       activeIncidentsByUser.delete(claudeUser.id);

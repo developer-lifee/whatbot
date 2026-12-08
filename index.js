@@ -6121,6 +6121,9 @@ client.on('message_create', async (msg) => {
                 // Ignorar respuestas generadas por el propio bot para no entrar en bucle
                 const isBotSelfMessage = effectiveMsgText && (
                     effectiveMsgText.includes('🤖') ||
+                    effectiveMsgText.includes('INCIDENTE CLAUDE PERSONAL') ||
+                    effectiveMsgText.includes('DIAGNÓSTICO CLI NEON') ||
+                    effectiveMsgText.includes('CLI NEON') ||
                     effectiveMsgText.includes('[AGY / CLI]') ||
                     effectiveMsgText.includes('PROPUESTA DE RESOLUCIÓN') ||
                     effectiveMsgText.includes('[SOLUCIÓN APLICADA') ||
