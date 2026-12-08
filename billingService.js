@@ -2203,13 +2203,16 @@ async function handleCobrosParser(message, userId, userStates, pendingConfirmati
     timestamp: Date.now(),
     records: finalRecords
   });
+  if (userStates) {
+    userStates.set(userId, { state: 'awaiting_cobros_confirmation', timestamp: Date.now() });
+  }
 
   await safeSend(message, report, userId);
 }
 
 async function handleAwaitingCobrosConfirmation(message, userId, userStates, pendingConfirmations, client = null) {
   const activeClient = client || (message && message._client) || null;
-  const text = (message.body || '').toLowerCase().trim();
+  const text = (message.body || '').replace(/[`*_~]/g, '').toLowerCase().replace(/^[@!]bot\s+/i, '').trim();
   const pendingData = pendingConfirmations.get(userId);
 
   const clearConfirmState = () => {
@@ -2225,9 +2228,9 @@ async function handleAwaitingCobrosConfirmation(message, userId, userStates, pen
     return;
   }
 
-  const isForceOption = text === '2' || /\b(forzar|force|repetir|reintentar|todos)\b/i.test(text);
-  const isConfirmOption = isForceOption || text === '1' || text.includes('confirmar') || text === 'si' || text === 'sí';
-  const isCancelOption = text.includes('cancelar') || text === 'no';
+  const isCancelOption = text === 'no' || /\b(cancelar|cancela|anular|anula)\b/i.test(text);
+  const isForceOption = !isCancelOption && (text === '2' || /\b(forzar|force|repetir|reintentar|todos)\b/i.test(text));
+  const isConfirmOption = !isCancelOption && (isForceOption || text === '1' || /\b(confirmar|confirma|aprobar|aprueba|enviar|envia|envía)\b/i.test(text) || text === 'si' || text === 'sí');
 
   if (isConfirmOption) {
     const { records } = pendingData;

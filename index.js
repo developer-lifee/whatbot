@@ -6097,7 +6097,9 @@ client.on('message_create', async (msg) => {
                 handleEscalateCoreCommand(escalateMatch[1], client, (txt) => msg.reply(txt)).catch(err => console.error('[Escalate Core fromMe] Error:', err.message));
                 return;
             }
-            if (effectiveMsgText && (lowerBody.includes('@bot') || lowerBody.startsWith('!bot'))) {
+            const hasGroupCobrosPending = pendingConfirmations.has(groupJid) && (Date.now() - (pendingConfirmations.get(groupJid)?.timestamp || 0) < 2 * 60 * 60 * 1000);
+            const isDirectCobrosChoice = hasGroupCobrosPending && /^(1|2|s[ií]|no|cancelar(\s+cobros?)?|anular(\s+cobros?)?|confirmar\s+cobros?(\s+(forzar|force|repetir|reintentar|todos))?)$/i.test(lowerBody);
+            if (effectiveMsgText && (lowerBody.includes('@bot') || lowerBody.startsWith('!bot') || isDirectCobrosChoice)) {
                 processIncomingMessage([msg]).catch(err => console.error('Error procesando comando @bot de grupo en message_create:', err));
                 return;
             }
@@ -6178,8 +6180,25 @@ client.on('message_create', async (msg) => {
         }
 
         // Comando o mención en el chat para reactivar el bot o confirmar pagos
+        const cleanDirectBody = (msg.body || '').replace(/[`*_~]/g, '').toLowerCase().trim();
+        const hasDirectCobrosPending = targetId && pendingConfirmations.has(targetId) && (Date.now() - (pendingConfirmations.get(targetId)?.timestamp || 0) < 2 * 60 * 60 * 1000);
+        const isDirectChatCobrosChoice = hasDirectCobrosPending && /^(1|2|s[ií]|no|cancelar(\s+cobros?)?|anular(\s+cobros?)?|confirmar\s+cobros?(\s+(forzar|force|repetir|reintentar|todos))?)$/i.test(cleanDirectBody);
+
+        if (isDirectChatCobrosChoice) {
+            processIncomingMessage([msg])
+                .catch(err => console.error('Error procesando respuesta de cobros en message_create:', err));
+            return;
+        }
+
         if (msg.body.toLowerCase().includes('@bot')) {
             const command = msg.body.toLowerCase();
+
+            // Los comandos de cobros masivos no deben desviarse a confirmacion de pago individual
+            if (/\b(cobros?|cobranza|cobra\s+estos)\b/i.test(command)) {
+                processIncomingMessage([msg])
+                    .catch(err => console.error('Error procesando comando @bot de cobros en message_create:', err));
+                return;
+            }
 
             // NUEVO: Manejo directo de confirmación en el chat del cliente
             if (command.includes('confirmar')) {
@@ -7322,7 +7341,12 @@ async function baseProcessIncomingMessage(messages) {
     const isAdminPrivateChat = userId.replace('@c.us', '') === ADMIN_RAW_PHONE || userId.replace('@c.us', '') === '573133890800' || userId.replace('@c.us', '') === '3133890800';
 
     // --- PRIORIDAD JEFE (SOLO SI ES EN CHAT PRIVADO DEL JEFE O SI INVOCA EXPLÍCITAMENTE @bot) ---
-    if (isFromAdmin && !userId.includes('@g.us') && (hasExplicitBotCall || isAdminPrivateChat)) {
+    const cleanAdminCheck = combinedAdminBody.toLowerCase().replace(/[`*_~]/g, '').trim();
+    const hasDirectPendingCobros = (pendingConfirmations.has(userId) && (Date.now() - (pendingConfirmations.get(userId)?.timestamp || 0) < 2 * 60 * 60 * 1000)) ||
+        (firstMsg.from && pendingConfirmations.has(firstMsg.from) && (Date.now() - (pendingConfirmations.get(firstMsg.from)?.timestamp || 0) < 2 * 60 * 60 * 1000));
+    const isCobrosRelatedAdminCmd = /\b(cobros?|cobranza|cobra\s+estos)\b/i.test(cleanAdminCheck) ||
+        (hasDirectPendingCobros && /^([@!]bot\s+)?(1|2|s[ií]|no|cancelar(\s+cobros?)?|anular(\s+cobros?)?|confirmar(\s+cobros?)?(\s+(forzar|force|repetir|reintentar|todos))?)$/i.test(cleanAdminCheck));
+    if (!isCobrosRelatedAdminCmd && isFromAdmin && !userId.includes('@g.us') && (hasExplicitBotCall || isAdminPrivateChat)) {
         const { detectAdminIntent } = require('./aiService');
         const adminAI = await detectAdminIntent(combinedAdminBody);
 
@@ -8571,6 +8595,7 @@ REGLAS:
 
 
     // --- Cobros parser: mensaje especial flexible ---
+    const cobrosChatId = originalChatJid || userId;
     const isManualChargesCommand = message.body && (
         message.body.toLowerCase().startsWith('@bot porfa haz los cobros para hoy de:') ||
         message.body.toLowerCase().startsWith('@bot cobra estos:') ||
@@ -8578,8 +8603,8 @@ REGLAS:
         message.body.toLowerCase().startsWith('@bot haz los cobros de:')
     );
     if (isManualChargesCommand) {
-        // Usar originalChatJid (el JID del chat del grupo o el chat directo) para evitar discrepancias con userId (el emisor)
-        await handleCobrosParser(message, originalChatJid, userStates, pendingConfirmations);
+        // Usar cobrosChatId (el JID del chat del grupo o el chat directo) para evitar discrepancias con userId
+        await handleCobrosParser(message, cobrosChatId, userStates, pendingConfirmations);
         return;
     }
 
@@ -8595,7 +8620,22 @@ REGLAS:
         checkCobros === '@bot manda avisos';
 
     if (isAutoCobrosCommand) {
-        await handleAutoCobros(message, userId, userStates, pendingConfirmations, client);
+        await handleAutoCobros(message, cobrosChatId, userStates, pendingConfirmations, client);
+        return;
+    }
+
+    // --- Confirmación o cancelación prioritaria de cobros masivos (antes del router IA de pagos) ---
+    const normalizedCobrosReply = (message.body || '').replace(/[`*_~]/g, '').trim().toLowerCase();
+    const isExplicitCobrosDecision = /^[@!]bot\s+(porfa\s+)?(confirmar|confirma|aprobar|aprueba|enviar|envia|envía|cancelar|cancela|anular|anula)\s+(los\s+)?cobros?(\s+(pendientes|forzar|force|repetir|reintentar|todos))?$/i.test(normalizedCobrosReply);
+    const pendingCobrosKey = pendingConfirmations.has(cobrosChatId)
+        ? cobrosChatId
+        : (pendingConfirmations.has(userId) ? userId : null);
+    const isPendingCobrosFresh = pendingCobrosKey && (Date.now() - (pendingConfirmations.get(pendingCobrosKey)?.timestamp || 0) < 2 * 60 * 60 * 1000);
+    const isContextualCobrosDecision = Boolean(isPendingCobrosFresh) &&
+        /^([@!]bot\s+)?(1|2|s[ií]|no|cancelar(\s+cobros?)?|anular(\s+cobros?)?|confirmar(\s+cobros?)?(\s+(forzar|force|repetir|reintentar|todos))?|forzar(\s+cobros?)?)$/i.test(normalizedCobrosReply);
+
+    if (isExplicitCobrosDecision || isContextualCobrosDecision) {
+        await handleAwaitingCobrosConfirmation(message, pendingCobrosKey || cobrosChatId, userStates, pendingConfirmations, client);
         return;
     }
 
@@ -9332,7 +9372,7 @@ REGLAS:
             const { handleAdminForceRetrieve } = require('./adminService');
             await handleAdminForceRetrieve(message, adminAI.target_platform || adminAI.target_user || message.body, client, adminAI.target_user);
             return;
-        } else if (adminAI.intent === 'confirmar_pago' || isReplyConfirmation) {
+        } else if ((adminAI.intent === 'confirmar_pago' || isReplyConfirmation) && !/\bcobros?\b/i.test(message.body || '')) {
             const { handleAdminPaymentConfirmation } = require('./adminService');
             let targetPhone = adminAI.target_user ? adminAI.target_user.replace(/\D/g, '') : null;
 
@@ -13567,10 +13607,13 @@ client.on('message', async (message) => {
         if (!shouldProcess) return;
     }
 
-    // Ignorar propios excepto si es un comando de bot/administración
+    // Ignorar propios excepto si es un comando de bot/administración o respuesta a cobros pendiente
     if (message.fromMe) {
-        const b = message.body ? message.body.toLowerCase().trim() : '';
-        if (!b.startsWith('@bot') && !b.startsWith('!bot') && !b.includes('@bot')) {
+        const b = message.body ? message.body.replace(/[`*_~]/g, '').toLowerCase().trim() : '';
+        const pendingTarget = message.to || message.from;
+        const hasPendingForChat = pendingTarget && pendingConfirmations.has(pendingTarget) && (Date.now() - (pendingConfirmations.get(pendingTarget)?.timestamp || 0) < 2 * 60 * 60 * 1000);
+        const isCobrosChoice = hasPendingForChat && /^(1|2|s[ií]|no|cancelar(\s+cobros?)?|anular(\s+cobros?)?|confirmar\s+cobros?(\s+(forzar|force|repetir|reintentar|todos))?)$/i.test(b);
+        if (!b.startsWith('@bot') && !b.startsWith('!bot') && !b.includes('@bot') && !isCobrosChoice) {
             return;
         }
     }
