@@ -346,9 +346,18 @@ async function syncSoftwareUpsellQueue() {
       const rawPlat = String(r.Streaming || r.Plataforma || '').trim();
       if (!rawPlat || !TARGET_PLATFORM_REGEX.test(rawPlat)) continue;
 
-      const rawPhone = r.whatsapp || r.WhatsApp || r.numero || r.Numero || '';
-      const phone = normalizeWaPhone(rawPhone);
-      const tail = normalizeTail10(phone);
+      const phoneCandidates = [r.numero, r.Numero, r.telefono, r.Telefono, r.celular, r.Celular, r.whatsapp, r.WhatsApp];
+      let phone = '';
+      let tail = '';
+      for (const cand of phoneCandidates) {
+        const p = normalizeWaPhone(cand);
+        const t = normalizeTail10(p);
+        if (p && t.length >= 10) {
+          phone = p;
+          tail = t;
+          break;
+        }
+      }
       if (!phone || tail.length < 10) continue;
       if (tail === '3118587974' || tail === '3133890800') continue;
 
