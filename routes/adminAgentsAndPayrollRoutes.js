@@ -1299,7 +1299,7 @@ app.get('/api/admin/payroll', async (req, res) => {
             schedules = rows;
         }
 
-        const [bonuses] = await pool.query('SELECT * FROM agent_bonuses WHERE bonus_month = ? OR (created_at >= ? AND created_at <= ?)', [payrollMonth, startDateStr + ' 00:00:00', endDateStr + ' 23:59:59']);
+        const [bonuses] = await pool.query("SELECT * FROM agent_bonuses WHERE bonus_month = ? OR ((bonus_month IS NULL OR bonus_month = '') AND created_at >= ? AND created_at <= ?)", [payrollMonth, startDateStr + ' 00:00:00', endDateStr + ' 23:59:59']);
         const [closedRecords] = await pool.query(
             'SELECT * FROM monthly_payroll WHERE status = "paid" AND (payroll_month = ? OR (start_date <= ? AND end_date >= ?) OR (start_date >= ? AND end_date <= ?))',
             [payrollMonth, endDateStr, startDateStr, startDateStr, endDateStr]

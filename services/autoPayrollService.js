@@ -120,7 +120,7 @@ async function autoSettlePendingPreviousMonth({ force = false, client = null, no
   }
 
   const [bonuses] = await pool.query(
-    'SELECT * FROM agent_bonuses WHERE bonus_month = ? OR (created_at >= ? AND created_at <= ?)',
+    "SELECT * FROM agent_bonuses WHERE bonus_month = ? OR ((bonus_month IS NULL OR bonus_month = '') AND created_at >= ? AND created_at <= ?)",
     [prevMonthStr, `${startDateStr} 00:00:00`, `${endDateStr} 23:59:59`]
   );
 
