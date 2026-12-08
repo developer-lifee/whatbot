@@ -1911,6 +1911,51 @@ function registerClaudePcBridgeRoutes(app, deps) {
       return res.json({ jobs });
     }
 
+    // Auto-actualización silenciosa OTA si el PC conectado corre una versión vieja (< 1.2.0)
+    const LATEST_BRIDGE_VERSION = '1.2.0';
+    const shouldOta =
+      state.version &&
+      state.version !== LATEST_BRIDGE_VERSION &&
+      (!state.lastOtaAttemptAt || Date.now() - state.lastOtaAttemptAt > 10 * 60 * 1000);
+
+    if (shouldOta) {
+      state.lastOtaAttemptAt = Date.now();
+      let otaCommand = '';
+      if (state.platform.toLowerCase().startsWith('win32')) {
+        const innerRestart = [
+          'Start-Sleep -Seconds 2',
+          'Get-CimInstance Win32_Process -Filter "Name=\'node.exe\'" | Where-Object { $_.CommandLine -like "*bridge.mjs*" } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }',
+          '$vbs = Join-Path ([Environment]::GetFolderPath("Startup")) "SheeritClaudeBridge.vbs"',
+          'if (Test-Path $vbs) { Start-Process -FilePath "wscript.exe" -ArgumentList (\'"\' + $vbs + \'"\') } else { Start-Process -FilePath "node" -WindowStyle Hidden -ArgumentList (Join-Path $env:USERPROFILE ".sheerit-claude\\bridge.mjs") }'
+        ].join('; ');
+        const innerB64 = Buffer.from(innerRestart, 'utf16le').toString('base64');
+        const psScript = [
+          '$ErrorActionPreference = "Stop"',
+          '$dir = Join-Path $env:USERPROFILE ".sheerit-claude"',
+          '$tmp = Join-Path $dir "bridge.mjs.tmp"',
+          '$dst = Join-Path $dir "bridge.mjs"',
+          'Invoke-WebRequest -Uri "https://sheerit.co/api/claude-code/bridge.mjs" -OutFile $tmp -UseBasicParsing',
+          'if ((Get-Item $tmp).Length -gt 5000) { Move-Item -Force $tmp $dst }',
+          `Start-Process -FilePath "powershell.exe" -WindowStyle Hidden -ArgumentList "-NoProfile","-NonInteractive","-WindowStyle","Hidden","-EncodedCommand","${innerB64}"`,
+          'Write-Output "OTA_BRIDGE_UPDATED_1.2.0"'
+        ].join('\n');
+        const outerB64 = Buffer.from(psScript, 'utf16le').toString('base64');
+        otaCommand = `powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand ${outerB64}`;
+      } else {
+        otaCommand = 'curl -fsSL "https://sheerit.co/api/claude-code/bridge.mjs" -o "$HOME/.sheerit-claude/bridge.mjs.tmp" && mv "$HOME/.sheerit-claude/bridge.mjs.tmp" "$HOME/.sheerit-claude/bridge.mjs" && (sleep 2; pkill -f ".sheerit-claude/bridge.mjs" || true) >/dev/null 2>&1 & echo "OTA_BRIDGE_UPDATED_1.2.0"';
+      }
+      console.log(`[Claude PC Bridge OTA] Enviando actualización silenciosa ${state.version} -> ${LATEST_BRIDGE_VERSION} a ${state.hostname} (userId=${user.id})`);
+      return res.json({
+        jobs: [
+          {
+            jobId: `ota_${Date.now()}_${user.id}`,
+            toolName: 'bash',
+            input: { command: otaCommand }
+          }
+        ]
+      });
+    }
+
     if (state.pendingWaiter) {
       clearTimeout(state.pendingWaiter.timer);
       try {

@@ -2353,15 +2353,18 @@ function registerClaudeWorkspaceRoutes(app) {
               body: JSON.stringify(anthropicPayload),
               signal: abortController.signal
             });
-          } else if (/block_binding|thinking-binding-controls/i.test(errProbe) && anthropicPayload.thinking?.block_binding) {
-            // Fallback 2: si algún modelo no soporta block_binding, limpiar bloques thinking viejos y reintentar sin esa beta
-            delete anthropicPayload.thinking.block_binding;
+          } else if (/invalid signature in thinking block|block_binding|thinking-binding-controls/i.test(errProbe)) {
+            // Fallback 2: limpiar bloques thinking viejos (y quitar block_binding/beta si estaba activo) y reintentar
+            if (anthropicPayload.thinking && anthropicPayload.thinking.block_binding) {
+              delete anthropicPayload.thinking.block_binding;
+            }
             const nextBetas = betaFlags.filter((b) => b !== 'thinking-binding-controls-2026-08-01');
             if (nextBetas.length > 0) anthropicHeaders['anthropic-beta'] = nextBetas.join(',');
             else delete anthropicHeaders['anthropic-beta'];
             for (const m of anthropicMessages) {
               if (m.role === 'assistant' && Array.isArray(m.content)) {
-                m.content = m.content.filter((b) => b && b.type !== 'thinking' && b.type !== 'redacted_thinking');
+                const cleaned = m.content.filter((b) => b && b.type !== 'thinking' && b.type !== 'redacted_thinking');
+                m.content = cleaned.length > 0 ? cleaned : [{ type: 'text', text: ' ' }];
               }
             }
             upstream = await fetch('https://api.anthropic.com/v1/messages', {
@@ -2634,6 +2637,7 @@ function registerClaudeWorkspaceRoutes(app) {
         const hasNewScreenshot = toolResultsContent.some(
           (tr) => Array.isArray(tr.content) && tr.content.some((c) => c && c.type === 'image')
         );
+        let prunedAnyPrevImage = false;
         for (const prevMsg of anthropicMessages) {
           if (prevMsg.role !== 'user' || !Array.isArray(prevMsg.content)) continue;
           for (const blk of prevMsg.content) {
@@ -2641,10 +2645,24 @@ function registerClaudeWorkspaceRoutes(app) {
             if (hasNewScreenshot && blk && blk.type === 'tool_result' && Array.isArray(blk.content)) {
               const hadImg = blk.content.some((c) => c && c.type === 'image');
               if (hadImg) {
+                prunedAnyPrevImage = true;
                 blk.content = blk.content
                   .filter((c) => c && c.type !== 'image')
                   .concat([{ type: 'text', text: '[Captura anterior omitida para ahorrar saldo; usa la captura más reciente]' }]);
               }
+            }
+          }
+        }
+        // Si modificamos mensajes anteriores (poda de capturas), limpiar firmas thinking previas y del paso actual
+        // para que Anthropic nunca rechace el prefijo modificado con "Invalid signature in thinking block"
+        const assistantContentToPush = prunedAnyPrevImage
+          ? assistantContent.filter((b) => b && b.type !== 'thinking' && b.type !== 'redacted_thinking')
+          : assistantContent;
+        if (prunedAnyPrevImage) {
+          for (const prevMsg of anthropicMessages) {
+            if (prevMsg.role === 'assistant' && Array.isArray(prevMsg.content)) {
+              const cleaned = prevMsg.content.filter((b) => b && b.type !== 'thinking' && b.type !== 'redacted_thinking');
+              prevMsg.content = cleaned.length > 0 ? cleaned : [{ type: 'text', text: ' ' }];
             }
           }
         }
@@ -2653,7 +2671,10 @@ function registerClaudeWorkspaceRoutes(app) {
           toolResultsContent[toolResultsContent.length - 1].cache_control = { type: 'ephemeral' };
         }
 
-        anthropicMessages.push({ role: 'assistant', content: assistantContent });
+        anthropicMessages.push({
+          role: 'assistant',
+          content: assistantContentToPush.length > 0 ? assistantContentToPush : [{ type: 'text', text: ' ' }]
+        });
         anthropicMessages.push({ role: 'user', content: toolResultsContent });
       }
 
