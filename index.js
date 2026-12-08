@@ -6239,7 +6239,9 @@ client.on('message_create', async (msg) => {
             msg.body.includes('🔐 *Tu código de acceso') ||
             body.includes('este código cambia cada 30 segundos') ||
             body.includes('código de verificación') ||
-            body.includes('enlace temporal de hogar');
+            body.includes('enlace temporal de hogar') ||
+            body.includes('sheerit te informa que tu cuenta vence') ||
+            body.includes('te recomiendo usar la llave');
 
         if (!msg.body.includes('🤖') && !isTestCommand && !isBotCommand && !isSystemResponse) {
             const cleanTargetJid = targetId.split('@')[0].split(':')[0].replace(/\D/g, '') + '@c.us';
@@ -8249,6 +8251,12 @@ REGLAS:
             userStates.set(userId, muteObj);
             userStates.set(cleanPhoneJid, muteObj);
             return;
+        } else if (currentState === 'waiting_human') {
+            const cleanState = { ...(typeof currentStateData === 'object' ? currentStateData : {}), state: 'authenticated' };
+            userStates.set(userId, cleanState);
+            if (cleanPhoneJid) userStates.set(cleanPhoneJid, cleanState);
+            currentState = 'authenticated';
+            currentStateData = cleanState;
         }
     }
 
@@ -8325,9 +8333,10 @@ REGLAS:
             'claude', 'magic link', 'enlace temporal', 'enlace de hogar', 'hogar'
         ];
         const isCodeRequestInWaiting = (wantsCodeKeywords.some(kw => cleanInput.includes(kw)) && !cleanInput.includes('qr') && !cleanInput.includes('barras') && !cleanInput.includes('pago')) || cleanInput === '?';
+        const isExpirationQueryInWaiting = /(?:qu[eé]\s+(?:se\s+me\s+vence|cuenta\s+(?:se\s+)?vence)|cu[aá]l\s+(?:cuenta|servicio)(?:\s+se\s+(?:me\s+)?vence)?|se\s+me\s+vence)/i.test(cleanInput);
 
-        if (isCodeRequestInWaiting || isLoginOrCodeScreenshot) {
-            console.log(`[Waiting Human Bypass] 🔑 Solicitud/captura de código 2FA/OTP detectada en chat de @${userId} ("${cleanInput}"). Desactivando waiting_human para entrega automática.`);
+        if (isCodeRequestInWaiting || isLoginOrCodeScreenshot || isExpirationQueryInWaiting) {
+            console.log(`[Waiting Human Bypass] 🔑 Solicitud/consulta resoluble detectada en chat de @${userId} ("${cleanInput}"). Desactivando waiting_human para entrega automática.`);
             const cleanState = { ...(typeof currentStateData === 'object' ? currentStateData : {}), state: 'authenticated' };
             userStates.set(userId, cleanState);
             if (cleanPhoneJid) userStates.set(cleanPhoneJid, cleanState);
