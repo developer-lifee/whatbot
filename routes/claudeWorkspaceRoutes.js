@@ -75,6 +75,20 @@ const DEFAULT_WINDOW_5H_USD = 3.0;
 const DEFAULT_WINDOW_7D_USD = 7.5;
 const AVG_TURN_INPUT_TOKENS = 2000;
 const AVG_TURN_OUTPUT_TOKENS = 600;
+const WEB_SEARCH_COST_USD = 0.01;
+const WEB_SERVER_TOOLS = [
+  {
+    type: 'web_search_20250305',
+    name: 'web_search',
+    max_uses: 5
+  },
+  {
+    type: 'web_fetch_20250910',
+    name: 'web_fetch',
+    max_uses: 5,
+    max_content_tokens: 15000
+  }
+];
 
 function formatMinutesWait(mins) {
   const m = Math.max(1, Math.round(Number(mins || 0)));
@@ -769,13 +783,15 @@ function generateStrongPassword(length = 12) {
   return Array.from(bytes, (b) => chars[b % chars.length]).join('');
 }
 
-function computeCostUsd(modelId, inputTokens, outputTokens, cacheReadTokens = 0) {
+function computeCostUsd(modelId, inputTokens, outputTokens, cacheReadTokens = 0, webSearchRequests = 0) {
   const info = MODEL_MAP.get(modelId) || MODEL_MAP.get(DEFAULT_CLAUDE_MODEL);
   const normalInput = Math.max(0, Number(inputTokens || 0));
   const cachedInput = Math.max(0, Number(cacheReadTokens || 0));
   const out = Math.max(0, Number(outputTokens || 0));
+  const searches = Math.max(0, Number(webSearchRequests || 0));
   const cost =
-    (normalInput * info.inputUsdPerM + cachedInput * info.inputUsdPerM * 0.1 + out * info.outputUsdPerM) / 1_000_000;
+    (normalInput * info.inputUsdPerM + cachedInput * info.inputUsdPerM * 0.1 + out * info.outputUsdPerM) / 1_000_000 +
+    searches * WEB_SEARCH_COST_USD;
   return Number(cost.toFixed(6));
 }
 
@@ -798,6 +814,7 @@ function buildClaudeSystemPrompt({
     `Eres ${modelName} (ID exacto del modelo activo en esta sesión: \`${modelId}\`), un asistente de IA de la familia Claude creado por Anthropic, operando dentro de Sheerit Workspace (https://sheerit.co/claude).`,
     `Si el usuario te pregunta quién eres o qué modelo exacto estás usando en este chat, responde directamente y con certeza que eres **${modelName}** (\`${modelId}\`) de Anthropic.${availableList}`,
     `Fecha actual (Colombia): ${todayBogota}.`,
+    'Tienes acceso nativo a internet en tiempo real mediante `web_search` (búsqueda web actualizada) y `web_fetch` (leer el contenido de cualquier URL pública o documentación), incluso cuando el usuario escribe desde el celular sin PC conectado. Úsalos siempre que necesites información actualizada, precios, noticias o revisar enlaces que comparta el usuario.',
     'Responde siempre en el idioma en el que te escriba el usuario (por defecto español claro y natural).',
     'Cuando entregues código fuente completo o componentes HTML/SVG, colócalos dentro de bloques Markdown con su lenguaje explícito (```html, ```svg, ```tsx, ```python, etc.) para que el usuario pueda previsualizarlos en Artifacts. Para texto normal, listas o tablas, respóndelos directamente en Markdown (usa tablas Markdown estándar con | y ---; NO encierres texto normal ni tablas dentro de bloques ```text o ```plaintext).'
   ];
@@ -2145,7 +2162,9 @@ function registerClaudeWorkspaceRoutes(app) {
         console.warn('[Claude Workspace MCP] Error cargando MCPs activos:', mcpErr.message);
       }
 
+      const webToolsActive = req.body?.enableWeb !== false;
       const combinedTools = [
+        ...(webToolsActive ? WEB_SERVER_TOOLS : []),
         ...(pcToolsActive ? PC_BRIDGE_ANTHROPIC_TOOLS : []),
         ...(screenToolsActive ? PC_SCREEN_ANTHROPIC_TOOLS : []),
         ...mcpTools
@@ -2187,9 +2206,14 @@ function registerClaudeWorkspaceRoutes(app) {
       let inputTokens = 0;
       let outputTokens = 0;
       let cacheReadTokens = 0;
+      let webSearchRequests = 0;
+      let useWebToolsForRequest = webToolsActive;
       const maxToolSteps = hasAnyTools ? 15 : 1;
 
       for (let step = 0; step < maxToolSteps; step += 1) {
+        const activeStepTools = useWebToolsForRequest
+          ? combinedTools
+          : combinedTools.filter((t) => t.type !== 'web_search_20250305' && t.type !== 'web_fetch_20250910');
         const anthropicPayload = {
           model: activeModel,
           max_tokens: maxTokens,
@@ -2197,8 +2221,8 @@ function registerClaudeWorkspaceRoutes(app) {
           system: systemBlocks,
           messages: anthropicMessages
         };
-        if (hasAnyTools) {
-          anthropicPayload.tools = combinedTools;
+        if (activeStepTools.length > 0) {
+          anthropicPayload.tools = activeStepTools;
         }
         if (isAdaptiveModel) {
           if (thinkingLevel === 'off') {
@@ -2215,16 +2239,50 @@ function registerClaudeWorkspaceRoutes(app) {
           anthropicPayload.max_tokens = budget + 4096;
         }
 
-        const upstream = await fetch('https://api.anthropic.com/v1/messages', {
+        const anthropicHeaders = {
+          'Content-Type': 'application/json',
+          'x-api-key': apiCfg.key,
+          'anthropic-version': '2023-06-01'
+        };
+        if (useWebToolsForRequest) {
+          anthropicHeaders['anthropic-beta'] = 'web-fetch-2025-09-10';
+        }
+
+        let upstream = await fetch('https://api.anthropic.com/v1/messages', {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'x-api-key': apiCfg.key,
-            'anthropic-version': '2023-06-01'
-          },
+          headers: anthropicHeaders,
           body: JSON.stringify(anthropicPayload),
           signal: abortController.signal
         });
+
+        if (!upstream.ok && upstream.status === 400 && useWebToolsForRequest) {
+          const errProbe = await upstream.text();
+          if (/web_fetch|web_search|anthropic-beta/i.test(errProbe)) {
+            useWebToolsForRequest = false;
+            const fallbackTools = combinedTools.filter(
+              (t) => t.type !== 'web_search_20250305' && t.type !== 'web_fetch_20250910'
+            );
+            if (fallbackTools.length > 0) anthropicPayload.tools = fallbackTools;
+            else delete anthropicPayload.tools;
+            delete anthropicHeaders['anthropic-beta'];
+            upstream = await fetch('https://api.anthropic.com/v1/messages', {
+              method: 'POST',
+              headers: anthropicHeaders,
+              body: JSON.stringify(anthropicPayload),
+              signal: abortController.signal
+            });
+          } else {
+            let friendlyErr = `Anthropic respondió HTTP ${upstream.status}`;
+            try {
+              const parsedErr = JSON.parse(errProbe);
+              friendlyErr = parsedErr?.error?.message || friendlyErr;
+            } catch {
+              // keep default
+            }
+            sendSse({ type: 'error', error: friendlyErr });
+            return res.end();
+          }
+        }
 
         if (!upstream.ok) {
           const errTxt = await upstream.text();
@@ -2245,9 +2303,11 @@ function registerClaudeWorkspaceRoutes(app) {
         let stepIn = 0;
         let stepOut = 0;
         let stepCache = 0;
+        let stepWebSearches = 0;
         let stopReason = '';
         const stepBlocks = [];
         let emittedTextThisStep = false;
+        let sawServerToolThisStep = false;
 
         while (true) {
           const { value, done } = await reader.read();
@@ -2267,16 +2327,56 @@ function registerClaudeWorkspaceRoutes(app) {
               if (evt.type === 'message_start' && evt.message?.usage) {
                 stepIn = Number(evt.message.usage.input_tokens || 0);
                 stepCache = Number(evt.message.usage.cache_read_input_tokens || 0);
+                if (evt.message.usage.server_tool_use?.web_search_requests) {
+                  stepWebSearches = Math.max(stepWebSearches, Number(evt.message.usage.server_tool_use.web_search_requests || 0));
+                }
               } else if (evt.type === 'content_block_start' && evt.content_block) {
                 const idx = Number(evt.index ?? stepBlocks.length);
                 const cb = evt.content_block;
                 if (cb.type === 'tool_use') {
                   stepBlocks[idx] = { type: 'tool_use', id: cb.id, name: cb.name, input: cb.input || {}, partialJson: '' };
+                } else if (cb.type === 'server_tool_use') {
+                  sawServerToolThisStep = true;
+                  stepBlocks[idx] = { type: 'server_tool_use', id: cb.id, name: cb.name, input: cb.input || {}, partialJson: '' };
+                } else if (cb.type === 'web_search_tool_result' || cb.type === 'web_fetch_tool_result') {
+                  sawServerToolThisStep = true;
+                  stepBlocks[idx] = { ...cb };
+                  const isSearch = cb.type === 'web_search_tool_result';
+                  let okRes = true;
+                  let previewText = isSearch ? 'Búsqueda web completada' : 'Página web leída';
+                  if (isSearch && Array.isArray(cb.content)) {
+                    const titles = cb.content
+                      .filter((item) => item && item.type === 'web_search_result' && item.title)
+                      .slice(0, 3)
+                      .map((item) => item.title);
+                    previewText = titles.length > 0
+                      ? `${cb.content.length} resultados: ${titles.join(' · ')}`
+                      : `${cb.content.length} resultados encontrados`;
+                  } else if (cb.content && typeof cb.content === 'object') {
+                    if (String(cb.content.type || '').endsWith('_error')) {
+                      okRes = false;
+                      previewText = `Error: ${cb.content.error_code || 'No se pudo consultar la web'}`;
+                    } else if (cb.content.url) {
+                      previewText = `Contenido leído de ${cb.content.url}`;
+                    }
+                  }
+                  sendSse({
+                    type: 'tool_result',
+                    toolId: cb.tool_use_id,
+                    name: isSearch ? 'web_search' : 'web_fetch',
+                    ok: okRes,
+                    preview: String(previewText).slice(0, 400)
+                  });
                 } else if (cb.type === 'thinking') {
                   stepBlocks[idx] = { type: 'thinking', thinking: cb.thinking || '', signature: cb.signature || '' };
                 } else if (cb.type === 'redacted_thinking') {
                   stepBlocks[idx] = { type: 'redacted_thinking', data: cb.data || '' };
                 } else {
+                  if (sawServerToolThisStep && assistantText && !assistantText.endsWith('\n')) {
+                    assistantText += '\n\n';
+                    sendSse({ type: 'token', delta: '\n\n' });
+                  }
+                  sawServerToolThisStep = false;
                   stepBlocks[idx] = { type: 'text', text: cb.text || '' };
                 }
               } else if (evt.type === 'content_block_delta' && evt.delta) {
@@ -2298,12 +2398,14 @@ function registerClaudeWorkspaceRoutes(app) {
                   assistantText += evt.delta.text;
                   sendSse({ type: 'token', delta: evt.delta.text });
                 } else if (evt.delta.type === 'input_json_delta' && evt.delta.partial_json) {
-                  if (blk && blk.type === 'tool_use') blk.partialJson += evt.delta.partial_json;
+                  if (blk && (blk.type === 'tool_use' || blk.type === 'server_tool_use')) {
+                    blk.partialJson += evt.delta.partial_json;
+                  }
                 }
               } else if (evt.type === 'content_block_stop') {
                 const idx = Number(evt.index ?? -1);
                 const blk = stepBlocks[idx];
-                if (blk && blk.type === 'tool_use') {
+                if (blk && (blk.type === 'tool_use' || blk.type === 'server_tool_use')) {
                   if (blk.partialJson) {
                     try {
                       blk.input = JSON.parse(blk.partialJson);
@@ -2312,9 +2414,17 @@ function registerClaudeWorkspaceRoutes(app) {
                     }
                   }
                   delete blk.partialJson;
+                  if (blk.type === 'server_tool_use') {
+                    sendSse({ type: 'tool_start', toolId: blk.id, name: blk.name, input: blk.input || {} });
+                  }
                 }
               } else if (evt.type === 'message_delta') {
-                if (evt.usage) stepOut = Number(evt.usage.output_tokens || stepOut);
+                if (evt.usage) {
+                  stepOut = Number(evt.usage.output_tokens || stepOut);
+                  if (evt.usage.server_tool_use?.web_search_requests) {
+                    stepWebSearches = Math.max(stepWebSearches, Number(evt.usage.server_tool_use.web_search_requests || 0));
+                  }
+                }
                 if (evt.delta?.stop_reason) stopReason = evt.delta.stop_reason;
               } else if (evt.type === 'error') {
                 sendSse({ type: 'error', error: evt.error?.message || 'Error durante la respuesta de Claude.' });
@@ -2328,13 +2438,15 @@ function registerClaudeWorkspaceRoutes(app) {
         inputTokens += stepIn;
         outputTokens += stepOut;
         cacheReadTokens += stepCache;
+        webSearchRequests += stepWebSearches;
 
         const toolUses = stepBlocks.filter((b) => b && b.type === 'tool_use');
-        if (!hasAnyTools || stopReason !== 'tool_use' || toolUses.length === 0) {
+        const isPausedTurn = stopReason === 'pause_turn';
+        if (!isPausedTurn && (!hasAnyTools || stopReason !== 'tool_use' || toolUses.length === 0)) {
           break;
         }
 
-        const runningCost = computeCostUsd(activeModel, inputTokens, outputTokens, cacheReadTokens);
+        const runningCost = computeCostUsd(activeModel, inputTokens, outputTokens, cacheReadTokens, webSearchRequests);
         if (quotaBefore.remainingBudgetUsd - runningCost <= 0) {
           const msg = '\n\n⚠️ Se alcanzó el saldo mensual mientras se ejecutaban herramientas.';
           assistantText += msg;
@@ -2352,9 +2464,16 @@ function registerClaudeWorkspaceRoutes(app) {
             }
             if (b.type === 'redacted_thinking') return { type: 'redacted_thinking', data: b.data };
             if (b.type === 'tool_use') return { type: 'tool_use', id: b.id, name: b.name, input: b.input || {} };
+            if (b.type === 'server_tool_use') return { type: 'server_tool_use', id: b.id, name: b.name, input: b.input || {} };
+            if (b.type === 'web_search_tool_result' || b.type === 'web_fetch_tool_result') return b;
             return b.text ? { type: 'text', text: b.text } : null;
           })
           .filter(Boolean);
+
+        if (isPausedTurn && toolUses.length === 0) {
+          anthropicMessages.push({ role: 'assistant', content: assistantContent });
+          continue;
+        }
 
         const toolResultsContent = [];
         for (const tu of toolUses) {
@@ -2405,7 +2524,7 @@ function registerClaudeWorkspaceRoutes(app) {
         anthropicMessages.push({ role: 'user', content: toolResultsContent });
       }
 
-      const costUsd = computeCostUsd(activeModel, inputTokens, outputTokens, cacheReadTokens);
+      const costUsd = computeCostUsd(activeModel, inputTokens, outputTokens, cacheReadTokens, webSearchRequests);
 
       if (assistantText.trim() || assistantThinking.trim()) {
         await pool.query(

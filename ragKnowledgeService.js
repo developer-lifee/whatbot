@@ -295,16 +295,43 @@ function loadSourceDocuments() {
     id: 'master_claude_plans',
     source: 'system',
     category: 'Plataformas e IA',
-    title: 'Planes de Claude Pro y Claude Max (Modalidad, Acceso y Características)',
-    content: `MODALIDAD, ACCESO Y CARACTERÍSTICAS DE CLAUDE PRO & CLAUDE MAX:
-1. Modalidad de cuenta: Todos los planes de Claude (Pro Estándar, Pro x2 / 4x-6x, Max y Max x5) son CUENTAS COMPARTIDAS asignadas por Sheerit (no individuales en correo personal). Consulta siempre los precios vigentes directamente en el catálogo dinámico del sistema (no inventes ni uses precios estáticos).
-2. Capacidad y Distribución de uso:
+    title: 'Planes Compartidos de Claude Pro y Claude Max en claude.ai (Diferencia frente a Claude Personal)',
+    content: `MODALIDAD, ACCESO Y CARACTERÍSTICAS DE CLAUDE PRO & CLAUDE MAX (CUENTAS COMPARTIDAS EN CLAUDE.AI):
+1. Modalidad de cuenta: Los planes Claude Pro Estándar, Claude Pro x2 / 4x-6x, Claude Max y Claude Max x5 son CUENTAS COMPARTIDAS en la plataforma oficial claude.ai (con app móvil oficial y extensión oficial de Chrome). En cambio, el plan "Claude Personal (Espacio Privado)" NO es compartido: es un espacio 100% privado e individual en https://sheerit.co/claude. Consulta siempre los precios vigentes en el catálogo dinámico del sistema.
+2. Capacidad y Distribución de uso en cuentas compartidas (claude.ai):
    - Claude Pro Estándar: Cuenta compartida estándar para uso moderado (15% a 25% de uso).
    - Claude Pro x2 (grupo reducido): Cuenta compartida con grupo reducido para mayor rendimiento (40% a 60% de uso).
    - Claude Max: Cuenta compartida de alto rendimiento con grupo reducido y acceso prioritario a modelos avanzados.
    - Claude Max x5: Cuenta compartida con grupo muy reducido para trabajo pesado / intensivo con amplia disponibilidad de uso continuo.
-3. Inicio de sesión y código de 6 dígitos: Anthropic envía un enlace de acceso al correo; si la app o pantalla del cliente pide un código de 6 dígitos, al abrir el enlace que envía el bot en el navegador se muestra el código temporal (o inicia sesión directamente).
-4. Respuesta ante preguntas sobre si es compartida o individual: Indicar siempre con claridad que es una cuenta compartida gestionada con grupos controlados según el plan elegido.`
+3. Inicio de sesión y código de 6 dígitos (solo cuentas compartidas de claude.ai): Anthropic envía un enlace de acceso al correo; si la app o pantalla del cliente pide un código de 6 dígitos, al abrir el enlace que envía el bot en el navegador se muestra el código temporal (o inicia sesión directamente).
+4. Respuesta ante preguntas sobre si es compartida o individual: Aclarar siempre que Pro/Pro x2/Max/Max x5 son cuentas compartidas en claude.ai con grupos controlados, y que si busca total privacidad e historial propio ofrecemos "Claude Personal (Espacio Privado)" en https://sheerit.co/claude.`
+  });
+
+  chunks.push({
+    id: 'master_claude_personal_workspace',
+    source: 'system',
+    category: 'Plataformas e IA',
+    title: 'Claude Personal (Espacio Privado en sheerit.co/claude): Capacidades Reales, Conectar PC, Web, CLI y Soporte',
+    content: `GUÍA REAL Y TÉCNICA DE CLAUDE PERSONAL (ESPACIO PRIVADO — https://sheerit.co/claude):
+1. PROHIBIDO DECIR QUE ES "SOLO CHAT Y TEXTO": Queda estrictamente prohibido responder a un cliente que Claude Personal es "solo API de chat y texto" o que "no puede controlar archivos/navegador". Eso es FALSO.
+2. QUÉ SÍ INCLUYE REALMENTE (FUNCIONES ACTIVAS EN CÓDIGO):
+   - Espacio 100% privado e individual en https://sheerit.co/claude con usuario y contraseña propios (nadie ve tus conversaciones, carpetas ni archivos).
+   - Modelos oficiales de Anthropic: Claude Sonnet 5.5, Claude Haiku 5.5, Claude Opus 5.5 y Claude Fable 5.2 (con razonamiento extendido adaptativo, visión de imágenes, lectura de PDFs/documentos y Artifacts HTML/SVG/código en vivo).
+   - Navegación e internet en tiempo real (INCLUSO DESDE EL CELULAR sin PC): Tiene búsqueda web (web_search) y lectura de páginas/URLs públicas (web_fetch) integradas directamente en el chat.
+   - Botón "Conectar PC" (Windows, Mac y Linux — configuración de 1 solo comando): Una vez vinculada la computadora ("Mi PC" en verde), Claude tiene herramientas reales sobre el equipo del cliente:
+     * Archivos y código local: listar carpetas, leer, crear y editar archivos (pc_list_files, pc_read_file, pc_write_file, pc_edit_file).
+     * Terminal local: ejecutar comandos directamente en el PC (pc_run_command).
+     * Control de pantalla y navegador en el PC: ver capturas de pantalla (pc_screenshot), mover/hacer clic/doble clic/scroll con el mouse (pc_mouse) y escribir o usar atajos de teclado (pc_keyboard) para interactuar con el navegador y cualquier aplicación abierta en el PC.
+   - Claude Code CLI oficial: Incluye llave personal (sk-sheerit-...) para conectar Claude Code en la terminal o editor del usuario usando el mismo saldo del plan.
+   - Organización y extensiones: Carpetas con instrucciones por proyecto, Skills reutilizables y conexión a servidores MCP remotos por HTTPS.
+   - Saldo y planes: Plan mensual $60.000 COP con $24 USD ($100.800 COP en créditos reales), hasta 2.000 mensajes/día, ventanas suaves de 5 horas ($3 USD, con continuidad en Haiku 5.5) y 7 días ($7.50 USD) para administrar el saldo todo el mes, además de botón "Deslimitar consumo (Modo Libre)" si el usuario prefiere gastar sin pausas. También hay prueba de 48 horas por $4.000 COP.
+3. LIMITACIÓN REAL (SER SIEMPRE HONESTO Y TRANSPARENTE):
+   - Claude Personal funciona desde https://sheerit.co/claude (navegador web de PC o celular) y Claude Code CLI; NO incluye acceso a la app móvil oficial de claude.ai ni a la extensión oficial de Chrome de claude.ai.
+   - Para que Claude controle el navegador o modifique archivos locales de la computadora, el cliente debe tener su PC encendida y conectada con el botón "Conectar PC" (con el permiso de control de pantalla activado). Desde el celular sin PC encendido sí puede buscar en internet y leer URLs públicas, pero no entrar a paneles privados con sesión iniciada en su PC.
+4. SOPORTE ANTE QUEJAS DE "NO PUEDE ENTRAR AL NAVEGADOR / SOLO TOMA CAPTURAS / NO HACE CLIC":
+   - Primero pregunta si ya vinculó su PC con el botón "Conectar PC" en la barra superior de sheerit.co/claude y tiene el control de pantalla activado.
+   - Si el cliente usa Windows y reporta que solo tomaba capturas o fallaba al hacer clic, indícale que ya se actualizó el puente de Windows (v1.1.1): solo debe abrir "Conectar PC" en sheerit.co/claude y pegar de nuevo el comando en PowerShell una sola vez para actualizarlo y que los clics funcionen perfecto.
+   - Si el cliente confirma que específicamente necesita la app oficial de claude.ai o su extensión oficial de Chrome sin usar su PC, entonces sí ofrecerle con amabilidad usar su saldo a favor para cambiarse a una cuenta compartida de Claude Pro / Pro x2 / Max.`
   });
 
   chunks.push({

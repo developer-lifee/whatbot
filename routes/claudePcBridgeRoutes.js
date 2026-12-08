@@ -322,7 +322,7 @@ import { exec, execFile } from 'node:child_process';
 const HOME = os.homedir();
 const CONFIG_DIR = path.join(HOME, '.sheerit-claude');
 const CONFIG_FILE = path.join(CONFIG_DIR, 'config.json');
-const BRIDGE_VERSION = '1.1.0';
+const BRIDGE_VERSION = '1.1.1';
 const IGNORE_DIRS = new Set(['node_modules', '.git', '.next', 'dist', 'build', '.cache', '__pycache__', '.venv', 'venv']);
 let lastScreenMeta = { logicalW: 1440, logicalH: 900, imgW: 1280, imgH: 800 };
 
@@ -338,6 +338,11 @@ function execFileAsync(bin, args, opts = {}) {
       }
     });
   });
+}
+
+function runWinPs(scriptText) {
+  const encoded = Buffer.from(String(scriptText || ''), 'utf16le').toString('base64');
+  return execFileAsync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded]);
 }
 
 function loadConfig() {
@@ -536,24 +541,24 @@ async function executeJob(job, cfg) {
 
         if (process.platform === 'win32') {
           const ps = [
-            'Add-Type -AssemblyName System.Windows.Forms,System.Drawing;',
-            '$b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds;',
-            '$bmp = New-Object System.Drawing.Bitmap($b.Width, $b.Height);',
-            '$g = [System.Drawing.Graphics]::FromImage($bmp);',
-            '$g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size);',
-            '$g.Dispose();',
-            '$scale = if ($b.Width -gt 1280) { 1280.0 / $b.Width } else { 1.0 };',
-            '$nw = [int][Math]::Round($b.Width * $scale);',
-            '$nh = [int][Math]::Round($b.Height * $scale);',
-            '$res = New-Object System.Drawing.Bitmap($nw, $nh);',
-            '$g2 = [System.Drawing.Graphics]::FromImage($res);',
-            '$g2.DrawImage($bmp, 0, 0, $nw, $nh);',
-            '$g2.Dispose(); $bmp.Dispose();',
-            '$res.Save("' + tmpImg.replace(/\\\\/g, '\\\\\\\\') + '", [System.Drawing.Imaging.ImageFormat]::Jpeg);',
-            '$res.Dispose();',
-            'Write-Output (@{ logicalW=$b.Width; logicalH=$b.Height; imgW=$nw; imgH=$nh } | ConvertTo-Json -Compress);'
-          ].join(' ');
-          const { stdout } = await execFileAsync('powershell.exe', ['-NoProfile', '-Command', ps]);
+            'Add-Type -AssemblyName System.Windows.Forms,System.Drawing',
+            '$b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds',
+            '$bmp = New-Object System.Drawing.Bitmap($b.Width, $b.Height)',
+            '$g = [System.Drawing.Graphics]::FromImage($bmp)',
+            '$g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)',
+            '$g.Dispose()',
+            '$scale = if ($b.Width -gt 1280) { 1280.0 / $b.Width } else { 1.0 }',
+            '$nw = [int][Math]::Round($b.Width * $scale)',
+            '$nh = [int][Math]::Round($b.Height * $scale)',
+            '$res = New-Object System.Drawing.Bitmap($nw, $nh)',
+            '$g2 = [System.Drawing.Graphics]::FromImage($res)',
+            '$g2.DrawImage($bmp, 0, 0, $nw, $nh)',
+            '$g2.Dispose(); $bmp.Dispose()',
+            "$res.Save('" + tmpImg.replace(/'/g, "''") + "', [System.Drawing.Imaging.ImageFormat]::Jpeg)",
+            '$res.Dispose()',
+            'Write-Output (@{ logicalW=$b.Width; logicalH=$b.Height; imgW=$nw; imgH=$nh } | ConvertTo-Json -Compress)'
+          ].join('\\n');
+          const { stdout } = await runWinPs(ps);
           const parsed = JSON.parse(stdout.trim());
           lastScreenMeta = parsed;
           const b64 = fs.readFileSync(tmpImg).toString('base64');
@@ -611,15 +616,15 @@ async function executeJob(job, cfg) {
 
       if (process.platform === 'win32') {
         const ps = [
-          '$sig = "[DllImport(\\"user32.dll\\")] public static extern bool SetCursorPos(int X, int Y); [DllImport(\\"user32.dll\\")] public static extern void mouse_event(uint f, uint dx, uint dy, int d, UIntPtr e);";',
-          '$u = Add-Type -MemberDefinition $sig -Name WinMouse -Namespace Sheerit -PassThru;',
-          '$u::SetCursorPos(' + x + ', ' + y + ') | Out-Null;',
-          action === 'click' ? '$u::mouse_event(2,0,0,0,[UIntPtr]::Zero); $u::mouse_event(4,0,0,0,[UIntPtr]::Zero);' : '',
-          action === 'double_click' ? '$u::mouse_event(2,0,0,0,[UIntPtr]::Zero); $u::mouse_event(4,0,0,0,[UIntPtr]::Zero); Start-Sleep -Milliseconds 60; $u::mouse_event(2,0,0,0,[UIntPtr]::Zero); $u::mouse_event(4,0,0,0,[UIntPtr]::Zero);' : '',
-          action === 'right_click' ? '$u::mouse_event(8,0,0,0,[UIntPtr]::Zero); $u::mouse_event(16,0,0,0,[UIntPtr]::Zero);' : '',
-          action === 'scroll' ? '$u::mouse_event(2048,0,0,' + Math.round(deltaY * 120) + ',[UIntPtr]::Zero);' : ''
-        ].filter(Boolean).join(' ');
-        await execFileAsync('powershell.exe', ['-NoProfile', '-Command', ps]);
+          "$sig = '[DllImport(\\"user32.dll\\")] public static extern bool SetCursorPos(int X, int Y); [DllImport(\\"user32.dll\\")] public static extern void mouse_event(uint f, uint dx, uint dy, int d, UIntPtr e);'",
+          '$u = Add-Type -MemberDefinition $sig -Name WinMouse -Namespace Sheerit -PassThru',
+          '$u::SetCursorPos(' + x + ', ' + y + ') | Out-Null',
+          action === 'click' ? '$u::mouse_event(2,0,0,0,[UIntPtr]::Zero); $u::mouse_event(4,0,0,0,[UIntPtr]::Zero)' : '',
+          action === 'double_click' ? '$u::mouse_event(2,0,0,0,[UIntPtr]::Zero); $u::mouse_event(4,0,0,0,[UIntPtr]::Zero); Start-Sleep -Milliseconds 60; $u::mouse_event(2,0,0,0,[UIntPtr]::Zero); $u::mouse_event(4,0,0,0,[UIntPtr]::Zero)' : '',
+          action === 'right_click' ? '$u::mouse_event(8,0,0,0,[UIntPtr]::Zero); $u::mouse_event(16,0,0,0,[UIntPtr]::Zero)' : '',
+          action === 'scroll' ? '$u::mouse_event(2048,0,0,' + Math.round(deltaY * 120) + ',[UIntPtr]::Zero)' : ''
+        ].filter(Boolean).join('\\n');
+        await runWinPs(ps);
         return { ok: true, output: 'Mouse ' + action + ' ejecutado en (' + x + ', ' + y + ').', cwd: currentCwd };
       }
 
@@ -664,8 +669,8 @@ async function executeJob(job, cfg) {
           const prefix = modifiers.map((m) => (m === 'control' || m === 'command' ? '^' : m === 'shift' ? '+' : m === 'alt' || m === 'option' ? '%' : '')).join('');
           sendStr = prefix + (map[keyLower] || keyLower);
         }
-        const ps = "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('" + sendStr.replace(/'/g, "''") + "')";
-        await execFileAsync('powershell.exe', ['-NoProfile', '-Command', ps]);
+        const ps = "Add-Type -AssemblyName System.Windows.Forms\\n[System.Windows.Forms.SendKeys]::SendWait('" + sendStr.replace(/'/g, "''") + "')";
+        await runWinPs(ps);
         return { ok: true, output: 'Teclado ejecutado en Windows.', cwd: currentCwd };
       }
 
