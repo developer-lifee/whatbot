@@ -73,6 +73,19 @@ const DEFAULT_MONTHLY_BUDGET_USD = 24;
 const DEFAULT_MONTHLY_CREDIT_COP = Math.round(DEFAULT_MONTHLY_BUDGET_USD * USD_TO_COP);
 const DEFAULT_WINDOW_5H_USD = 3.0;
 const DEFAULT_WINDOW_7D_USD = 7.5;
+const CLAUDE_SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 días
+const CLAUDE_SESSION_SECRET = process.env.ADMIN_SESSION_SECRET || 'sheerit-admin-session-secret-2026';
+
+function signClaudeSessionToken(payload) {
+  const data = {
+    ...payload,
+    iat: Date.now(),
+    exp: Date.now() + CLAUDE_SESSION_TTL_MS
+  };
+  const encoded = Buffer.from(JSON.stringify(data), 'utf8').toString('base64url');
+  const sig = crypto.createHmac('sha256', CLAUDE_SESSION_SECRET).update(encoded).digest('base64url');
+  return `${encoded}.${sig}`;
+}
 const AVG_TURN_INPUT_TOKENS = 2000;
 const AVG_TURN_OUTPUT_TOKENS = 600;
 const WEB_SEARCH_COST_USD = 0.01;
@@ -215,7 +228,7 @@ async function ensureClaudeWorkspaceTables() {
         monthly_token_budget INT NOT NULL DEFAULT 2000000,
         monthly_budget_usd DECIMAL(10,4) NULL,
         allowed_models JSON NULL,
-        max_concurrent_sessions INT NOT NULL DEFAULT 2,
+        max_concurrent_sessions INT NOT NULL DEFAULT 3,
         token_version INT NOT NULL DEFAULT 1,
         notes TEXT NULL,
         created_by VARCHAR(120) NULL,
@@ -769,7 +782,7 @@ function sanitizeUserForClient(user, quota, defaultModel) {
     planName: user.plan_name,
     status: user.status,
     expiresAt: user.expires_at,
-    maxConcurrentSessions: Number(user.max_concurrent_sessions || 2),
+    maxConcurrentSessions: Number(user.max_concurrent_sessions || 3),
     cliEnabled: Number(user.cli_enabled ?? 1) === 1,
     allowedModels: CLAUDE_MODELS.filter((m) => allowedIds.includes(m.id)),
     defaultModel: allowedIds.includes(defaultModel) ? defaultModel : allowedIds[0],
@@ -1134,7 +1147,7 @@ function registerClaudeWorkspaceRoutes(app) {
           Math.max(10000, parseInt(monthlyTokenBudget, 10) || 2000000),
           resolvedBudgetUsd,
           JSON.stringify(validModels),
-          Math.max(1, Math.min(10, parseInt(maxConcurrentSessions, 10) || 2)),
+          Math.max(1, Math.min(10, parseInt(maxConcurrentSessions, 10) || 3)),
           safeCliEnabled,
           notes ? String(notes).trim().slice(0, 1000) : null,
           req.adminAgent.email || req.adminAgent.name || 'Admin'
@@ -1380,7 +1393,7 @@ function registerClaudeWorkspaceRoutes(app) {
       );
 
       // Control de sesiones simultáneas: revocar las más antiguas si excede max_concurrent_sessions
-      const maxSessions = Math.max(1, Number(user.max_concurrent_sessions || 2));
+      const maxSessions = Math.max(1, Number(user.max_concurrent_sessions || 3));
       const [activeSess] = await pool.query(
         'SELECT id FROM claude_workspace_sessions WHERE user_id = ? AND revoked_at IS NULL ORDER BY id DESC',
         [user.id]
@@ -1394,7 +1407,7 @@ function registerClaudeWorkspaceRoutes(app) {
 
       await pool.query('UPDATE claude_workspace_users SET last_login_at = NOW(), last_login_ip = ? WHERE id = ?', [ip, user.id]);
 
-      const token = signSessionToken({
+      const token = signClaudeSessionToken({
         scope: 'claude_workspace',
         uid: user.id,
         username: user.username,
@@ -1478,7 +1491,7 @@ function registerClaudeWorkspaceRoutes(app) {
         [req.claudeUser.id, req.claudeSessionJti]
       );
       const nextVer = Number(req.claudeUser.token_version || 1) + 1;
-      const newToken = signSessionToken({
+      const newToken = signClaudeSessionToken({
         scope: 'claude_workspace',
         uid: req.claudeUser.id,
         username: req.claudeUser.username,
@@ -2693,7 +2706,7 @@ async function provisionClaudeWorkspaceAccount({
     `INSERT INTO claude_workspace_users
      (username, display_name, phone, password_hash, plan_name, monthly_price, status, expires_at,
       daily_message_limit, monthly_token_budget, monthly_budget_usd, allowed_models, max_concurrent_sessions, cli_enabled, notes, created_by)
-     VALUES (?, ?, ?, ?, 'Claude Personal 60K', ?, 'active', ?, 2000, 2000000, ?, ?, 2, 1, ?, ?)`,
+     VALUES (?, ?, ?, ?, 'Claude Personal 60K', ?, 'active', ?, 2000, 2000000, ?, ?, 3, 1, ?, ?)`,
     [
       finalUsername,
       cleanDisplay,
