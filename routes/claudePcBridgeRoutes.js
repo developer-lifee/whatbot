@@ -1926,11 +1926,12 @@ function registerClaudePcBridgeRoutes(app, deps) {
           'Start-Sleep -Seconds 2',
           'Get-CimInstance Win32_Process -Filter "Name=\'node.exe\'" | Where-Object { $_.CommandLine -like "*bridge.mjs*" } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }',
           '$vbs = Join-Path ([Environment]::GetFolderPath("Startup")) "SheeritClaudeBridge.vbs"',
-          'if (Test-Path $vbs) { Start-Process -FilePath "wscript.exe" -ArgumentList (\'"\' + $vbs + \'"\') } else { Start-Process -FilePath "node" -WindowStyle Hidden -ArgumentList (Join-Path $env:USERPROFILE ".sheerit-claude\\bridge.mjs") }'
+          'if (Test-Path $vbs) { Start-Process -FilePath "wscript.exe" -ArgumentList (\'"\' + $vbs + \'"\') } else { Start-Process -FilePath "node" -WindowStyle Hidden -ArgumentList (\'"\' + (Join-Path $env:USERPROFILE ".sheerit-claude\\bridge.mjs") + \'"\') }'
         ].join('; ');
         const innerB64 = Buffer.from(innerRestart, 'utf16le').toString('base64');
         const psScript = [
           '$ErrorActionPreference = "Stop"',
+          'try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch {}',
           '$dir = Join-Path $env:USERPROFILE ".sheerit-claude"',
           '$tmp = Join-Path $dir "bridge.mjs.tmp"',
           '$dst = Join-Path $dir "bridge.mjs"',
@@ -1949,7 +1950,7 @@ function registerClaudePcBridgeRoutes(app, deps) {
         jobs: [
           {
             jobId: `ota_${Date.now()}_${user.id}`,
-            toolName: 'bash',
+            toolName: 'pc_run_command',
             input: { command: otaCommand }
           }
         ]
@@ -1993,10 +1994,16 @@ function registerClaudePcBridgeRoutes(app, deps) {
     const { jobId, ok, output = '', error = '', cwd = null, imageBase64 = null, imageMime = null } = req.body || {};
     if (cwd) state.cwd = String(cwd).slice(0, 500);
 
-    const entry = state.inflight.get(String(jobId || ''));
+    const jobIdStr = String(jobId || '');
+    if (jobIdStr.startsWith('ota_')) {
+      const summary = String(ok ? output : (error || output) || '').replace(/\s+/g, ' ').trim().slice(0, 300);
+      console.log(`[Claude PC Bridge OTA] Resultado ${jobIdStr} (${state.hostname}, userId=${user.id}): ok=${Boolean(ok)} ${summary}`);
+    }
+
+    const entry = state.inflight.get(jobIdStr);
     if (entry) {
       clearTimeout(entry.timer);
-      state.inflight.delete(String(jobId || ''));
+      state.inflight.delete(jobIdStr);
       entry.resolve({
         ok: Boolean(ok),
         output: String(output || ''),
