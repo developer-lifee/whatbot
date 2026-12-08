@@ -6,10 +6,111 @@ let schedulerStarted = false;
 let isTickRunning = false;
 
 const DEFAULT_TEMPLATE =
-  '¡Hola {nombre}! 👋 Te escribimos de *Sheer IT*. Vimos que anteriormente disfrutaste de *{plataforma}* con nosotros.\n\n' +
-  'Queríamos contarte que ya contamos con acceso directo, soporte automático y los mejores precios actualizados en Netflix, Disney+, Spotify, ChatGPT, Claude y más.\n\n' +
-  'Si te gustaría volver o conocer las promos de hoy, respóndenos por aquí y te atendemos de una 🙌\n\n' +
-  '_(Si prefieres no recibir novedades, solo respóndenos "no gracias")_';
+  'Hola {nombre} 👋 hace un tiempo tuviste {plataforma} con nosotros en Sheer IT.\n' +
+  '¿Sigues usando plataformas de streaming o estás buscando renovar alguna? Si quieres te paso los precios nuevos 🙌';
+
+const DEFAULT_TEMPLATE_VARIANTS = [
+  {
+    id: 'A',
+    label: 'Conversacional corto',
+    enabled: true,
+    template:
+      'Hola {nombre} 👋 hace un tiempo tuviste {plataforma} con nosotros en Sheer IT.\n' +
+      '¿Sigues usando plataformas de streaming o estás buscando renovar alguna? Si quieres te paso los precios nuevos 🙌'
+  },
+  {
+    id: 'B',
+    label: 'Bono $2.000 directo',
+    enabled: true,
+    template:
+      'Hola {nombre} 👋 te escribimos de Sheer IT. Como ya fuiste cliente de {plataforma}, esta semana te activamos un bono de $2.000 de descuento en cualquier servicio (Netflix, Disney+, Spotify, ChatGPT, Claude y más).\n' +
+      '¿Te paso el precio con tu bono aplicado? 🎁'
+  },
+  {
+    id: 'C',
+    label: 'Gancho IA + Streaming',
+    enabled: true,
+    template:
+      'Hola {nombre} 👋 en Sheer IT nos renovamos: además de Netflix, Disney+ y Spotify ahora tenemos ChatGPT Plus, Claude y Gemini a menos de la mitad de precio y entrega automática ⚡\n' +
+      '¿Alguna de esas te serviría este mes?'
+  },
+  {
+    id: 'D',
+    label: 'Ultra-humano (2 líneas)',
+    enabled: true,
+    template:
+      'Hola {nombre}, ¿cómo vas? 👋 Te escribo de Sheer IT, hace un tiempo manejabas {plataforma} con nosotros.\n' +
+      'Esta semana sacamos unas promos buenas para ex-clientes, ¿te paso la lista por aquí?'
+  }
+];
+
+function prettyPlatformName(raw) {
+  const clean = String(raw || '').trim();
+  if (!clean) return 'streaming';
+  const u = clean.toUpperCase();
+  const map = {
+    'NETFLIX': 'Netflix',
+    'NETFLIX EXTRA': 'Netflix',
+    'DISNEY': 'Disney+',
+    'STAR+': 'Disney+ / Star+',
+    'AMAZON': 'Prime Video',
+    'PRIME': 'Prime Video',
+    'HBO': 'Max (HBO)',
+    'HBO PLATINO': 'Max Platino',
+    'SPOTIFY': 'Spotify',
+    'SPOTIFY OWNER': 'Spotify',
+    'YOUTUBE': 'YouTube Premium',
+    'YOUTUBE OWNER': 'YouTube Premium',
+    'GPT': 'ChatGPT Plus',
+    'CHATGPT': 'ChatGPT Plus',
+    'GEMINI': 'Gemini',
+    'CLAUDE PRO': 'Claude',
+    'CLAUDE PRO X2': 'Claude',
+    'CLAUDE MAX': 'Claude',
+    'CLAUDE ULTRA': 'Claude',
+    'CRUNCHY ROLL': 'Crunchyroll',
+    'PARAMOUNT': 'Paramount+',
+    'APPLE TV': 'Apple TV+',
+    'APPLE ONE': 'Apple One',
+    'MICROSOFT': 'Microsoft 365',
+    'MICROSOFT COMPARTIDA': 'Microsoft 365',
+    'PLATZI': 'Platzi',
+    'PLATZI COMPARTIDA': 'Platzi',
+    'VIX': 'ViX',
+    'CANVA': 'Canva Pro',
+    'IPTV': 'IPTV',
+    'XBOX': 'Xbox'
+  };
+  if (map[u]) return map[u];
+  return clean.charAt(0).toUpperCase() + clean.slice(1).toLowerCase();
+}
+
+function parseTemplateVariants(rawJson, fallbackTemplate = DEFAULT_TEMPLATE) {
+  let list = [];
+  if (rawJson) {
+    try {
+      const parsed = typeof rawJson === 'string' ? JSON.parse(rawJson) : rawJson;
+      if (Array.isArray(parsed)) list = parsed;
+    } catch (_) {}
+  }
+  const normalized = [];
+  const seen = new Set();
+  for (let i = 0; i < list.length; i++) {
+    const item = list[i] || {};
+    const id = String(item.id || String.fromCharCode(65 + i)).trim().slice(0, 24);
+    const tpl = String(item.template || '').trim();
+    if (!id || !tpl || seen.has(id)) continue;
+    seen.add(id);
+    normalized.push({
+      id,
+      label: String(item.label || `Variante ${id}`).trim().slice(0, 60),
+      enabled: item.enabled !== false,
+      template: tpl
+    });
+  }
+  if (normalized.length > 0) return normalized;
+  return DEFAULT_TEMPLATE_VARIANTS.map((v) => ({ ...v }));
+}
 
 function normalizeTail10(raw) {
   const digits = String(raw || '').replace(/\D/g, '');
@@ -43,7 +144,7 @@ function formatWinbackMessage(template, { fullname, last_platform }) {
     else cleanName = cleanName.charAt(0).toUpperCase() + cleanName.slice(1).toLowerCase();
   }
 
-  const cleanPlatform = String(last_platform || '').trim() || 'streaming';
+  const cleanPlatform = prettyPlatformName(last_platform);
 
   let out = tpl.replace(/\{plataforma\}/gi, cleanPlatform);
   if (cleanName) {
@@ -105,6 +206,8 @@ async function ensureWinbackTables() {
   `);
 
   const alterColumns = [
+    'ALTER TABLE winback_campaign_config ADD COLUMN ab_testing_enabled TINYINT(1) NOT NULL DEFAULT 1 AFTER message_template',
+    'ALTER TABLE winback_campaign_config ADD COLUMN template_variants_json LONGTEXT NULL AFTER ab_testing_enabled',
     'ALTER TABLE winback_queue ADD COLUMN wa_message_id VARCHAR(180) NULL AFTER status',
     "ALTER TABLE winback_queue ADD COLUMN outcome ENUM('sin_respuesta','visto','interesado','compro','no_interesado','trato_mal','bloqueado') NOT NULL DEFAULT 'sin_respuesta' AFTER wa_message_id",
     'ALTER TABLE winback_queue ADD COLUMN reply_text TEXT NULL AFTER outcome',
@@ -112,12 +215,29 @@ async function ensureWinbackTables() {
     'ALTER TABLE winback_queue ADD COLUMN read_at DATETIME NULL AFTER replied_at',
     'ALTER TABLE winback_queue ADD COLUMN outcome_notes VARCHAR(255) NULL AFTER read_at',
     'ALTER TABLE winback_queue ADD COLUMN outcome_updated_by VARCHAR(120) NULL AFTER outcome_notes',
+    'ALTER TABLE winback_queue ADD COLUMN template_variant VARCHAR(32) NULL AFTER outcome_updated_by',
     'ALTER TABLE winback_queue ADD INDEX idx_wb_msg_id (wa_message_id)',
-    'ALTER TABLE winback_queue ADD INDEX idx_wb_outcome (outcome)'
+    'ALTER TABLE winback_queue ADD INDEX idx_wb_outcome (outcome)',
+    'ALTER TABLE winback_queue ADD INDEX idx_wb_variant (template_variant)'
   ];
   for (const ddl of alterColumns) {
     await pool.query(ddl).catch(() => {});
   }
+
+  // Sembrar las 4 variantes A/B/C/D si aún no existen en config
+  await pool.query(
+    `UPDATE winback_campaign_config
+     SET template_variants_json = ?, ab_testing_enabled = 1
+     WHERE id = 1 AND (template_variants_json IS NULL OR TRIM(template_variants_json) = '')`,
+    [JSON.stringify(DEFAULT_TEMPLATE_VARIANTS)]
+  ).catch(() => {});
+
+  // Etiquetar envíos previos sin variante como 'legacy' para compararlos contra A/B/C/D
+  await pool.query(
+    `UPDATE winback_queue
+     SET template_variant = 'legacy'
+     WHERE status IN ('sent', 'opted_out') AND (template_variant IS NULL OR template_variant = '')`
+  ).catch(() => {});
 
   tablesReady = true;
 }
@@ -250,9 +370,100 @@ async function populateWinbackQueue() {
   };
 }
 
+async function syncAutoConversions() {
+  try {
+    const [sentRows] = await pool.query(
+      `SELECT id, phone, processed_at, outcome
+       FROM winback_queue
+       WHERE status IN ('sent', 'opted_out')
+         AND processed_at IS NOT NULL
+         AND outcome != 'compro'`
+    );
+    if (!sentRows || sentRows.length === 0) return;
+
+    const byTail = new Map();
+    for (const r of sentRows) {
+      const tail = normalizeTail10(r.phone);
+      if (tail.length >= 10) byTail.set(tail, r);
+    }
+    if (byTail.size === 0) return;
+
+    const minSent = sentRows.reduce((min, r) => {
+      const t = new Date(r.processed_at).getTime();
+      return t < min ? t : min;
+    }, Date.now());
+    const minIso = new Date(minSent).toISOString().slice(0, 19).replace('T', ' ');
+
+    const [pays] = await pool.query(
+      `SELECT phone, platform, amount, created_at FROM validated_payments_log WHERE created_at >= ?`,
+      [minIso]
+    ).catch(() => [[]]);
+    const [webs] = await pool.query(
+      `SELECT whatsapp AS phone, platformName AS platform, amount, createdAt AS created_at FROM web_sales_approved WHERE createdAt >= ?`,
+      [minIso]
+    ).catch(() => [[]]);
+
+    const matchedIds = new Map();
+    for (const p of [...(pays || []), ...(webs || [])]) {
+      const tail = normalizeTail10(p.phone);
+      if (!tail || !byTail.has(tail)) continue;
+      const wb = byTail.get(tail);
+      if (new Date(p.created_at).getTime() >= new Date(wb.processed_at).getTime()) {
+        const note = `Auto-compra: ${p.platform || 'Servicio'} ($${Number(p.amount || 0).toLocaleString('es-CO')})`;
+        matchedIds.set(wb.id, note);
+      }
+    }
+
+    for (const [id, note] of matchedIds.entries()) {
+      await pool.query(
+        `UPDATE winback_queue
+         SET outcome = 'compro',
+             outcome_notes = COALESCE(NULLIF(outcome_notes, ''), ?),
+             outcome_updated_by = 'auto_pago'
+         WHERE id = ? AND outcome != 'compro'`,
+        [note.slice(0, 255), id]
+      ).catch(() => {});
+    }
+  } catch (_) {}
+}
+
+async function pickNextWinbackVariant(config) {
+  const variants = parseTemplateVariants(config.template_variants_json, config.message_template);
+  const enabled = variants.filter((v) => v.enabled !== false && v.template);
+  if (!config.ab_testing_enabled || enabled.length === 0) {
+    return {
+      id: 'single',
+      label: 'Plantilla única',
+      template: config.message_template || DEFAULT_TEMPLATE
+    };
+  }
+  const [sentCounts] = await pool.query(
+    `SELECT template_variant, COUNT(*) AS cnt
+     FROM winback_queue
+     WHERE status IN ('sent', 'opted_out') AND template_variant IS NOT NULL
+     GROUP BY template_variant`
+  );
+  const countMap = new Map();
+  for (const r of sentCounts || []) {
+    countMap.set(String(r.template_variant), Number(r.cnt || 0));
+  }
+  let chosen = enabled[0];
+  let minCount = countMap.get(chosen.id) || 0;
+  for (let i = 1; i < enabled.length; i++) {
+    const c = countMap.get(enabled[i].id) || 0;
+    if (c < minCount) {
+      minCount = c;
+      chosen = enabled[i];
+    }
+  }
+  return chosen;
+}
+
 async function getWinbackStatus() {
   await ensureWinbackTables();
+  await syncAutoConversions();
   const [[config]] = await pool.query('SELECT * FROM winback_campaign_config WHERE id = 1');
+  const templateVariants = parseTemplateVariants(config.template_variants_json, config.message_template);
 
   const [countsRows] = await pool.query(
     `SELECT status, COUNT(*) AS cnt FROM winback_queue GROUP BY status`
@@ -272,7 +483,7 @@ async function getWinbackStatus() {
   const [[todayRow]] = await pool.query(`
     SELECT COUNT(*) AS cnt
     FROM winback_queue
-    WHERE status = 'sent'
+    WHERE status IN ('sent', 'opted_out')
       AND DATE(DATE_SUB(processed_at, INTERVAL 5 HOUR)) = DATE(DATE_SUB(NOW(), INTERVAL 5 HOUR))
   `);
   const sentToday = Number(todayRow?.cnt || 0);
@@ -304,10 +515,94 @@ async function getWinbackStatus() {
     }
   }
 
+  const [variantRows] = await pool.query(`
+    SELECT
+      COALESCE(NULLIF(template_variant, ''), 'legacy') AS variant_id,
+      COUNT(*) AS sent,
+      SUM(CASE WHEN read_at IS NOT NULL OR outcome IN ('visto','interesado','compro','no_interesado','trato_mal') THEN 1 ELSE 0 END) AS seen,
+      SUM(CASE WHEN replied_at IS NOT NULL THEN 1 ELSE 0 END) AS replied,
+      SUM(CASE WHEN outcome IN ('interesado','compro') THEN 1 ELSE 0 END) AS interested,
+      SUM(CASE WHEN outcome = 'compro' THEN 1 ELSE 0 END) AS bought,
+      SUM(CASE WHEN outcome IN ('no_interesado','trato_mal','bloqueado') THEN 1 ELSE 0 END) AS opted_out
+    FROM winback_queue
+    WHERE status IN ('sent', 'opted_out')
+    GROUP BY variant_id
+  `);
+
+  const variantMetaMap = new Map(templateVariants.map((v) => [v.id, v]));
+  const statsMap = new Map();
+  for (const r of variantRows || []) {
+    const vid = String(r.variant_id || 'legacy');
+    const sent = Number(r.sent || 0);
+    const seen = Number(r.seen || 0);
+    const replied = Number(r.replied || 0);
+    const interested = Number(r.interested || 0);
+    const bought = Number(r.bought || 0);
+    const optedOut = Number(r.opted_out || 0);
+    const meta = variantMetaMap.get(vid);
+    statsMap.set(vid, {
+      id: vid,
+      label: meta ? meta.label : (vid === 'legacy' ? 'Anterior (larga con link)' : vid === 'single' ? 'Plantilla única' : `Variante ${vid}`),
+      enabled: meta ? meta.enabled !== false : false,
+      sent,
+      seen,
+      replied,
+      interested,
+      bought,
+      optedOut,
+      seenRate: sent > 0 ? Number(((seen / sent) * 100).toFixed(1)) : 0,
+      replyRate: sent > 0 ? Number(((replied / sent) * 100).toFixed(1)) : 0,
+      interestRate: sent > 0 ? Number(((interested / sent) * 100).toFixed(1)) : 0,
+      buyRate: sent > 0 ? Number(((bought / sent) * 100).toFixed(1)) : 0,
+      isWinner: false
+    });
+  }
+
+  for (const v of templateVariants) {
+    if (!statsMap.has(v.id)) {
+      statsMap.set(v.id, {
+        id: v.id,
+        label: v.label,
+        enabled: v.enabled !== false,
+        sent: 0,
+        seen: 0,
+        replied: 0,
+        interested: 0,
+        bought: 0,
+        optedOut: 0,
+        seenRate: 0,
+        replyRate: 0,
+        interestRate: 0,
+        buyRate: 0,
+        isWinner: false
+      });
+    }
+  }
+
+  const orderedIds = [...templateVariants.map((v) => v.id), ...Array.from(statsMap.keys()).filter((k) => !variantMetaMap.has(k))];
+  const variantStats = orderedIds.map((id) => statsMap.get(id)).filter(Boolean);
+
+  // Marcar ganadora (entre variantes con >= 5 envíos, priorizando compras -> interesados -> respuestas)
+  let best = null;
+  for (const vs of variantStats) {
+    if (vs.id === 'legacy' || vs.sent < 5) continue;
+    if (
+      !best ||
+      vs.buyRate > best.buyRate ||
+      (vs.buyRate === best.buyRate && vs.interestRate > best.interestRate) ||
+      (vs.buyRate === best.buyRate && vs.interestRate === best.interestRate && vs.replyRate > best.replyRate)
+    ) {
+      best = vs;
+    }
+  }
+  if (best && (best.bought > 0 || best.interested > 0 || best.replied > 0)) {
+    best.isWinner = true;
+  }
+
   const [recent] = await pool.query(`
     SELECT id, phone, fullname, last_platform, last_seen_month, status, wa_message_id,
            outcome, reply_text, replied_at, read_at, outcome_notes, outcome_updated_by,
-           sent_message, error_message, processed_at, created_at
+           template_variant, sent_message, error_message, processed_at, created_at
     FROM winback_queue
     ORDER BY COALESCE(replied_at, read_at, processed_at, created_at) DESC, id DESC
     LIMIT 30
@@ -323,11 +618,14 @@ async function getWinbackStatus() {
       window_end_hour: Number(config.window_end_hour),
       daily_cap: Number(config.daily_cap),
       message_template: config.message_template,
+      ab_testing_enabled: Boolean(config.ab_testing_enabled),
+      template_variants: templateVariants,
       next_run_at: config.next_run_at,
       last_sent_at: config.last_sent_at
     },
     counts,
     outcomeCounts,
+    variantStats,
     sentToday,
     effectiveDailyRate,
     estimatedDaysRemaining,
@@ -358,6 +656,15 @@ async function updateWinbackConfig(patch = {}) {
   const messageTemplate = patch.message_template !== undefined && String(patch.message_template).trim()
     ? String(patch.message_template).trim()
     : current.message_template;
+  const abTestingEnabled = patch.ab_testing_enabled !== undefined
+    ? (patch.ab_testing_enabled ? 1 : 0)
+    : Number(current.ab_testing_enabled ?? 1);
+
+  let variantsJson = current.template_variants_json;
+  if (Array.isArray(patch.template_variants)) {
+    const cleaned = parseTemplateVariants(patch.template_variants, messageTemplate);
+    variantsJson = JSON.stringify(cleaned);
+  }
 
   let nextRunAt = current.next_run_at;
   if (isActive === 1 && (!nextRunAt || new Date(nextRunAt).getTime() < Date.now())) {
@@ -366,9 +673,9 @@ async function updateWinbackConfig(patch = {}) {
 
   await pool.query(
     `UPDATE winback_campaign_config
-     SET is_active = ?, interval_minutes = ?, jitter_minutes = ?, window_start_hour = ?, window_end_hour = ?, daily_cap = ?, message_template = ?, next_run_at = ?
+     SET is_active = ?, interval_minutes = ?, jitter_minutes = ?, window_start_hour = ?, window_end_hour = ?, daily_cap = ?, message_template = ?, ab_testing_enabled = ?, template_variants_json = ?, next_run_at = ?
      WHERE id = 1`,
-    [isActive, intervalMinutes, jitterMinutes, windowStartHour, windowEndHour, dailyCap, messageTemplate, nextRunAt]
+    [isActive, intervalMinutes, jitterMinutes, windowStartHour, windowEndHour, dailyCap, messageTemplate, abTestingEnabled, variantsJson, nextRunAt]
   );
 
   return getWinbackStatus();
@@ -479,7 +786,8 @@ async function processNextWinbackItem(client) {
     return { processed: true, status: 'skipped_invalid_wa', phone: item.phone };
   }
 
-  const msg = formatWinbackMessage(config.message_template, item);
+  const chosenVariant = await pickNextWinbackVariant(config);
+  const msg = formatWinbackMessage(chosenVariant.template, item);
   try {
     const sentMsg = await client.sendMessage(numberId._serialized, msg);
     const waMessageId = sentMsg?.id?._serialized || null;
@@ -490,15 +798,15 @@ async function processNextWinbackItem(client) {
     const nextRun = new Date(Date.now() + waitMinutes * 60 * 1000);
 
     await pool.query(
-      `UPDATE winback_queue SET status = 'sent', wa_message_id = ?, outcome = 'sin_respuesta', sent_message = ?, error_message = NULL, processed_at = NOW() WHERE id = ?`,
-      [waMessageId, msg, item.id]
+      `UPDATE winback_queue SET status = 'sent', wa_message_id = ?, outcome = 'sin_respuesta', template_variant = ?, sent_message = ?, error_message = NULL, processed_at = NOW() WHERE id = ?`,
+      [waMessageId, chosenVariant.id, msg, item.id]
     );
     await pool.query(
       'UPDATE winback_campaign_config SET next_run_at = ?, last_sent_at = NOW() WHERE id = 1',
       [nextRun]
     );
-    console.log(`[Winback] ✅ Mensaje enviado a ${item.phone} (${item.last_platform || 'streaming'}). Próximo envío en ${waitMinutes} min.`);
-    return { processed: true, status: 'sent', phone: item.phone, waitMinutes };
+    console.log(`[Winback] ✅ Mensaje [${chosenVariant.id}] enviado a ${item.phone} (${item.last_platform || 'streaming'}). Próximo envío en ${waitMinutes} min.`);
+    return { processed: true, status: 'sent', variant: chosenVariant.id, phone: item.phone, waitMinutes };
   } catch (err) {
     const waitMinutes = Math.max(5, Number(config.interval_minutes) || 20);
     const nextRun = new Date(Date.now() + waitMinutes * 60 * 1000);
@@ -557,7 +865,7 @@ function classifyWinbackReply(text) {
   const hostileRegex = /(estafa|spam|\bhp\b|\bhpta\b|gonorrea|malparid|fastidi|acoso|mierda|no joda|dejen de joder|denunciar|bloquear|reportar|pesad|molesten|ladron)/i;
   if (hostileRegex.test(s)) return 'trato_mal';
 
-  const optOutRegex = /(no gracias|no, gracias|no me interesa|retiren|eliminar|eliminen|dar de baja|\bbaja\b|no quiero|por ahora no|no necesito|\bstop\b|cancelar|no escribir|no me escriban|dejen de escribir)/i;
+  const optOutRegex = /(no gracias|no, gracias|no me interesa|retiren|eliminar|eliminen|dar de baja|\bbaja\b|no quiero|por ahora no|no necesito|\bstop\b|cancelar|no escribir|no me escriban|dejen de escribir|equivocad|no soy\b|numero equivocado|se equivoco|no conozco)/i;
   if (optOutRegex.test(s)) return 'no_interesado';
 
   return 'interesado';
@@ -680,7 +988,7 @@ async function getWinbackResults({ outcome = 'all', status = 'sent_or_opted', se
   const [rows] = await pool.query(
     `SELECT id, phone, fullname, last_platform, last_seen_month, status, wa_message_id,
             outcome, reply_text, replied_at, read_at, outcome_notes, outcome_updated_by,
-            sent_message, error_message, processed_at, created_at
+            template_variant, sent_message, error_message, processed_at, created_at
      FROM winback_queue
      ${whereSql}
      ORDER BY COALESCE(replied_at, read_at, processed_at, created_at) DESC, id DESC
