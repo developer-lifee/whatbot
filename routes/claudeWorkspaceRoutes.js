@@ -2147,6 +2147,17 @@ function registerClaudeWorkspaceRoutes(app) {
       if (typeof res.flushHeaders === 'function') res.flushHeaders();
       sseStarted = true;
 
+      // Heartbeat SSE cada 15s para evitar cortes silenciosos en Wi-Fi/iPad/proxies durante pensamiento profundo o MCPs lentos
+      const sseHeartbeatTimer = setInterval(() => {
+        if (!res.writableEnded) {
+          try {
+            res.write(': ping\n\n');
+          } catch {}
+        }
+      }, 15000);
+      res.on('close', () => clearInterval(sseHeartbeatTimer));
+      res.on('finish', () => clearInterval(sseHeartbeatTimer));
+
       sendSse({ type: 'meta', conversationId: convId, title: existingConv.title, model: activeModel });
 
       const activeModelMeta = MODEL_MAP.get(activeModel);
@@ -2194,7 +2205,13 @@ function registerClaudeWorkspaceRoutes(app) {
       const budget = THINKING_BUDGETS[thinkingLevel] || 0;
       const modelMeta = MODEL_MAP.get(activeModel);
       const isAdaptiveModel = modelMeta?.thinkingMode === 'adaptive';
-      const maxTokens = thinkingLevel === 'off' ? 4096 : 8192;
+      // Garantizar margen suficiente para documentos largos / HTML / SVG incluso con Pensar: Profundo (output_tokens incluye thinking)
+      const maxTokens =
+        thinkingLevel === 'high'
+          ? 16384
+          : thinkingLevel === 'medium' || thinkingLevel === 'low'
+            ? 12288
+            : 8192;
 
       const pcBridgeInfo = usePcBridge && Number(user.cli_enabled ?? 1) === 1 ? getPcBridgeInfo(user.id) : null;
       const pcToolsActive = Boolean(pcBridgeInfo && pcBridgeInfo.online);
@@ -2279,6 +2296,7 @@ function registerClaudeWorkspaceRoutes(app) {
       let useWebToolsForRequest = webToolsActive;
       const maxToolSteps = hasAnyTools ? 15 : 1;
 
+      let lastStopReason = '';
       for (let step = 0; step < maxToolSteps; step += 1) {
         const activeStepTools = useWebToolsForRequest
           ? combinedTools
@@ -2541,6 +2559,7 @@ function registerClaudeWorkspaceRoutes(app) {
         outputTokens += stepOut;
         cacheReadTokens += stepCache;
         webSearchRequests += stepWebSearches;
+        lastStopReason = stopReason || lastStopReason;
 
         const toolUses = stepBlocks.filter((b) => b && b.type === 'tool_use');
         const isPausedTurn = stopReason === 'pause_turn';
@@ -2679,6 +2698,17 @@ function registerClaudeWorkspaceRoutes(app) {
       }
 
       const costUsd = computeCostUsd(activeModel, inputTokens, outputTokens, cacheReadTokens, webSearchRequests);
+
+      // Si el turno terminó sin texto visible (ej. Pensar: Profundo agotó max_tokens antes de redactar el documento),
+      // emitir un aviso claro en lugar de dejar el chat vacío o congelado.
+      if (!assistantText.trim()) {
+        const fallbackMsg =
+          lastStopReason === 'max_tokens'
+            ? '⚠️ El razonamiento profundo agotó el límite de salida antes de terminar de escribir el documento. Escribe **"continúa"** o baja **Pensar** a **Medio / Off** para redactarlo directamente.'
+            : '⚠️ Se completaron las consultas de herramientas pero el modelo no devolvió texto final. Escribe **"continúa"** para generar el resultado ahora.';
+        assistantText = fallbackMsg;
+        sendSse({ type: 'token', delta: fallbackMsg });
+      }
 
       if (assistantText.trim() || assistantThinking.trim()) {
         await pool.query(
