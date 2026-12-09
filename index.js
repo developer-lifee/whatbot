@@ -9968,7 +9968,8 @@ REGLAS:
     // --- GENERAL CODE INTERCEPTOR (Netflix, Disney+, Max, Amazon, GPT, Apple, etc.) ---
     async function tryHandleVerificationCodeRequest(rawInputText, hasVisualMedia = false, isCodeScreenFromImage = false, codeScreenMeta = null) {
         const lowerBody = String(rawInputText || '').trim().toLowerCase();
-        if (!lowerBody && !isCodeScreenFromImage) return false;
+        const hasConfirmedCodeScreen = Boolean(isCodeScreenFromImage && codeScreenMeta && (codeScreenMeta.screenStage === 'pre_otp_action' || codeScreenMeta.screenStage === 'awaiting_code_input'));
+        if (!lowerBody && !hasConfirmedCodeScreen) return false;
 
         // Si la imagen muestra una pantalla PREVIA a generar el código/enlace (ej. Netflix "Ver temporalmente" / "Actualizar Hogar",
         // Disney+ "Estoy fuera de casa", botón "Enviar código/correo" aún sin presionar), indicar PRIMERO el paso a paso
@@ -10051,8 +10052,10 @@ REGLAS:
         const isBankingOrNonStreamingContext = /\b(cuentas?\s+bancarias?|banco|nequi|bancolombia|daviplata|tarjeta|salir\s+del\s+pa[ií]s)\b/i.test(lowerBody);
         const hasAccessRequestKeyword = !isPurchaseOrPriceQuery && !isAccessLossOrSupportComplaint && !isBankingOrNonStreamingContext && (lowerBody.includes('necesito acceso') || lowerBody.includes('dame acceso') || lowerBody.includes('quiero acceso') || /\bacceso\s+a\s+(la\s+|mi\s+)?(cuenta|plataforma|netflix|disney|amazon|prime|claude|max|hbo|spotify|youtube|gpt|chatgpt)\b/i.test(lowerBody));
         const hasExplicitCodeKeyword = wantsCodeKeywords.some(kw => lowerBody.includes(kw)) || hasAccessRequestKeyword || /\b(c[oó]dig[oó]+|code)\b/i.test(lowerBody) || /clau(de)?\s*code/i.test(lowerBody);
-        const isPaymentOrReceipt = (isRecentPaymentState && (hasPaymentWord || (!hasExplicitCodeKeyword && !isCodeScreenFromImage))) || (hasVisualMedia && hasPaymentWord);
-        let hasCodeKeyword = (hasExplicitCodeKeyword || isCodeScreenFromImage) && !isPaymentOrReceipt && !(isAccessLossOrSupportComplaint && !hasExplicit2faWord);
+        const isWaitingHumanWithMediaOnly = Boolean(currentStateData && currentStateData.state === 'waiting_human' && hasVisualMedia && !hasExplicitCodeKeyword);
+        const allowImageCodeInHumanChat = !isWaitingHumanWithMediaOnly || (hasConfirmedCodeScreen && Boolean(codeScreenMeta && codeScreenMeta.inferredPlatform));
+        const isPaymentOrReceipt = (isRecentPaymentState && (hasPaymentWord || (!hasExplicitCodeKeyword && !hasConfirmedCodeScreen))) || (hasVisualMedia && hasPaymentWord);
+        let hasCodeKeyword = (hasExplicitCodeKeyword || (hasConfirmedCodeScreen && allowImageCodeInHumanChat)) && !isPaymentOrReceipt && !(isAccessLossOrSupportComplaint && !hasExplicit2faWord);
         const { isCodeFailureReport, isEmailOtpScreenOrRequest } = require('./totpService');
         const isGenericAckOnly = /^(ya|listo)[\s?!.]*$/i.test(lowerBody.trim());
         const isCodeFollowUpMsg = !isPasswordIssueReport && (isCodeFailureReport(lowerBody) || /^(ya\s*(lo\s*)?(envi[eé]|ped[ií]|solicit[eé]|mand[eé])|ya|listo|no\s*(me\s*)?llega|no\s+lo\s+tengo|a[uú]n\s+no|todav[ií]a\s+no)[\s?!.]*$/i.test(lowerBody.trim()) || (lowerBody.split(/\s+/).length <= 6 && (lowerBody.includes('ya lo envie') || lowerBody.includes('ya lo envié') || lowerBody.includes('ya lo pedi') || lowerBody.includes('ya lo pedí') || lowerBody.includes('no lo tengo') || lowerBody.includes('no me llega'))));
@@ -10338,11 +10341,12 @@ REGLAS:
             const codeScreenPlatform = (rawCodeScreenCheck && rawCodeScreenCheck.inferredPlatform) || (credentialErrorCheck && credentialErrorCheck.inferredPlatform) || checks.map(c => c && c.inferredPlatform).find(Boolean) || check.inferredPlatform || '';
             const isCredentialOrNonOtpScreen = Boolean(credentialErrorCheck) || ['iptv', 'magis'].includes(String(codeScreenPlatform || '').toLowerCase());
             const codeScreenCheck = !isCredentialOrNonOtpScreen ? rawCodeScreenCheck : null;
-            const hasCodeScreenImage = Boolean(codeScreenCheck);
-            const codeScreenMeta = codeScreenCheck ? {
+            const confirmedStage = codeScreenCheck && (codeScreenCheck.screenStage === 'pre_otp_action' || codeScreenCheck.screenStage === 'awaiting_code_input') ? codeScreenCheck.screenStage : null;
+            const hasCodeScreenImage = Boolean(codeScreenCheck && confirmedStage);
+            const codeScreenMeta = hasCodeScreenImage ? {
                 inferredPlatform: codeScreenPlatform,
                 ocrDescription: codeScreenCheck.ocrDescription || '',
-                screenStage: codeScreenCheck.screenStage || 'awaiting_code_input'
+                screenStage: confirmedStage
             } : null;
             console.log(`[PAYMENT INTERCEPTOR DEBUG] Result check: isReceipt=${check.isReceipt}, isCodeScreen=${hasCodeScreenImage}, isCredentialError=${Boolean(credentialErrorCheck)}, stage=${codeScreenMeta?.screenStage || 'n/a'}, amount=${check.amount}, bank=${check.bank}, platform=${codeScreenPlatform || check.inferredPlatform}, receipts=${Array.isArray(check.receipts) ? check.receipts.length : 1}`);
 

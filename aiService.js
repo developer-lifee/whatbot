@@ -1541,6 +1541,20 @@ async function isPaymentReceipt(mediaData, chatHistory = "") {
         inferredCodePlatform = 'max';
       } else if (descLower.includes('apple')) {
         inferredCodePlatform = 'apple';
+      } else if (descLower.includes('spotify')) {
+        inferredCodePlatform = 'spotify';
+      } else if (descLower.includes('youtube')) {
+        inferredCodePlatform = 'youtube';
+      } else if (descLower.includes('canva')) {
+        inferredCodePlatform = 'canva';
+      } else if (descLower.includes('paramount')) {
+        inferredCodePlatform = 'paramount';
+      } else if (descLower.includes('crunchyroll')) {
+        inferredCodePlatform = 'crunchyroll';
+      } else if (descLower.includes('vix')) {
+        inferredCodePlatform = 'vix';
+      } else if (descLower.includes('microsoft')) {
+        inferredCodePlatform = 'microsoft';
       }
 
       const hasPreOtpTrigger = [
@@ -1555,16 +1569,26 @@ async function isPaymentReceipt(mediaData, chatHistory = "") {
         'enviamos un código', 'enviamos un codigo', 'enviamos un enlace', 'código de 6 dígitos',
         'codigo de 6 digitos', 'código de 4 dígitos', 'codigo de 4 digitos', 'casilla', 'campos para'
       ].some(t => descLower.includes(t));
-      const screenStage = (hasPreOtpTrigger && !hasAwaitingCodeInput) ? 'pre_otp_action' : 'awaiting_code_input';
+      const isNonOtpErrorOrPlanScreen = [
+        'error', 'restricción', 'restriccion', 'no puedes unirte', 'unirte a este plan',
+        'plan familiar', 'límite', 'limite', 'invitación', 'invitacion',
+        'cuenta suspendida', 'suspendida', 'bloqueada'
+      ].some(t => descLower.includes(t));
+      const hasExplicitOtpTerms = [
+        'código de inicio', 'codigo de inicio', 'código de verificación', 'codigo de verificacion',
+        'login code', 'verification code', 'two-factor', '2fa', 'authenticator'
+      ].some(t => descLower.includes(t));
+      const isConfirmedCodeScreen = (hasPreOtpTrigger || hasAwaitingCodeInput || hasExplicitOtpTerms) && !isNonOtpErrorOrPlanScreen;
+      const screenStage = !isConfirmedCodeScreen ? null : ((hasPreOtpTrigger && !hasAwaitingCodeInput) ? 'pre_otp_action' : 'awaiting_code_input');
 
-      console.log(`[isPaymentReceipt] 🛡️ Imagen descartada como comprobante (pantalla=${inferredCodePlatform || 'desconocida'}, etapa=${screenStage}): "${descLower.slice(0, 100)}..."`);
+      console.log(`[isPaymentReceipt] 🛡️ Imagen descartada como comprobante (pantalla=${inferredCodePlatform || 'desconocida'}, isCodeScreen=${isConfirmedCodeScreen}, etapa=${screenStage || 'n/a'}): "${descLower.slice(0, 100)}..."`);
       return {
         isReceipt: false,
         amount: null,
         bank: null,
         destinationKey: null,
         destinationName: null,
-        isCodeScreen: true,
+        isCodeScreen: isConfirmedCodeScreen,
         inferredPlatform: inferredCodePlatform,
         ocrDescription: imageDescription,
         screenStage
