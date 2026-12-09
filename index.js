@@ -10032,7 +10032,7 @@ REGLAS:
         const platformsSupported = [
             'netflix', 'disney', 'claude', 'claucode', 'claudecode', 'cloud', 'max', 'hbo', 'prime', 'amazon', 'gpt', 'chatgpt', 'openai',
             'youtube', 'spotify', 'paramount', 'apple', 'canva',
-            'crunchyroll', 'vix', 'gamma', 'iptv', 'magis', 'microsoft'
+            'crunchyroll', 'vix', 'gamma', 'microsoft'
         ];
         const paymentConfirmationStatesList = [
             'awaiting_payment_confirmation',
@@ -10159,7 +10159,13 @@ REGLAS:
                     }
                 }
 
-                const validCodeAccounts = userAccounts.filter(acc => (acc.Streaming || "").trim() && (acc.correo || "").trim());
+                const isExplicitNonOtpPlatformCode = hasExplicit2faWord && /\b(iptv|magis)\b/i.test(lowerBody);
+                const validCodeAccounts = userAccounts.filter(acc => {
+                    const streamLower = (acc.Streaming || "").trim().toLowerCase();
+                    if (!streamLower || !(acc.correo || "").trim()) return false;
+                    if (!isExplicitNonOtpPlatformCode && (streamLower.includes('iptv') || streamLower.includes('magis'))) return false;
+                    return true;
+                });
 
                 // 2. Si no hay coincidencia directa (y no se especificó plataforma ajena), pero solo tiene 1 cuenta, usar esa
                 if (!targetAccount && validCodeAccounts.length === 1) {
@@ -10302,17 +10308,20 @@ REGLAS:
                     inferredPlatform: validChecks.map(c => c.inferredPlatform).find(Boolean) || validChecks[0].inferredPlatform || null
                 };
             }
-            const codeScreenCheck = checks.find(c => c && c.isCodeScreen === true) || null;
+            const rawCodeScreenCheck = checks.find(c => c && c.isCodeScreen === true) || null;
+            const credentialErrorCheck = checks.find(c => c && c.isCredentialError === true) || null;
+            const codeScreenPlatform = (rawCodeScreenCheck && rawCodeScreenCheck.inferredPlatform) || (credentialErrorCheck && credentialErrorCheck.inferredPlatform) || checks.map(c => c && c.inferredPlatform).find(Boolean) || check.inferredPlatform || '';
+            const isCredentialOrNonOtpScreen = Boolean(credentialErrorCheck) || ['iptv', 'magis'].includes(String(codeScreenPlatform || '').toLowerCase());
+            const codeScreenCheck = !isCredentialOrNonOtpScreen ? rawCodeScreenCheck : null;
             const hasCodeScreenImage = Boolean(codeScreenCheck);
-            const codeScreenPlatform = (codeScreenCheck && codeScreenCheck.inferredPlatform) || checks.map(c => c && c.inferredPlatform).find(Boolean) || check.inferredPlatform || '';
             const codeScreenMeta = codeScreenCheck ? {
                 inferredPlatform: codeScreenPlatform,
                 ocrDescription: codeScreenCheck.ocrDescription || '',
                 screenStage: codeScreenCheck.screenStage || 'awaiting_code_input'
             } : null;
-            console.log(`[PAYMENT INTERCEPTOR DEBUG] Result check: isReceipt=${check.isReceipt}, isCodeScreen=${hasCodeScreenImage}, stage=${codeScreenMeta?.screenStage || 'n/a'}, amount=${check.amount}, bank=${check.bank}, platform=${codeScreenPlatform || check.inferredPlatform}, receipts=${Array.isArray(check.receipts) ? check.receipts.length : 1}`);
+            console.log(`[PAYMENT INTERCEPTOR DEBUG] Result check: isReceipt=${check.isReceipt}, isCodeScreen=${hasCodeScreenImage}, isCredentialError=${Boolean(credentialErrorCheck)}, stage=${codeScreenMeta?.screenStage || 'n/a'}, amount=${check.amount}, bank=${check.bank}, platform=${codeScreenPlatform || check.inferredPlatform}, receipts=${Array.isArray(check.receipts) ? check.receipts.length : 1}`);
 
-            if (!check.isReceipt && (cleanBody || hasCodeScreenImage)) {
+            if (!check.isReceipt && !isCredentialOrNonOtpScreen && (cleanBody || hasCodeScreenImage)) {
                 const codeInputText = [cleanBody, codeScreenPlatform].filter(Boolean).join(' ').trim();
                 if (await tryHandleVerificationCodeRequest(codeInputText, true, hasCodeScreenImage, codeScreenMeta)) {
                     return;
