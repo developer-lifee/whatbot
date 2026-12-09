@@ -17,6 +17,10 @@ const util = require('util');
 const execFileAsync = util.promisify(execFile);
 
 const REPO_DIR = path.resolve(__dirname);
+const FRONTEND_REPO_DIR = fs.existsSync('/root/sheeritpage')
+    ? '/root/sheeritpage'
+    : (fs.existsSync(path.resolve(REPO_DIR, '../sheeritpage')) ? path.resolve(REPO_DIR, '../sheeritpage') : null);
+const FRONTEND_WEB_ROOT = '/var/www/sheerit.com.co';
 const AGY_MODEL = 'Gemini 4 Hydrogen (Medium)';
 const AGY_CLI_MODELS = ['gemini-4-hydrogen-medium', 'gemini-4-hydrogen-low', 'gemini-3.8-flash-medium'];
 const GEMINI_MODEL = AGY_MODEL;
@@ -299,64 +303,139 @@ function extractCodeFromResponse(resp) {
         }
     } catch (e) {}
 
-    const match = text.match(/```(?:javascript|js)?\s*([\s\S]*?)```/i);
+    const match = text.match(/```(?:javascript|js|typescript|tsx|ts|jsx|css)?\s*([\s\S]*?)```/i);
     return match ? match[1].trim() : text.trim();
 }
 
 /**
- * Aplica modificaciones de código en los archivos afectados por el ticket
+ * Valida sintaxis de un archivo backend (.js) con node -c; para frontend (.tsx/.ts/.css)
+ * la validación real se ejecuta al final con `npm run build` (Vite/TypeScript).
+ */
+function validateBackendSyntaxIfJs(fullPath, isFrontend) {
+    if (isFrontend || !/\.m?js$/i.test(fullPath)) return;
+    execSync(`node -c "${fullPath}"`, { cwd: REPO_DIR });
+}
+
+/**
+ * Resuelve un archivo del ticket hacia su repositorio real (backend /root/whatbot o frontend /root/sheeritpage).
+ */
+function resolveTargetFileEntry(rawEntry) {
+    const rawStr = String(rawEntry || '').trim();
+    if (!rawStr) return null;
+
+    const cleaned = rawStr
+        .replace(/^\/root\/whatbot\//, '')
+        .replace(/^\/root\/sheeritpage\//, 'sheeritpage/')
+        .replace(/\s*\([^)]*\)\s*$/, '')
+        .replace(/:\d+(?:-\d+)?$/, '')
+        .replace(/^\/+/, '')
+        .trim();
+
+    const looksFrontend =
+        /(^|\/)(sheeritpage|var\/www\/sheerit\.com\.co)|\.(tsx|jsx|css)$/i.test(cleaned) ||
+        /^src\/(components|pages|utils|hooks)\//i.test(cleaned) ||
+        /sheeritpage|\/var\/www\//i.test(rawStr);
+
+    if (looksFrontend) {
+        if (!FRONTEND_REPO_DIR) {
+            return { isFrontend: true, missingRepo: true, rawStr };
+        }
+        let feRel = cleaned
+            .replace(/^sheeritpage\//i, '')
+            .replace(/^var\/www\/sheerit\.com\.co\/?/i, '')
+            .replace(/^\/+/, '');
+        let fullPath = path.resolve(FRONTEND_REPO_DIR, feRel);
+        if (!fs.existsSync(fullPath) && feRel && !feRel.includes('/')) {
+            const compCandidate = path.resolve(FRONTEND_REPO_DIR, 'src/components', feRel);
+            const srcCandidate = path.resolve(FRONTEND_REPO_DIR, 'src', feRel);
+            if (fs.existsSync(compCandidate)) {
+                feRel = `src/components/${feRel}`;
+                fullPath = compCandidate;
+            } else if (fs.existsSync(srcCandidate)) {
+                feRel = `src/${feRel}`;
+                fullPath = srcCandidate;
+            }
+        }
+        return {
+            isFrontend: true,
+            repoDir: FRONTEND_REPO_DIR,
+            relFile: feRel,
+            fullPath,
+            displayLabel: `sheeritpage/${feRel}`
+        };
+    }
+
+    return {
+        isFrontend: false,
+        repoDir: REPO_DIR,
+        relFile: cleaned,
+        fullPath: path.resolve(REPO_DIR, cleaned),
+        displayLabel: cleaned
+    };
+}
+
+/**
+ * Aplica modificaciones de código en los archivos afectados por el ticket (backend y/o frontend)
  */
 async function applyCodeModifications(ticket) {
     const rawFiles = Array.isArray(ticket.files) && ticket.files.length > 0 ? ticket.files : [];
-    const frontendFiles = [];
-    // Si no hay archivos explícitos, deducir según el diagnóstico
-    let targetFiles = rawFiles.map(f => {
-        const cleaned = String(f || '')
-            .trim()
-            .replace(/^\/root\/whatbot\//, '')
-            .replace(/\s*\([^)]*\)\s*$/, '')
-            .replace(/:\d+(?:-\d+)?$/, '')
-            .replace(/^\/+/, '')
-            .trim();
-        if (/(^|\/)(sheeritpage|var\/www\/sheerit\.com\.co)|\.(tsx|jsx|css)$/i.test(cleaned) || /sheeritpage|\/var\/www\//i.test(String(f || ''))) {
-            frontendFiles.push(String(f || '').trim());
-            return '';
-        }
-        return cleaned;
-    }).filter(Boolean);
+    const frontendMissingRepo = [];
+    let targetEntries = [];
 
-    if (targetFiles.length === 0 && frontendFiles.length > 0) {
-        ticket._frontendOnlyFiles = frontendFiles;
-        console.warn(`[Antigravity CLI] ⚠️ Ticket apunta exclusivamente a archivos Frontend (${frontendFiles.join(', ')}), cuyo código fuente no reside en /root/whatbot.`);
-        return [];
+    for (const f of rawFiles) {
+        const entry = resolveTargetFileEntry(f);
+        if (!entry) continue;
+        if (entry.missingRepo) {
+            frontendMissingRepo.push(entry.rawStr);
+            continue;
+        }
+        targetEntries.push(entry);
     }
 
-    if (targetFiles.length === 0) {
+    if (targetEntries.length === 0 && frontendMissingRepo.length > 0) {
+        ticket._frontendOnlyFiles = frontendMissingRepo;
+        console.warn(`[Antigravity CLI] ⚠️ Ticket apunta exclusivamente a archivos Frontend (${frontendMissingRepo.join(', ')}), pero /root/sheeritpage no existe.`);
+        return { backendFiles: [], frontendFiles: [] };
+    }
+
+    if (targetEntries.length === 0) {
         const diagLower = `${ticket.summary || ''} ${ticket.diagnosis || ''} ${ticket.plan || ''}`.toLowerCase();
+        let fallbackNames = ['index.js'];
         if (diagLower.includes('bancolombia') || diagLower.includes('comprobante') || diagLower.includes('pago') || diagLower.includes('gmail')) {
-            targetFiles = ['gmailService.js', 'aiService.js'];
+            fallbackNames = ['gmailService.js', 'aiService.js'];
         } else if (diagLower.includes('error') || diagLower.includes('diagnostico')) {
-            targetFiles = ['errorDiagnosticService.js'];
-        } else {
-            targetFiles = ['index.js'];
+            fallbackNames = ['errorDiagnosticService.js'];
+        }
+        targetEntries = fallbackNames.map(n => resolveTargetFileEntry(n)).filter(Boolean);
+    }
+
+    // Si hay archivos frontend, sincronizar /root/sheeritpage antes de editar (best-effort)
+    if (FRONTEND_REPO_DIR && targetEntries.some(e => e.isFrontend)) {
+        try {
+            execSync('git pull --ff-only origin main', { cwd: FRONTEND_REPO_DIR, encoding: 'utf8', timeout: 30000 });
+        } catch (pullErr) {
+            console.warn('[Antigravity CLI] ⚠️ No se pudo hacer git pull previo en sheeritpage:', pullErr.message);
         }
     }
 
-    const modifiedFiles = [];
+    const backendFiles = [];
+    const frontendFiles = [];
+    const frontendBackups = [];
 
-    for (const relFile of targetFiles) {
-        const fullPath = path.resolve(REPO_DIR, relFile);
-        if (!fs.existsSync(fullPath)) {
+    for (const entry of targetEntries) {
+        const { relFile, fullPath, isFrontend, displayLabel } = entry;
+        if (!relFile || !fs.existsSync(fullPath) || fs.statSync(fullPath).isDirectory()) {
             console.warn(`[Antigravity CLI] Archivo para modificar no existe: ${fullPath}`);
             continue;
         }
 
-        // Si el archivo supera 60KB (ej: index.js, aiService.js, billingService.js), no reescribir completo: usar reemplazo quirúrgico de bloques
+        // Si el archivo supera 60KB (ej: index.js, aiService.js, ClientsView.tsx), usar reemplazo quirúrgico de bloques
         const stats = fs.statSync(fullPath);
         const originalCode = fs.readFileSync(fullPath, 'utf8');
+        const langHint = isFrontend ? 'typescript' : 'javascript';
 
         if (stats.size > 60000) {
-            console.log(`[Antigravity CLI] Archivo extenso (${relFile}, ${(stats.size/1024).toFixed(1)}KB). Extrayendo contexto relevante para reemplazo preciso...`);
+            console.log(`[Antigravity CLI] Archivo extenso (${displayLabel}, ${(stats.size/1024).toFixed(1)}KB). Extrayendo contexto relevante para reemplazo preciso...`);
             
             // Extraer palabras clave para localizar el fragmento exacto en el archivo grande
             const textToSearch = `${ticket.plan || ''} ${ticket.diagnosis || ''} ${ticket.summary || ''} ${ticket.rawMessage || ''}`;
@@ -466,10 +545,15 @@ Indica en formato JSON el bloque (o bloques) de búsqueda y reemplazo EXACTO. Ca
                 const currentDiskCode = fs.readFileSync(fullPath, 'utf8');
                 if (currentDiskCode !== originalCode) {
                     try {
-                        execSync(`node -c "${fullPath}"`, { cwd: REPO_DIR });
-                        if (fs.existsSync(backupPath)) fs.unlinkSync(backupPath);
-                        modifiedFiles.push(relFile);
-                        console.log(`[Antigravity CLI] ✅ Edición directa realizada por agy CLI y validada con éxito en ${relFile}`);
+                        validateBackendSyntaxIfJs(fullPath, isFrontend);
+                        if (isFrontend) {
+                            frontendFiles.push(relFile);
+                            frontendBackups.push({ fullPath, backupPath });
+                        } else {
+                            if (fs.existsSync(backupPath)) fs.unlinkSync(backupPath);
+                            backendFiles.push(relFile);
+                        }
+                        console.log(`[Antigravity CLI] ✅ Edición directa realizada por agy CLI y validada con éxito en ${displayLabel}`);
                         continue;
                     } catch (directSynErr) {
                         console.warn(`[Antigravity CLI] ⚠️ Edición directa en disco tuvo error sintáctico, restaurando backup para evaluar JSON:`, directSynErr.message);
@@ -518,13 +602,18 @@ Indica en formato JSON el bloque (o bloques) de búsqueda y reemplazo EXACTO. Ca
                     if (appliedCount > 0) {
                         fs.writeFileSync(fullPath, workingContent, 'utf8');
                         try {
-                            execSync(`node -c "${fullPath}"`, { cwd: REPO_DIR });
-                            if (fs.existsSync(backupPath)) fs.unlinkSync(backupPath);
-                            modifiedFiles.push(relFile);
-                            console.log(`[Antigravity CLI] ✅ ${appliedCount} bloque(s) reemplazado(s) y validado(s) con éxito en ${relFile}`);
+                            validateBackendSyntaxIfJs(fullPath, isFrontend);
+                            if (isFrontend) {
+                                frontendFiles.push(relFile);
+                                frontendBackups.push({ fullPath, backupPath });
+                            } else {
+                                if (fs.existsSync(backupPath)) fs.unlinkSync(backupPath);
+                                backendFiles.push(relFile);
+                            }
+                            console.log(`[Antigravity CLI] ✅ ${appliedCount} bloque(s) reemplazado(s) y validado(s) con éxito en ${displayLabel}`);
                             continue;
                         } catch (synErr) {
-                            console.error(`[Antigravity CLI] ❌ Error sintáctico tras reemplazo en ${relFile}. Revertiendo:`, synErr.message);
+                            console.error(`[Antigravity CLI] ❌ Error sintáctico tras reemplazo en ${displayLabel}. Revertiendo:`, synErr.message);
                             fs.copyFileSync(backupPath, fullPath);
                             if (fs.existsSync(backupPath)) fs.unlinkSync(backupPath);
                         }
@@ -542,23 +631,23 @@ Indica en formato JSON el bloque (o bloques) de búsqueda y reemplazo EXACTO. Ca
         }
 
         // Archivos de tamaño estándar: reescribir o editar exclusivamente con Antigravity CLI (agy)
-        const editPrompt = `Actúas como un ingeniero de software senior para el repositorio whatbot.
-Se debe implementar la siguiente solución técnica aprobada en el archivo "${relFile}":
+        const editPrompt = `Actúas como un ingeniero de software senior para el repositorio ${isFrontend ? 'sheeritpage (React + Vite + TypeScript)' : 'whatbot (Node.js)'}.
+Se debe implementar la siguiente solución técnica aprobada en el archivo "${displayLabel}":
 PLAN:
 ${ticket.plan}
 DIAGNÓSTICO:
 ${ticket.diagnosis || ''}
 
-CÓDIGO ORIGINAL DEL ARCHIVO (${relFile}):
-\`\`\`javascript
+CÓDIGO ORIGINAL DEL ARCHIVO (${displayLabel}):
+\`\`\`${langHint}
 ${originalCode}
 \`\`\`
 
 REGLAS CRÍTICAS:
-1. Devuelve el código JavaScript COMPLETO del archivo con la corrección aplicada (sin usar herramientas para leer otros archivos).
+1. Devuelve el código COMPLETO del archivo con la corrección aplicada (sin usar herramientas para leer otros archivos).
 2. Mantén intacta toda la funcionalidad, imports y lógica que no requiera cambio.
-3. El código debe ser 100% sintácticamente válido para Node.js.
-4. Responde ÚNICAMENTE con el bloque \`\`\`javascript ... \`\`\` sin explicaciones previas ni posteriores.`;
+3. El código debe ser 100% sintácticamente válido.
+4. Responde ÚNICAMENTE con el bloque \`\`\`${langHint} ... \`\`\` sin explicaciones previas ni posteriores.`;
 
         const backupPath = `${fullPath}.bak`;
         fs.writeFileSync(backupPath, originalCode, 'utf8');
@@ -567,7 +656,7 @@ REGLAS CRÍTICAS:
         try {
             const resp = await callAgyCli(
                 editPrompt,
-                "Eres Antigravity CLI. Devuelve únicamente el bloque de código javascript completo.",
+                `Eres Antigravity CLI. Devuelve únicamente el bloque de código ${langHint} completo.`,
                 ticket.conversationId || null,
                 { ticket }
             );
@@ -580,10 +669,15 @@ REGLAS CRÍTICAS:
         const diskAfter = fs.readFileSync(fullPath, 'utf8');
         if (diskAfter !== originalCode) {
             try {
-                execSync(`node -c "${fullPath}"`, { cwd: REPO_DIR });
-                if (fs.existsSync(backupPath)) fs.unlinkSync(backupPath);
-                modifiedFiles.push(relFile);
-                console.log(`[Antigravity CLI] ✅ Archivo ${relFile} editado directamente por agy CLI y validado sintácticamente.`);
+                validateBackendSyntaxIfJs(fullPath, isFrontend);
+                if (isFrontend) {
+                    frontendFiles.push(relFile);
+                    frontendBackups.push({ fullPath, backupPath });
+                } else {
+                    if (fs.existsSync(backupPath)) fs.unlinkSync(backupPath);
+                    backendFiles.push(relFile);
+                }
+                console.log(`[Antigravity CLI] ✅ Archivo ${displayLabel} editado directamente por agy CLI y validado.`);
                 continue;
             } catch (synErr) {
                 fs.copyFileSync(backupPath, fullPath);
@@ -594,12 +688,17 @@ REGLAS CRÍTICAS:
             fs.writeFileSync(fullPath, updatedCode, 'utf8');
 
             try {
-                execSync(`node -c "${fullPath}"`, { cwd: REPO_DIR });
-                if (fs.existsSync(backupPath)) fs.unlinkSync(backupPath);
-                modifiedFiles.push(relFile);
-                console.log(`[Antigravity CLI] ✅ Archivo ${relFile} modificado y validado sintácticamente.`);
+                validateBackendSyntaxIfJs(fullPath, isFrontend);
+                if (isFrontend) {
+                    frontendFiles.push(relFile);
+                    frontendBackups.push({ fullPath, backupPath });
+                } else {
+                    if (fs.existsSync(backupPath)) fs.unlinkSync(backupPath);
+                    backendFiles.push(relFile);
+                }
+                console.log(`[Antigravity CLI] ✅ Archivo ${displayLabel} modificado y validado.`);
             } catch (syntaxErr) {
-                console.error(`[Antigravity CLI] ❌ Error de sintaxis en ${relFile}. Revertiendo:`, syntaxErr.message);
+                console.error(`[Antigravity CLI] ❌ Error de sintaxis en ${displayLabel}. Revertiendo:`, syntaxErr.message);
                 fs.copyFileSync(backupPath, fullPath);
                 if (fs.existsSync(backupPath)) fs.unlinkSync(backupPath);
             }
@@ -608,7 +707,7 @@ REGLAS CRÍTICAS:
         }
     }
 
-    return modifiedFiles;
+    return { backendFiles, frontendFiles, frontendBackups };
 }
 
 /**
@@ -645,9 +744,13 @@ async function executeFixAndCommit(ticket) {
     }
 
     try {
-        // 1. Modificar internamente los archivos de código
-        const codeFilesModified = await applyCodeModifications(ticket);
-        if (!codeFilesModified || codeFilesModified.length === 0) {
+        // 1. Modificar internamente los archivos de código (backend y/o frontend)
+        const modResult = await applyCodeModifications(ticket);
+        const backendFiles = Array.isArray(modResult?.backendFiles) ? modResult.backendFiles : [];
+        const frontendFiles = Array.isArray(modResult?.frontendFiles) ? modResult.frontendFiles : [];
+        const frontendBackups = Array.isArray(modResult?.frontendBackups) ? modResult.frontendBackups : [];
+
+        if (backendFiles.length === 0 && frontendFiles.length === 0) {
             if (Array.isArray(ticket._frontendOnlyFiles) && ticket._frontendOnlyFiles.length > 0) {
                 return {
                     success: false,
@@ -661,43 +764,105 @@ async function executeFixAndCommit(ticket) {
             };
         }
 
-        // 2. Preparar stage de Git (únicamente de los archivos de código modificados para no arrastrar cachés JSON de runtime)
-        execFileSync('git', ['add', '--', ...codeFilesModified], { cwd: REPO_DIR });
-        const statusAfter = execFileSync('git', ['diff', '--cached', '--name-only'], { cwd: REPO_DIR, encoding: 'utf8' }).trim();
+        const commitAndPushRepo = (repoDir, filesList, label) => {
+            execFileSync('git', ['add', '--', ...filesList], { cwd: repoDir });
+            const staged = execFileSync('git', ['diff', '--cached', '--name-only'], { cwd: repoDir, encoding: 'utf8' }).trim();
+            if (!staged) return { hash: null, pushed: false };
 
-        let commitHash = null;
-        let pushed = false;
-
-        if (statusAfter) {
-            const tempCommitMsgPath = path.join(REPO_DIR, '.git', 'COMMIT_EDITMSG_AGENT');
+            const tempCommitMsgPath = path.join(repoDir, '.git', 'COMMIT_EDITMSG_AGENT');
             fs.writeFileSync(tempCommitMsgPath, commitMessage, 'utf8');
             try {
-                execFileSync('git', ['commit', '-F', tempCommitMsgPath, '--', ...codeFilesModified], { cwd: REPO_DIR, encoding: 'utf8' });
+                execFileSync('git', ['commit', '-F', tempCommitMsgPath, '--', ...filesList], { cwd: repoDir, encoding: 'utf8' });
             } finally {
                 if (fs.existsSync(tempCommitMsgPath)) {
                     try { fs.unlinkSync(tempCommitMsgPath); } catch (_) {}
                 }
             }
-            commitHash = execSync('git rev-parse --short HEAD', { cwd: REPO_DIR, encoding: 'utf8' }).trim();
-            console.log(`[Antigravity CLI] ✅ Commit creado: ${commitHash}`);
+            const hash = execSync('git rev-parse --short HEAD', { cwd: repoDir, encoding: 'utf8' }).trim();
+            console.log(`[Antigravity CLI] ✅ Commit creado (${label}): ${hash}`);
 
-            // 3. Ejecutar git push a origin main
+            let didPush = false;
             try {
-                execSync('git push origin main', { cwd: REPO_DIR, encoding: 'utf8' });
-                pushed = true;
-                console.log(`[Antigravity CLI] 🚀 git push origin main exitoso.`);
+                execSync('git push origin main', { cwd: repoDir, encoding: 'utf8' });
+                didPush = true;
+                console.log(`[Antigravity CLI] 🚀 git push origin main exitoso (${label}).`);
             } catch (pushErr) {
-                console.error('[Antigravity CLI] ⚠️ Error en git push:', pushErr.message);
-                // Si el push requiere pull previo
+                console.error(`[Antigravity CLI] ⚠️ Error en git push (${label}):`, pushErr.message);
                 try {
-                    execSync('git pull --rebase origin main && git push origin main', { cwd: REPO_DIR, encoding: 'utf8' });
-                    pushed = true;
-                    console.log(`[Antigravity CLI] 🚀 git push origin main exitoso tras rebase.`);
+                    execSync('git pull --rebase origin main && git push origin main', { cwd: repoDir, encoding: 'utf8' });
+                    didPush = true;
+                    console.log(`[Antigravity CLI] 🚀 git push origin main exitoso tras rebase (${label}).`);
                 } catch (rebaseErr) {
-                    console.error('[Antigravity CLI] ❌ git push falló definitivamente:', rebaseErr.message);
+                    console.error(`[Antigravity CLI] ❌ git push falló definitivamente (${label}):`, rebaseErr.message);
                 }
             }
-        } else {
+            return { hash, pushed: didPush };
+        };
+
+        const commitHashes = [];
+        let pushed = false;
+        let frontendDeployed = false;
+        const changedFiles = [];
+
+        // 2. Si hay cambios en Frontend (sheeritpage): compilar con Vite, validar build, desplegar a Nginx y hacer commit+push
+        if (frontendFiles.length > 0 && FRONTEND_REPO_DIR) {
+            try {
+                console.log(`[Antigravity CLI] 🏗️ Compilando frontend sheeritpage (${frontendFiles.join(', ')})...`);
+                const useNice = process.platform === 'linux' && fs.existsSync('/usr/bin/nice');
+                const buildCmd = useNice ? 'nice -n 10 npm run build' : 'npm run build';
+                execSync(buildCmd, {
+                    cwd: FRONTEND_REPO_DIR,
+                    encoding: 'utf8',
+                    timeout: 180000,
+                    maxBuffer: 10 * 1024 * 1024,
+                    env: { ...process.env, NODE_OPTIONS: '--max-old-space-size=1536' }
+                });
+                // Limpiar backups de frontend tras build exitoso
+                for (const b of frontendBackups) {
+                    try { if (fs.existsSync(b.backupPath)) fs.unlinkSync(b.backupPath); } catch (_) {}
+                }
+                // Desplegar dist/ al servidor Nginx en producción
+                if (fs.existsSync(FRONTEND_WEB_ROOT) && fs.existsSync(path.join(FRONTEND_REPO_DIR, 'dist/index.html'))) {
+                    execSync(`cp -rf "${path.join(FRONTEND_REPO_DIR, 'dist/index.html')}" "${path.join(FRONTEND_REPO_DIR, 'dist/assets')}" "${FRONTEND_WEB_ROOT}/"`, { encoding: 'utf8' });
+                    frontendDeployed = true;
+                    console.log(`[Antigravity CLI] 🌐 Frontend desplegado en ${FRONTEND_WEB_ROOT}/`);
+                }
+                const feCommit = commitAndPushRepo(FRONTEND_REPO_DIR, frontendFiles, 'sheeritpage');
+                if (feCommit.hash) {
+                    commitHashes.push(`sheeritpage:${feCommit.hash}`);
+                    if (feCommit.pushed) pushed = true;
+                    changedFiles.push(...frontendFiles.map(f => `sheeritpage/${f}`));
+                }
+            } catch (feErr) {
+                console.error('[Antigravity CLI] ❌ Error compilando frontend sheeritpage. Revirtiendo archivos:', feErr.message);
+                for (const b of frontendBackups) {
+                    try {
+                        if (fs.existsSync(b.backupPath)) {
+                            fs.copyFileSync(b.backupPath, b.fullPath);
+                            fs.unlinkSync(b.backupPath);
+                        }
+                    } catch (_) {}
+                }
+                if (backendFiles.length === 0) {
+                    return {
+                        success: false,
+                        error: `El cambio en frontend sheeritpage falló la compilación (npm run build) y fue revertido automáticamente: ${(feErr.message || '').split('\n')[0].slice(0, 180)}`
+                    };
+                }
+            }
+        }
+
+        // 3. Si hay cambios en Backend (whatbot): commit + push en REPO_DIR
+        if (backendFiles.length > 0) {
+            const beCommit = commitAndPushRepo(REPO_DIR, backendFiles, 'whatbot');
+            if (beCommit.hash) {
+                commitHashes.push(beCommit.hash);
+                if (beCommit.pushed) pushed = true;
+                changedFiles.push(...backendFiles);
+            }
+        }
+
+        if (commitHashes.length === 0) {
             console.warn('[Antigravity CLI] ⚠️ No se detectó ninguna modificación de código real en los archivos.');
             return {
                 success: false,
@@ -708,21 +873,13 @@ async function executeFixAndCommit(ticket) {
             };
         }
 
-        // Obtener lista final de archivos tocados
-        let changedFiles = codeFilesModified;
-        if (changedFiles.length === 0) {
-            try {
-                const diffFiles = execSync('git diff-tree --no-commit-id --name-only -r HEAD', { cwd: REPO_DIR, encoding: 'utf8' }).trim();
-                changedFiles = diffFiles ? diffFiles.split('\n') : [];
-            } catch (e) {}
-        }
-
         return {
             success: true,
-            commitHash,
+            commitHash: commitHashes.join(' + '),
             commitMessage,
             changedFiles,
             pushed,
+            frontendDeployed,
             model: GEMINI_MODEL
         };
     } catch (err) {

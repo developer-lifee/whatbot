@@ -516,7 +516,8 @@ async function generateCliPlanAndCommit(extractedInfo, diagnosticNotes = [], use
         const speedRule = `
 ⚡ REGLA CRÍTICA DE BÚSQUEDA Y RAZONAMIENTO EN CÓDIGO (OBLIGATORIO):
 1. Haz PRIMERO una búsqueda exacta:
-   - En código: usa \`grep -n -F "frase_exacta_del_bot" /root/whatbot/index.js /root/whatbot/billingService.js /root/whatbot/totpService.js /root/whatbot/aiService.js\` y luego \`read_file\` solo en ese rango de líneas.
+   - En código backend: usa \`grep -n -F "frase_exacta_del_bot" /root/whatbot/index.js /root/whatbot/billingService.js /root/whatbot/totpService.js /root/whatbot/aiService.js\` y luego \`read_file\` solo en ese rango de líneas.
+   - Si el reporte es del panel web (sheerit.co / React / Frontend): busca en el código fuente real en \`/root/sheeritpage/src/components/\` (NUNCA en \`/var/www/sheerit.com.co/assets/\`) y reporta en \`archivosAfectados\` la ruta exacta con prefijo \`sheeritpage/src/...\` (ej. \`sheeritpage/src/components/AddSaleForm.tsx\`).
    - En logs de PM2 (si necesitas ver qué pasó con el cliente en tiempo real): haz SIEMPRE búsqueda exacta en el tramo reciente con \`tail -n 30000 /root/.pm2/logs/whatbot-out.log | grep -a -i -C 6 "telefono_o_nombre_o_frase"\` (tarda 0.05s). PROHIBIDO usar \`read_file\` o \`sed\` directo sobre los 4 millones de líneas completas de whatbot-out.log sin \`tail\`.
 2. Tómate el tiempo de razonamiento necesario para rastrear la lógica profunda y las líneas exactas del código fuente. En cuanto tengas la causa raíz real y las líneas de código, devuelve inmediatamente el JSON estructurado solicitado.`;
 
