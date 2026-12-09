@@ -1021,9 +1021,9 @@ Realiza una extracción precisa (OCR) y describe detalladamente lo que se ve en 
 
 1. Si es un COMPROBANTE DE PAGO o transferencia:
    - Extrae el nombre del banco o medio (Nequi, Daviplata, Bancolombia, Bre-B, etc.).
-   - Extrae el monto exacto de la transacción (ej: "$ 33.000,00" -> 33000), fecha, hora y número de referencia (ej: M17954814).
-   - Extrae el nombre del destinatario ("Para: Sheerit Esteban Avila"), la Llave ("Llave: 0087387259") o cuenta destino.
-   - NOTA BANCOLOMBIA: Capturas de la app Bancolombia (incluyendo modo oscuro) que muestren "Datos de la transferencia", "Valor de la transferencia", "Producto destino" (ej: "Esteban David Avila Diagama"), "Costo de la transferencia", fecha u hora: extrae todos sus datos como comprobante de transferencia bancaria exitosa.
+   - Extrae el monto exacto de la transacción (ej: "$ 33.000,00" -> 33000, "$ 14.000" -> 14000), fecha, hora y número de referencia (ej: M17954814, TRHx9FqmAmEC).
+   - Extrae el nombre del destinatario ("Para: Sheerit Esteban Avila", "Enviado a: SHEERIT ESTEBAN AVILA"), la Llave / Código de negocio ("Llave: 0087387259", "Código de negocio: 0087387259") o cuenta destino.
+   - NOTA BANCOLOMBIA / BRE-B MODO OSCURO: Capturas de Bancolombia o Bre-B (incluyendo modo oscuro) que muestren "¡Transferencia exitosa!", "Comprobante No.", "Datos de la transferencia", "Valor de la transferencia", "¿A quién le llegó la plata?", "Enviado a", "Código de negocio" o "Producto destino" (ej: "Esteban David Avila Diagama", "SHEERIT ESTEBAN AVILA"): DEBES transcribir obligatoriamente el valor transferido, el nombre en "Enviado a" y el número en "Código de negocio" o "Llave".
    - NOTA NEQUI/BRE-V: Si la imagen muestra un encabezado "Pago realizado" y un código QR arriba con el texto "¡Escanea este QR con Nequi para verificar tu envio al instante!", es el comprobante oficial de transferencia exitosa de Nequi / Bre-V. Extrae todos sus datos como comprobante de pago exitoso.
 
 2. Si es una pantalla de INICIO DE SESIÓN, CÓDIGO DE ACCESO o 2FA:
@@ -1656,6 +1656,34 @@ Reglas:
     const jsonString = await callDeepSeek(prompt, "Eres un validador de comprobantes de pago bancarios.", true);
     const result = JSON.parse(jsonString);
     console.log("[PAYMENT RECEIPT DEBUG] Resultado IA (DeepSeek + Gemini) Raw:", JSON.stringify(result, null, 2));
+
+    if (result && result.isReceipt && (!result.amount || Number(result.amount) <= 0 || (!result.destinationKey && !result.destinationName))) {
+      try {
+        const focusedPrompt = `Lee directamente esta imagen de comprobante de pago y extrae UNICAMENTE en JSON los campos faltantes (si algun dato no es visible, usa null):
+{
+  "amount": number | null,
+  "currency": "COP" | "USD" | null,
+  "bank": string | null,
+  "destinationKey": string | null,
+  "destinationName": string | null,
+  "transactionReference": string | null
+}
+Presta especial atencion a "Valor de la transferencia", "¿Cuánto?", "Monto", "Enviado a", "Para", "Llave" y "Código de negocio" (ej: 0087387259).`;
+        const retryRaw = await callGemini(focusedPrompt, "Eres un lector OCR bancario de alta precision. Responde solo JSON valido.", true, mediaData, { bypassMediaCooldown: true });
+        const retryParsed = JSON.parse(retryRaw);
+        console.log("[PAYMENT RECEIPT DEBUG] Reintento OCR focalizado:", JSON.stringify(retryParsed));
+        if ((!result.amount || Number(result.amount) <= 0) && retryParsed.amount && Number(retryParsed.amount) > 0) {
+          result.amount = Number(retryParsed.amount);
+        }
+        if (!result.currency && retryParsed.currency) result.currency = retryParsed.currency;
+        if (!result.bank && retryParsed.bank) result.bank = retryParsed.bank;
+        if (!result.destinationKey && retryParsed.destinationKey) result.destinationKey = String(retryParsed.destinationKey).trim();
+        if (!result.destinationName && retryParsed.destinationName) result.destinationName = String(retryParsed.destinationName).trim();
+        if (!result.transactionReference && retryParsed.transactionReference) result.transactionReference = String(retryParsed.transactionReference).trim();
+      } catch (retryErr) {
+        console.warn("[PAYMENT RECEIPT DEBUG] Fallo en reintento OCR focalizado:", retryErr.message);
+      }
+    }
 
     let inferred = result.inferredPlatform || null;
     if (inferred) {

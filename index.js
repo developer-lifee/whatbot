@@ -14561,6 +14561,9 @@ async function handleAwaitingPaymentConfirmation(message, userId, isMedia = fals
                     const isAutoValidate = isAutoKey || isQrMatch || isKeylessGmailCandidate;
 
                     console.log(`[AUTO-VALIDATE] key="${rawKey}" name="${rawName}" isAutoKey=${isAutoKey} isQrMatch=${isQrMatch} isManualKey=${isManualKey} isKeylessGmailCandidate=${isKeylessGmailCandidate}`);
+                    if (!isAutoValidate && !isManualKey && (!keyFound || !check.amount || Number(check.amount) <= 0)) {
+                        console.warn(`[AUTO-VALIDATE] ⚠️ Comprobante OCR incompleto para ${userId}: amount=${check.amount}, bank=${check.bank || 'N/A'}, ref=${check.transactionReference || 'N/A'}, destinationKey=${check.destinationKey || 'null'}, destinationName=${check.destinationName || 'null'}. Escalando a flujo manual.`);
+                    }
 
                     if (keyFound && !isOurKey && !isQrMatch) {
                         // Llave detectada pero NO es la nuestra y no es QR del negocio → decirle al cliente directamente
