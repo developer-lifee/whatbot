@@ -414,6 +414,30 @@ async function ensureClaudeWorkspaceTables() {
         console.warn('[ClaudeWorkspace] Aviso migración folder_id:', alterErr.message);
       }
     }
+
+    try {
+      await pool.query(
+        'ALTER TABLE claude_workspace_users ADD COLUMN custom_instructions TEXT NULL AFTER notes'
+      );
+    } catch (alterErr) {
+      if (alterErr?.code !== 'ER_DUP_FIELDNAME') {
+        console.warn('[ClaudeWorkspace] Aviso migración custom_instructions:', alterErr.message);
+      }
+    }
+
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS claude_workspace_memories (
+        id VARCHAR(64) PRIMARY KEY,
+        user_id INT NOT NULL,
+        content TEXT NOT NULL,
+        category VARCHAR(64) NULL DEFAULT 'general',
+        source VARCHAR(32) NOT NULL DEFAULT 'manual',
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+        INDEX idx_cwmem_user (user_id, updated_at),
+        FOREIGN KEY (user_id) REFERENCES claude_workspace_users(id) ON DELETE CASCADE
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+    `);
   })().catch((err) => {
     tablesReadyPromise = null;
     throw err;
@@ -1860,6 +1884,72 @@ function registerClaudeWorkspaceRoutes(app) {
     }
   });
 
+  // ==========================================
+  // MEMORIA PERSISTENTE E INSTRUCCIONES GLOBALES
+  // ==========================================
+
+  app.get('/api/claude-workspace/memory', requireClaudeUser, async (req, res) => {
+    try {
+      const [uRows] = await pool.query(
+        'SELECT custom_instructions FROM claude_workspace_users WHERE id = ? LIMIT 1',
+        [req.claudeUser.id]
+      );
+      const [mRows] = await pool.query(
+        'SELECT id, content, category, source, created_at, updated_at FROM claude_workspace_memories WHERE user_id = ? ORDER BY updated_at DESC LIMIT 80',
+        [req.claudeUser.id]
+      );
+      res.json({
+        success: true,
+        customInstructions: String(uRows?.[0]?.custom_instructions || ''),
+        memories: mRows || []
+      });
+    } catch (err) {
+      res.status(500).json({ success: false, message: err.message });
+    }
+  });
+
+  app.put('/api/claude-workspace/custom-instructions', express.json(), requireClaudeUser, async (req, res) => {
+    try {
+      const text = String(req.body?.customInstructions || '').trim().slice(0, 8000);
+      await pool.query(
+        'UPDATE claude_workspace_users SET custom_instructions = ? WHERE id = ?',
+        [text || null, req.claudeUser.id]
+      );
+      res.json({ success: true, customInstructions: text });
+    } catch (err) {
+      res.status(500).json({ success: false, message: err.message });
+    }
+  });
+
+  app.post('/api/claude-workspace/memories', express.json(), requireClaudeUser, async (req, res) => {
+    try {
+      const content = String(req.body?.content || '').trim().slice(0, 1200);
+      if (!content) return res.status(400).json({ success: false, message: 'Escribe el recuerdo o instrucción a guardar.' });
+      const category = String(req.body?.category || 'general').trim().slice(0, 64) || 'general';
+      const id = `mem_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
+      await pool.query(
+        'INSERT INTO claude_workspace_memories (id, user_id, content, category, source) VALUES (?, ?, ?, ?, ?)',
+        [id, req.claudeUser.id, content, category, 'manual']
+      );
+      res.json({
+        success: true,
+        memory: { id, content, category, source: 'manual', created_at: new Date().toISOString() }
+      });
+    } catch (err) {
+      res.status(500).json({ success: false, message: err.message });
+    }
+  });
+
+  app.delete('/api/claude-workspace/memories/:id', requireClaudeUser, async (req, res) => {
+    try {
+      const memId = String(req.params.id || '').trim();
+      await pool.query('DELETE FROM claude_workspace_memories WHERE id = ? AND user_id = ?', [memId, req.claudeUser.id]);
+      res.json({ success: true });
+    } catch (err) {
+      res.status(500).json({ success: false, message: err.message });
+    }
+  });
+
   // --- Conversaciones ---
   app.get('/api/claude-workspace/conversations', requireClaudeUser, async (req, res) => {
     try {
@@ -2173,9 +2263,34 @@ function registerClaudeWorkspaceRoutes(app) {
         allowedModelNames
       });
 
-      // Cargar instrucciones de carpeta activa + skills activos (con Prompt Caching)
+      // Cargar instrucciones globales del usuario + memorias persistentes + carpeta activa + skills activos (con Prompt Caching)
       const activeFolderId = existingConv?.folder_id || validReqFolderId || null;
       const contextParts = [];
+
+      const userCustomInstructions = String(user.custom_instructions || '').trim();
+      if (userCustomInstructions) {
+        contextParts.push(
+          `## Instrucciones permanentes del usuario (aplican a TODOS los chats)\n${userCustomInstructions}`
+        );
+      }
+
+      const [memoryRows] = await pool.query(
+        'SELECT id, content, category FROM claude_workspace_memories WHERE user_id = ? ORDER BY updated_at DESC LIMIT 40',
+        [user.id]
+      );
+      if (memoryRows && memoryRows.length > 0) {
+        const memLines = memoryRows.map(
+          (m) => `- [id:${m.id}${m.category && m.category !== 'general' ? ` · ${m.category}` : ''}] ${String(m.content || '').trim()}`
+        );
+        contextParts.push(
+          `## Memorias guardadas del usuario (${memoryRows.length})\nRecuerda y aplica estos hechos/preferencias en todas tus respuestas sin pedirle que los repita:\n${memLines.join('\n')}`
+        );
+      }
+      contextParts.push(
+        `## Herramientas de Memoria Persistente\n` +
+        `Tienes acceso a \`memory_save\` y \`memory_delete\`. Cuando el usuario te pida recordar algo para futuros chats (ej. "recuerda que...", "guarda esto", "siempre respóndeme así", datos de su marca/negocio/estilo) o te pida olvidar una memoria previa, llama a \`memory_save\` o \`memory_delete\` automáticamente y confírmale que quedó guardado.`
+      );
+
       if (activeFolderId) {
         const [fldRows] = await pool.query(
           'SELECT name, instructions FROM claude_workspace_folders WHERE id = ? AND user_id = ? LIMIT 1',
@@ -2229,8 +2344,45 @@ function registerClaudeWorkspaceRoutes(app) {
         console.warn('[Claude Workspace MCP] Error cargando MCPs activos:', mcpErr.message);
       }
 
+      const MEMORY_ANTHROPIC_TOOLS = [
+        {
+          name: 'memory_save',
+          description:
+            'Guarda un recuerdo, preferencia, dato del negocio o instrucción permanente del usuario para que se aplique automáticamente en TODOS sus chats futuros.',
+          input_schema: {
+            type: 'object',
+            properties: {
+              content: {
+                type: 'string',
+                description: 'Texto claro y conciso del hecho, regla o preferencia a recordar (máx. 500 caracteres).'
+              },
+              category: {
+                type: 'string',
+                description: 'Categoría breve opcional: negocio, estilo, marca, preferencia, proyecto o general.'
+              }
+            },
+            required: ['content']
+          }
+        },
+        {
+          name: 'memory_delete',
+          description: 'Elimina una memoria guardada previamente usando su id exacto (ej. mem_xxxx) cuando el usuario pida olvidarla o reemplazarla.',
+          input_schema: {
+            type: 'object',
+            properties: {
+              memory_id: {
+                type: 'string',
+                description: 'ID de la memoria a eliminar (ej. mem_mxg...).'
+              }
+            },
+            required: ['memory_id']
+          }
+        }
+      ];
+
       const webToolsActive = req.body?.enableWeb !== false;
       const combinedTools = [
+        ...MEMORY_ANTHROPIC_TOOLS,
         ...(webToolsActive ? WEB_SERVER_TOOLS : []),
         ...(browserToolsActive ? BROWSER_EXTENSION_ANTHROPIC_TOOLS : []),
         ...(pcToolsActive ? PC_BRIDGE_ANTHROPIC_TOOLS : []),
@@ -2609,11 +2761,45 @@ function registerClaudeWorkspaceRoutes(app) {
           const mcpEntry = mcpLookup.get(tu.name);
           const displayToolName = mcpEntry ? `${mcpEntry.mcpName}:${mcpEntry.originalName}` : tu.name;
           sendSse({ type: 'tool_start', toolId: tu.id, name: displayToolName, input: tu.input || {} });
-          const toolRes = mcpEntry
-            ? await callUserMcpTool(mcpEntry, tu.input || {})
-            : (String(tu.name || '').startsWith('browser_')
-              ? await dispatchBrowserToolCall(user.id, tu.name, tu.input || {})
-              : await dispatchPcToolCall(user.id, tu.name, tu.input || {}));
+          let toolRes;
+          if (tu.name === 'memory_save') {
+            try {
+              const memContent = String(tu.input?.content || '').trim().slice(0, 1200);
+              const memCat = String(tu.input?.category || 'general').trim().slice(0, 64) || 'general';
+              if (!memContent) {
+                toolRes = { ok: false, error: 'El contenido de la memoria no puede estar vacío.' };
+              } else {
+                const memId = `mem_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
+                await pool.query(
+                  'INSERT INTO claude_workspace_memories (id, user_id, content, category, source) VALUES (?, ?, ?, ?, ?)',
+                  [memId, user.id, memContent, memCat, 'auto']
+                );
+                toolRes = { ok: true, output: `Memoria guardada permanentemente (id: ${memId}): "${memContent}"` };
+              }
+            } catch (memErr) {
+              toolRes = { ok: false, error: memErr.message || 'No se pudo guardar la memoria.' };
+            }
+          } else if (tu.name === 'memory_delete') {
+            try {
+              const memId = String(tu.input?.memory_id || '').trim();
+              const [delRes] = await pool.query(
+                'DELETE FROM claude_workspace_memories WHERE id = ? AND user_id = ?',
+                [memId, user.id]
+              );
+              toolRes =
+                delRes?.affectedRows > 0
+                  ? { ok: true, output: `Memoria ${memId} eliminada correctamente.` }
+                  : { ok: false, error: `No se encontró ninguna memoria con id ${memId}.` };
+            } catch (memErr) {
+              toolRes = { ok: false, error: memErr.message || 'No se pudo eliminar la memoria.' };
+            }
+          } else if (mcpEntry) {
+            toolRes = await callUserMcpTool(mcpEntry, tu.input || {});
+          } else if (String(tu.name || '').startsWith('browser_')) {
+            toolRes = await dispatchBrowserToolCall(user.id, tu.name, tu.input || {});
+          } else {
+            toolRes = await dispatchPcToolCall(user.id, tu.name, tu.input || {});
+          }
           const resultStr = toolRes.ok
             ? (toolRes.output || 'OK')
             : `ERROR: ${toolRes.error || 'No se pudo ejecutar la herramienta'}`;
