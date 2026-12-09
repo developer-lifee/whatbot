@@ -85,10 +85,22 @@ async function callAgyCli(prompt, systemInstruction = "Eres Antigravity CLI, asi
 
     console.log(`[Antigravity CLI] ⏱️ Ejecutando CLI con timeout dinámico de ${timeoutSec}s (modelos: ${modelsToTry.join(', ')})${conversationId ? ` (conversación: ${conversationId})` : ''}...`);
 
+    // Evitar spawn E2BIG en Linux (MAX_ARG_STRLEN = 128KB por argumento):
+    // si fullPrompt supera 85KB, escribirlo en un archivo temporal en /tmp y pedirle a agy que lo lea.
+    let promptArg = fullPrompt;
+    let tempPromptPath = null;
+    if (Buffer.byteLength(fullPrompt, 'utf8') > 85000) {
+        tempPromptPath = path.join('/tmp', `agy_prompt_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.txt`);
+        fs.writeFileSync(tempPromptPath, fullPrompt, 'utf8');
+        promptArg = `Lee el archivo "${tempPromptPath}" usando tu herramienta de lectura de archivos y ejecuta exactamente todas las instrucciones contenidas en él. Responde únicamente con el resultado solicitado en ese archivo.`;
+        console.log(`[Antigravity CLI] 📄 Prompt extenso (${(Buffer.byteLength(fullPrompt, 'utf8') / 1024).toFixed(1)}KB) externalizado a ${tempPromptPath} para evitar spawn E2BIG.`);
+    }
+
+    try {
     for (const cliModel of modelsToTry) {
         try {
             const agyArgs = [
-                '-p', fullPrompt,
+                '-p', promptArg,
                 '--model', cliModel,
                 '--output-format', 'json',
                 '--disable-slash-commands',
@@ -132,6 +144,11 @@ async function callAgyCli(prompt, systemInstruction = "Eres Antigravity CLI, asi
                 modelErrors.push(`${cliModel}: ❌ Fallo de ejecución (${(e.message || '').split('\n')[0].slice(0, 100)})`);
             }
             console.warn(`[Antigravity CLI] Advertencia ejecutando binario agy con ${cliModel}:`, e.message.split('\n')[0]);
+        }
+    }
+    } finally {
+        if (tempPromptPath) {
+            try { if (fs.existsSync(tempPromptPath)) fs.unlinkSync(tempPromptPath); } catch (_) {}
         }
     }
 
@@ -291,8 +308,29 @@ function extractCodeFromResponse(resp) {
  */
 async function applyCodeModifications(ticket) {
     const rawFiles = Array.isArray(ticket.files) && ticket.files.length > 0 ? ticket.files : [];
+    const frontendFiles = [];
     // Si no hay archivos explícitos, deducir según el diagnóstico
-    let targetFiles = rawFiles.map(f => f.trim().replace(/^\/+/, '')).filter(Boolean);
+    let targetFiles = rawFiles.map(f => {
+        const cleaned = String(f || '')
+            .trim()
+            .replace(/^\/root\/whatbot\//, '')
+            .replace(/\s*\([^)]*\)\s*$/, '')
+            .replace(/:\d+(?:-\d+)?$/, '')
+            .replace(/^\/+/, '')
+            .trim();
+        if (/(^|\/)(sheeritpage|var\/www\/sheerit\.com\.co)|\.(tsx|jsx|css)$/i.test(cleaned) || /sheeritpage|\/var\/www\//i.test(String(f || ''))) {
+            frontendFiles.push(String(f || '').trim());
+            return '';
+        }
+        return cleaned;
+    }).filter(Boolean);
+
+    if (targetFiles.length === 0 && frontendFiles.length > 0) {
+        ticket._frontendOnlyFiles = frontendFiles;
+        console.warn(`[Antigravity CLI] ⚠️ Ticket apunta exclusivamente a archivos Frontend (${frontendFiles.join(', ')}), cuyo código fuente no reside en /root/whatbot.`);
+        return [];
+    }
+
     if (targetFiles.length === 0) {
         const diagLower = `${ticket.summary || ''} ${ticket.diagnosis || ''} ${ticket.plan || ''}`.toLowerCase();
         if (diagLower.includes('bancolombia') || diagLower.includes('comprobante') || diagLower.includes('pago') || diagLower.includes('gmail')) {
@@ -313,11 +351,11 @@ async function applyCodeModifications(ticket) {
             continue;
         }
 
-        // Si el archivo es demasiado grande (ej: index.js > 500kb), no sobrescribir completo, pedir reemplazo de bloque
+        // Si el archivo supera 60KB (ej: index.js, aiService.js, billingService.js), no reescribir completo: usar reemplazo quirúrgico de bloques
         const stats = fs.statSync(fullPath);
         const originalCode = fs.readFileSync(fullPath, 'utf8');
 
-        if (stats.size > 200000) {
+        if (stats.size > 60000) {
             console.log(`[Antigravity CLI] Archivo extenso (${relFile}, ${(stats.size/1024).toFixed(1)}KB). Extrayendo contexto relevante para reemplazo preciso...`);
             
             // Extraer palabras clave para localizar el fragmento exacto en el archivo grande
@@ -610,6 +648,12 @@ async function executeFixAndCommit(ticket) {
         // 1. Modificar internamente los archivos de código
         const codeFilesModified = await applyCodeModifications(ticket);
         if (!codeFilesModified || codeFilesModified.length === 0) {
+            if (Array.isArray(ticket._frontendOnlyFiles) && ticket._frontendOnlyFiles.length > 0) {
+                return {
+                    success: false,
+                    error: `Este ticket requiere cambios en el Frontend web (${ticket._frontendOnlyFiles.join(', ')}), cuyo código fuente (sheeritpage/React) no está en el VPS sino en el entorno local de desarrollo. Debe compilarse y subirse desde Mac.`
+                };
+            }
             console.warn('[Antigravity CLI] ⚠️ applyCodeModifications no pudo aplicar cambios en ningún archivo.');
             return {
                 success: false,
