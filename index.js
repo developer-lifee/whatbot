@@ -12157,12 +12157,12 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
             const frustration = detection.frustrationLevel || 0;
             const unreads = message._unreadCount || 0;
 
-            const solvableIntents = ["comprar", "pagar", "credenciales", "catalogo", "renovar"];
+            const solvableIntents = ["comprar", "pagar", "credenciales", "catalogo", "renovar", "soporte"];
             const cleanText = (message.body || "").toLowerCase().trim();
             const isExplicitHumanRequest = cleanText.includes('asesor') || cleanText.includes('humano') || cleanText === '5';
-            const shouldForceHuman = (isExplicitHumanRequest || (!message.hasMedia && (frustration >= 9 || unreads >= 10)));
+            const shouldForceHuman = isExplicitHumanRequest || (!message.hasMedia && unreads >= 10);
 
-            if (shouldForceHuman && !solvableIntents.includes(detection.intent)) {
+            if (shouldForceHuman && (isExplicitHumanRequest || !solvableIntents.includes(detection.intent))) {
                 console.log(`[Flow Recovery] 🚨 Detectada alta frustración/insistencia para @${userId}. Pasando a waiting_human.`);
 
                 const { isSupportOpen, getSupportScheduleConfig, getQueuePosition } = require('./supportScheduleService');
