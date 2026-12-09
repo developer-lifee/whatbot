@@ -1,5 +1,6 @@
 const crypto = require('crypto');
 const zlib = require('zlib');
+const express = require('express');
 
 const BROWSER_BRIDGE_VERSION = '1.0.1';
 const POLL_TIMEOUT_MS = 22 * 1000;
@@ -1179,7 +1180,7 @@ function registerClaudeBrowserBridgeRoutes(app, deps) {
   });
 
   // 2. Entrega de resultados desde la extensión Chrome
-  app.post('/api/claude-code/browser/result', async (req, res) => {
+  app.post('/api/claude-code/browser/result', express.json({ limit: '15mb' }), async (req, res) => {
     try {
       const user = await authenticateExtensionKey(req, res);
       if (!user) return;
@@ -1197,7 +1198,7 @@ function registerClaudeBrowserBridgeRoutes(app, deps) {
           ...(imageBase64 ? { imageBase64: String(imageBase64), imageMime: String(imageMime || 'image/jpeg') } : {})
         });
       }
-      res.json({ success: true });
+      res.json({ success: true, matched: Boolean(entry) });
     } catch (err) {
       res.status(500).json({ success: false, message: err.message });
     }
