@@ -10237,7 +10237,15 @@ REGLAS:
         const history = await getChatHistoryText(message);
 
         try {
+            const crypto = require('crypto');
+            const seenMsgIds = new Set();
+            const seenMediaHashes = new Set();
             for (const m of messages) {
+                const mId = m && m.id && m.id._serialized ? String(m.id._serialized) : null;
+                if (mId) {
+                    if (seenMsgIds.has(mId)) continue;
+                    seenMsgIds.add(mId);
+                }
                 const media = await downloadMediaWithRetry(m);
                 if (media && media.data && media.mimetype) {
                     const cleanMime = media.mimetype.split(';')[0].trim();
@@ -10258,6 +10266,12 @@ REGLAS:
                             console.error("[AUDIO ERROR] Error transcribiendo audio:", audioErr.message);
                         }
                     } else {
+                        const mediaHash = crypto.createHash('sha256').update(String(media.data)).digest('hex');
+                        if (seenMediaHashes.has(mediaHash)) {
+                            console.log(`[MEDIA DEDUP] ♻️ Imagen duplicada omitida en el lote para @${userId} (hash=${mediaHash.slice(0, 12)})`);
+                            continue;
+                        }
+                        seenMediaHashes.add(mediaHash);
                         mediaData.push({ data: media.data, mimeType: cleanMime });
                     }
                 }
@@ -10298,8 +10312,19 @@ REGLAS:
             const validChecks = checks.filter(c => c.isReceipt);
             let check = checks[0] || { isReceipt: false, amount: null, bank: null, destinationKey: null, destinationName: null };
             if (validChecks.length > 0) {
-                const allReceipts = validChecks.flatMap(c => Array.isArray(c.receipts) && c.receipts.length > 0 ? c.receipts : [{ amount: c.amount, bank: c.bank, transactionReference: c.transactionReference, receiptDate: c.receiptDate }]);
-                const totalAmount = validChecks.reduce((sum, c) => sum + (Number(c.amount) || 0), 0);
+                const rawReceipts = validChecks.flatMap(c => Array.isArray(c.receipts) && c.receipts.length > 0 ? c.receipts : [{ amount: c.amount, bank: c.bank, transactionReference: c.transactionReference, receiptDate: c.receiptDate }]);
+                const seenReceiptKeys = new Set();
+                const allReceipts = [];
+                for (const r of rawReceipts) {
+                    const refNorm = String(r && r.transactionReference ? r.transactionReference : '').trim().toUpperCase();
+                    if (refNorm) {
+                        const key = `${refNorm}|${Number(r.amount) || 0}|${String(r.receiptDate || '').trim()}`;
+                        if (seenReceiptKeys.has(key)) continue;
+                        seenReceiptKeys.add(key);
+                    }
+                    allReceipts.push(r);
+                }
+                const totalAmount = allReceipts.reduce((sum, r) => sum + (Number(r && r.amount) || 0), 0);
                 check = {
                     ...validChecks[0],
                     isReceipt: true,
@@ -13781,6 +13806,23 @@ client.on('message', async (message) => {
 
     // --- MECANISMO DE BATCHING PARA MENSAJES INDIVIDUALES ---
     const userId = message.from;
+    const msgIdSerialized = message.id && message.id._serialized ? String(message.id._serialized) : null;
+    if (msgIdSerialized) {
+        if (!global.__recentBatchMsgIds) global.__recentBatchMsgIds = new Map();
+        const nowTs = Date.now();
+        if (global.__recentBatchMsgIds.size > 500) {
+            for (const [k, ts] of global.__recentBatchMsgIds.entries()) {
+                if (nowTs - ts > 5 * 60 * 1000) global.__recentBatchMsgIds.delete(k);
+            }
+        }
+        const prevTs = global.__recentBatchMsgIds.get(msgIdSerialized);
+        if (prevTs && (nowTs - prevTs) < 5 * 60 * 1000) {
+            console.log(`[Batch Processor] ♻️ Mensaje duplicado ignorado (${msgIdSerialized}) para @${userId.replace('@c.us', '')}`);
+            return;
+        }
+        global.__recentBatchMsgIds.set(msgIdSerialized, nowTs);
+    }
+
     if (!messageQueues.has(userId)) {
         messageQueues.set(userId, { messages: [], timer: null });
     }
@@ -13788,7 +13830,9 @@ client.on('message', async (message) => {
     const queue = messageQueues.get(userId);
     if (queue.timer) clearTimeout(queue.timer);
 
-    queue.messages.push(message);
+    if (!msgIdSerialized || !queue.messages.some(m => m.id && m.id._serialized === msgIdSerialized)) {
+        queue.messages.push(message);
+    }
 
     const hasAnyMedia = queue.messages.some(m => m.hasMedia || m.type === 'image' || m.type === 'document');
     const dynamicBatchInterval = hasAnyMedia ? 20000 : BATCH_INTERVAL;
