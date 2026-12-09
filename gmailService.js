@@ -534,6 +534,47 @@ function matchesRequestedPlatform(streamingName, subject, from, snippet = '') {
     return tokens.some(t => context.includes(t));
 }
 
+function extractNetflixVerificationCode(superCleanBody, decodedSubject = '', decodedSnippet = '') {
+    const body = String(superCleanBody || '');
+    const ctx = `${decodedSubject || ''} ${body}`;
+
+    // 1) Código de 6 dígitos (espaciado tipo "3 4 1 5 3 9" o continuo "341539") tras palabra clave
+    const spacedSixAfterKw = body.match(/(?:c[oó]digo|pin|code|ingresa|introduce)[\s\S]{0,140}?\b(\d(?:\s+\d){5})\b/i);
+    if (spacedSixAfterKw) {
+        const clean6 = spacedSixAfterKw[1].replace(/\s+/g, '');
+        if (isValidVerificationCode(clean6, ctx)) return clean6;
+    }
+    const sixAfterKw = body.match(/(?:c[oó]digo|pin|code|ingresa|introduce)[\s\S]{0,140}?\b(\d{6})\b/i);
+    if (sixAfterKw && isValidVerificationCode(sixAfterKw[1], ctx)) {
+        return sixAfterKw[1];
+    }
+
+    // 2) Código de 4 dígitos (espaciado tipo "1 5 7 0" o continuo "1570") tras palabra clave
+    const spacedFourAfterKw = body.match(/(?:c[oó]digo|pin|code|ingresa|introduce)[\s\S]{0,200}?\b(\d(?:\s+\d){3})\b/i);
+    if (spacedFourAfterKw) {
+        const clean4 = spacedFourAfterKw[1].replace(/\s+/g, '');
+        if (isValidVerificationCode(clean4, ctx)) return clean4;
+    }
+    const netflixSpecificMatch = body.match(/(?:c[oó]digo|pin|code|ingresa|introduce)[\s\S]{0,250}?\b(\d{4})\b/i);
+    if (netflixSpecificMatch && isValidVerificationCode(netflixSpecificMatch[1], ctx)) {
+        return netflixSpecificMatch[1];
+    }
+
+    // 3) Fallback: 6 dígitos espaciados en el cuerpo/snippet, luego 4 dígitos válidos
+    const spacedSixAny = body.match(/\b(\d(?:\s+\d){5})\b/) || String(decodedSnippet || '').match(/\b(\d(?:\s+\d){5})\b/);
+    if (spacedSixAny) {
+        const clean6 = spacedSixAny[1].replace(/\s+/g, '');
+        if (isValidVerificationCode(clean6, ctx)) return clean6;
+    }
+    const allFourDigits = body.match(/\b\d{4}\b/g) || String(decodedSnippet || '').match(/\b\d{4}\b/g) || [];
+    for (const candidate of allFourDigits) {
+        if (isValidVerificationCode(candidate, ctx)) {
+            return candidate;
+        }
+    }
+    return null;
+}
+
 /**
  * Busca códigos de verificación (OTP) o inicios de sesión en los últimos minutos en una cuenta específica.
  * @param {string} email El correo donde buscar.
@@ -634,20 +675,8 @@ async function findRecentCodes(email, toleranceMinutes = 10, searchQuery = '', s
 
             if (!isNetflixHouseholdUpdate) {
                 if (isNetflixMail) {
-                    // En Netflix (ej. 'Tu código de acceso temporal de Netflix' o inicio de sesión), aceptar únicamente códigos de exactamente 4 dígitos numéricos
-                    const netflixSpecificMatch = superCleanBody.match(/(?:c[oó]digo|pin|code|ingresa|introduce)[\s\S]{0,250}?\b(\d{4})\b/i);
-                    if (netflixSpecificMatch && isValidVerificationCode(netflixSpecificMatch[1], decodedSubject + ' ' + superCleanBody)) {
-                        code = netflixSpecificMatch[1];
-                    }
-                    if (!code) {
-                        const allFourDigits = superCleanBody.match(/\b\d{4}\b/g) || decodedSnippet.match(/\b\d{4}\b/g) || [];
-                        for (const candidate of allFourDigits) {
-                            if (isValidVerificationCode(candidate, decodedSubject + ' ' + superCleanBody)) {
-                                code = candidate;
-                                break;
-                            }
-                        }
-                    }
+                    // En Netflix soportar códigos de 6 dígitos (espaciados o continuos, ej. cambio en cuenta / PIN) y de 4 dígitos (inicio de sesión / temporal)
+                    code = extractNetflixVerificationCode(superCleanBody, decodedSubject, decodedSnippet);
                 } else if (isClaudeMail) {
                     // En Claude / Anthropic, únicamente aceptar códigos OTP de exactamente 6 dígitos numéricos o magic link
                     const claudeCodeMatch = superCleanBody.match(/(?:c[oó]digo|code|verification|login)[\s\S]{0,150}?\b(\d{6})\b/i);
@@ -1005,10 +1034,7 @@ async function getEmailsFromInbox(email, maxResults = 15) {
 
             if (!isNetflixHouseholdUpdate) {
                 if (isNetflixMail) {
-                    const netflixMatch = superCleanBody.match(/(?:c[oó]digo|pin|code|ingresa|introduce)[\s\S]{0,250}?\b(\d{4})\b/i);
-                    if (netflixMatch && isValidVerificationCode(netflixMatch[1], decodedSubj + ' ' + superCleanBody)) {
-                        code = netflixMatch[1];
-                    }
+                    code = extractNetflixVerificationCode(superCleanBody, decodedSubj, '');
                 } else {
                     const specificCodeMatch = superCleanBody.match(/(?:c[oó]digo|pin|code)[\s\S]{0,250}?\b([0-9]{4,8}|[A-Z0-9]{6,8})\b/i);
                     if (specificCodeMatch && /[0-9]/.test(specificCodeMatch[1])) {
