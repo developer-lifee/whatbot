@@ -2339,9 +2339,12 @@ Mensaje actual del cliente:
                       normalizedTxt.includes('autenticador') ||
                       normalizedTxt.includes('token');
 
+  const isNegatedCodeOrErrorCode =
+    /\b(no\s+(envi[eé]|ped[ií]|solicit[eé]|quiero|necesito|mande|mand[eé]|estoy\s+pidiendo|me\s+pide)\s+(el\s+|un\s+|ning[uú]n\s+)?(codigo|godigo)|sin\s+(codigo|godigo)|codigo\s+de\s+error|error[\s-]*code|error\s+\d+)\b/i.test(normalizedTxt);
+
   const isShortCodeMsg = normalizedTxt.split(/\s+/).length <= 5 && hasCodeWord;
 
-  const isCodeRequest = !isSalesQuestion && (isExplicitCodeAction || isShortCodeMsg);
+  const isCodeRequest = !isSalesQuestion && !isNegatedCodeOrErrorCode && (isExplicitCodeAction || isShortCodeMsg);
 
   // --- FAST PATH DETERMINISTA (0 Tokens / 0ms) ---
   // Ahorro masivo de cuota y costos: resolver de inmediato intenciones inequívocas sin llamar al LLM

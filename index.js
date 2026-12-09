@@ -8374,7 +8374,8 @@ REGLAS:
             'pide codigo', 'pide código', 'authenticator', 'token', 'verificacion', 'verificación',
             'claude', 'magic link', 'enlace temporal', 'enlace de hogar', 'hogar'
         ];
-        const isCodeRequestInWaiting = (wantsCodeKeywords.some(kw => cleanInput.includes(kw)) && !cleanInput.includes('qr') && !cleanInput.includes('barras') && !cleanInput.includes('pago')) || cleanInput === '?';
+        const isNegatedCodeMsg = /\b(no\s+(envi[eé]|ped[ií]|solicit[eé]|quiero|necesito|mande|mand[eé]|estoy\s+pidiendo|me\s+pide)\s+(el\s+|un\s+|ning[uú]n\s+)?c[oó]digo|c[oó]digo\s+de\s+error|error[\s-]*code|error\s+\d+)\b/i.test(cleanInput);
+        const isCodeRequestInWaiting = !isNegatedCodeMsg && ((wantsCodeKeywords.some(kw => cleanInput.includes(kw)) && !cleanInput.includes('qr') && !cleanInput.includes('barras') && !cleanInput.includes('pago')) || cleanInput === '?');
         const isExpirationQueryInWaiting = /(?:qu[eé]\s+(?:se\s+me\s+vence|cuenta\s+(?:se\s+)?vence)|cu[aá]l\s+(?:cuenta|servicio)(?:\s+se\s+(?:me\s+)?vence)?|se\s+me\s+vence)/i.test(cleanInput);
 
         if (isCodeRequestInWaiting || isLoginOrCodeScreenshot || isExpirationQueryInWaiting) {
@@ -8478,7 +8479,8 @@ REGLAS:
             ];
 
             const { isCodeFailureReport, isEmailOtpScreenOrRequest } = require('./totpService');
-            let isCodeRequest = ((wantsCodeKeywords.some(kw => cleanBody.toLowerCase().includes(kw)) || isCodeFailureReport(cleanBody)) && !cleanBody.toLowerCase().includes('qr') && !cleanBody.toLowerCase().includes('barras') && !cleanBody.toLowerCase().includes('pago')) || cleanBody === '?';
+            const isNegatedCodeInBodyW = /\b(no\s+(envi[eé]|ped[ií]|solicit[eé]|quiero|necesito|mande|mand[eé]|estoy\s+pidiendo|me\s+pide)\s+(el\s+|un\s+|ning[uú]n\s+)?c[oó]digo|c[oó]digo\s+de\s+error|error[\s-]*code|error\s+\d+)\b/i.test(cleanBody);
+            let isCodeRequest = !isNegatedCodeInBodyW && (((wantsCodeKeywords.some(kw => cleanBody.toLowerCase().includes(kw)) || isCodeFailureReport(cleanBody)) && !cleanBody.toLowerCase().includes('qr') && !cleanBody.toLowerCase().includes('barras') && !cleanBody.toLowerCase().includes('pago')) || cleanBody === '?');
 
             const isProv = await isProviderSender(userId);
             if (isProv) {
@@ -8601,7 +8603,8 @@ REGLAS:
                     isContextualCodeFollowUp = ['código', 'codigo', 'continuar con correo', 'claucode', 'claude.ai', 'enviar código', 'enviar codigo', '2fa'].some(kw => recentHist.includes(kw));
                 }
 
-                const isCodeRequest = !isSalesQuestion && (isExplicitCodeAction || isShortCodeMsg || isContextualCodeFollowUp);
+                const isNegatedCodeShort = /\b(no\s+(envi[eé]|ped[ií]|solicit[eé]|quiero|necesito|mande|mand[eé]|estoy\s+pidiendo|me\s+pide)\s+(el\s+|un\s+|ning[uú]n\s+)?c[oó]digo|c[oó]digo\s+de\s+error|error[\s-]*code|error\s+\d+)\b/i.test(txt);
+                const isCodeRequest = !isSalesQuestion && !isNegatedCodeShort && (isExplicitCodeAction || isShortCodeMsg || isContextualCodeFollowUp);
                 const isCredentialsRequest = (detection && detection.intent === 'credenciales') || cleanInput === '2' || txt.includes('credenciales') || txt.includes('datos de acceso') || txt.includes('mis datos');
 
                 if (isCredentialsRequest) {
@@ -11476,6 +11479,17 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
             'fallo de cobro', 'pago rechazado'
         ].some(kw => fullOcrContext.includes(kw));
 
+        const isGeoOrVpnOrAppErrorScreen = [
+            'código de error', 'codigo de error', 'error-code-', 'error code',
+            'error 73', 'error 83', 'error 42', 'error 41', 'error 39', 'error 142',
+            'no está disponible para ver en tu ubicación', 'no esta disponible para ver en tu ubicacion',
+            'tu ubicación actual', 'tu ubicacion actual', 'usar una vpn', 'desactívala y reinicia',
+            'desactivala y reinicia', 'no disponible en tu región', 'no disponible en tu region',
+            'no disponible en tu país', 'no disponible en tu pais'
+        ].some(kw => fullOcrContext.includes(kw));
+
+        const isNegatedCodeInBody = /\b(no\s+(envi[eé]|ped[ií]|solicit[eé]|quiero|necesito|mande|mand[eé]|estoy\s+pidiendo|me\s+pide)\s+(el\s+|un\s+|ning[uú]n\s+)?c[oó]digo|c[oó]digo\s+de\s+error)\b/i.test(bodyLower);
+
         const isExplicitlyNot2fa = (
             (detection.metadata && detection.metadata.is2faScreen === false) ||
             [
@@ -11496,7 +11510,7 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
             ].some(kw => fullOcrContext.includes(kw))
         );
 
-        if (isActive2faCodeEntry && !isExplicitlyNot2fa && !isBillingOrPaymentErrorScreen && !isIncorrectPassword && !isPreCodeOptionsScreen && !isSalesOrCatalogInquiry && !isExpiredOrRenewalScreen && !isDateOrAccountQuery) {
+        if (isActive2faCodeEntry && !isExplicitlyNot2fa && !isBillingOrPaymentErrorScreen && !isGeoOrVpnOrAppErrorScreen && !isNegatedCodeInBody && !isIncorrectPassword && !isPreCodeOptionsScreen && !isSalesOrCatalogInquiry && !isExpiredOrRenewalScreen && !isDateOrAccountQuery) {
             isCodeRequestFromImage = true;
             console.log(`[BOT MEDIA OCR DETECTED IN FLOW] Pantalla activa de ingreso de código 2FA detectada. Enrutando a extractor Gmail.`);
         }
