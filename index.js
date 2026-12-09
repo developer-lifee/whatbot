@@ -11499,16 +11499,16 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
             ].some(kw => explanationLower.includes(kw))
         );
 
-        const isActive2faCodeEntry = (
-            (detection.metadata && detection.metadata.is2faScreen === true) ||
-            [
+        const aiHasExplicit2faDecision = detection.metadata && typeof detection.metadata.is2faScreen === 'boolean';
+        const isActive2faCodeEntry = aiHasExplicit2faDecision
+            ? detection.metadata.is2faScreen === true
+            : [
                 'ingresa el código', 'ingresa el codigo', 'enviamos un código', 'enviamos un codigo',
                 'enviamos a tu email', 'código vence en 15', 'codigo vence en 15',
                 'código de 4 dígitos', 'código de 6 dígitos', 'codigo de 6', 'codigo de 4',
                 '6-digit', 'authenticating', 'authenticator', 'google authenticator',
                 'código de verificación', 'codigo de verificacion', 'código de inicio', 'codigo de inicio'
-            ].some(kw => fullOcrContext.includes(kw))
-        );
+            ].some(kw => fullOcrContext.includes(kw));
 
         if (isActive2faCodeEntry && !isExplicitlyNot2fa && !isBillingOrPaymentErrorScreen && !isGeoOrVpnOrAppErrorScreen && !isNegatedCodeInBody && !isIncorrectPassword && !isPreCodeOptionsScreen && !isSalesOrCatalogInquiry && !isExpiredOrRenewalScreen && !isDateOrAccountQuery) {
             isCodeRequestFromImage = true;

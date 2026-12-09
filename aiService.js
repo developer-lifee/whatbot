@@ -2201,7 +2201,9 @@ Salida esperada JSON:
 
 En "explanation", escribe una breve explicación en español del contenido de la imagen (OCR, textos principales, errores detectados, códigos) o del mensaje del usuario.
 Si el mensaje actual es una imagen o el texto menciona un pago, revisa si es un comprobante. Si lo es, pon intent: "pagar".
-Si la imagen muestra una PANTALLA DE INICIO DE SESIÓN pidiendo un CÓDIGO DE VERIFICACIÓN (2FA, código enviado al correo/teléfono), pon intent: "soporte" (para que el bot asista con el código o lo derive al humano).`;
+Regla estricta de "metadata.is2faScreen":
+- Pon "is2faScreen": true ÚNICAMENTE si la imagen muestra una casilla/pantalla pidiendo ingresar un CÓDIGO DE VERIFICACIÓN / OTP / 2FA enviado al correo/SMS/autenticador, O si el usuario está solicitando activamente que le envíen su código de acceso/verificación.
+- Pon "is2faScreen": false si la imagen muestra un ERROR TÉCNICO o "Código de error" de la app (ej. Error 73, VPN, ubicación no disponible, pantalla que solo pide escribir correo o contraseña sin pedir código), o si el usuario aclara que NO envió ni pidió ningún código (en todos esos casos pon intent: "soporte" e is2faScreen: false).`;
 
   try {
     const { pool } = require('./database');
@@ -2346,53 +2348,7 @@ Mensaje actual del cliente:
 
   const isCodeRequest = !isSalesQuestion && !isNegatedCodeOrErrorCode && (isExplicitCodeAction || isShortCodeMsg);
 
-  // --- FAST PATH DETERMINISTA (0 Tokens / 0ms) ---
-  // Ahorro masivo de cuota y costos: resolver de inmediato intenciones inequívocas sin llamar al LLM
-  if (!mediaData) {
-    if (["1", "2", "3", "4", "5"].includes(txt)) {
-      const numMap = { "1": "comprar", "2": "credenciales", "3": "pagar", "4": "soporte", "5": "soporte" };
-      console.log(`[Fast Path Intent] ⚡ Menú numérico directo "${txt}" -> intent: ${numMap[txt]} (0 tokens gastados)`);
-      return {
-        intent: numMap[txt],
-        recoveredState: null,
-        frustrationLevel: 0,
-        userName: null,
-        isNameComplete: false,
-        detectedPlatform: null,
-        explanation: `Opción ${txt} del menú principal (Fast Path Determinista)`,
-        metadata: { fastPath: true, menuOption: txt }
-      };
-    }
-
-    if (/^(gracias|muchas gracias|vale gracias|mil gracias|ok gracias|listo gracias|chao|adios|adiós|hasta luego|ok|vale|listo)$/i.test(txt)) {
-      console.log(`[Fast Path Intent] ⚡ Agradecimiento/Cierre detectado ("${txt}") -> intent: cierre (0 tokens gastados)`);
-      return {
-        intent: 'cierre',
-        recoveredState: null,
-        frustrationLevel: 0,
-        userName: null,
-        isNameComplete: false,
-        detectedPlatform: null,
-        explanation: 'Agradecimiento o cierre de conversación (Fast Path Determinista)',
-        metadata: { fastPath: true }
-      };
-    }
-
-    if (isCodeRequest || isCredentialRequest) {
-      console.log(`[Fast Path Intent] ⚡ Solicitud explícita de código/credenciales ("${txt.slice(0, 35)}") -> intent: credenciales (0 tokens gastados)`);
-      return {
-        intent: 'credenciales',
-        recoveredState: null,
-        frustrationLevel: 0,
-        userName: null,
-        isNameComplete: false,
-        detectedPlatform: detectedKeywordPlatform || null,
-        explanation: isCodeRequest ? 'Solicitud explícita de código de acceso / 2FA (Fast Path Determinista)' : 'Solicitud explícita de credenciales (Fast Path Determinista)',
-        metadata: { is2faScreen: isCodeRequest, fastPath: true }
-      };
-    }
-  }
-
+  // Todos los mensajes pasan por la IA con contexto completo (sin fast-path determinista a ciegas por palabras sueltas).
   try {
     const jsonString = await callDeepSeek(dynamicUserPrompt, intentSystemInstruction, true);
     const parsed = JSON.parse(jsonString);
@@ -2405,7 +2361,7 @@ Mensaje actual del cliente:
       }
     }
 
-    // Si la IA devuelve desconocido pero tenemos un keywordIntent, lo usamos
+    // Si la IA devuelve desconocido pero tenemos un keywordIntent, lo usamos solo como respaldo
     if (parsed.intent === "desconocido" && keywordIntent) {
       parsed.intent = keywordIntent;
     }
@@ -2421,11 +2377,6 @@ Mensaje actual del cliente:
       if (parsed.intent === "desconocido" || parsed.intent === "soporte") {
         parsed.intent = keywordIntent || "comprar";
       }
-    }
-
-    // Prioridad para solicitudes directas de credenciales o códigos de verificación
-    if (isCredentialRequest || isCodeRequest) {
-      parsed.intent = "credenciales";
     }
 
     // Log debug explícito para afinar el prompt:
