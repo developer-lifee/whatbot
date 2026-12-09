@@ -12259,7 +12259,15 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
 
                 } else {
                     await message.reply("🤖 Entiendo. ¡Aquí tienes tu casa para cuando decidas volver! 👋");
-                    userStates.delete(userId);
+                    userStates.set(userId, {
+                        state: 'waiting_human',
+                        waiting_human_mode: 'advisor',
+                        nombre: foundName,
+                        advisorReason: `No renovación voluntaria${detection.detectedPlatform ? ` (${detection.detectedPlatform})` : ''}: ${inputToUse || 'Cliente reportó no renovar'}`,
+                        lastMessage: inputToUse || 'Cliente reportó no renovar',
+                        lastMessageTime: Date.now(),
+                        clientWaitingSince: Date.now()
+                    });
                 }
                 return;
             }
@@ -13582,7 +13590,15 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
                 }
             }
             await message.reply("🤖 ¡Muchas gracias por tu comentario! Lo tendré muy en cuenta. ¡Aquí tienes tu casa para cuando decidas volver! 👋");
-            userStates.delete(userId);
+            userStates.set(userId, {
+                state: 'waiting_human',
+                waiting_human_mode: 'advisor',
+                nombre: cState.nombre || '',
+                advisorReason: `No renovación voluntaria: ${reason}`,
+                lastMessage: reason,
+                lastMessageTime: Date.now(),
+                clientWaitingSince: Date.now()
+            });
             break;
         default:
             const historyText = await getChatHistoryText(message);
