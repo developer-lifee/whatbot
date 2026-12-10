@@ -280,7 +280,7 @@ async function startBaileysSocket() {
       auth: state,
       logger: pino({ level: 'silent' }),
       printQRInTerminal: false,
-      browser: ['Sheerit Baileys 310', 'Chrome', '126.0.0'],
+      browser: baileys.Browsers ? baileys.Browsers.ubuntu('Chrome') : ['Ubuntu', 'Chrome', '22.04.4'],
       markOnlineOnConnect: false,
       syncFullHistory: false
     });
@@ -307,9 +307,10 @@ async function startBaileysSocket() {
         console.log(`✅ [Baileys-310] Conectado con ${connectedPhone || meId} (${connectedPushname})`);
       } else if (connection === 'close') {
         const statusCode = lastDisconnect?.error?.output?.statusCode;
+        const errMsg = lastDisconnect?.error?.message || '';
         const loggedOut = statusCode === DisconnectReason.loggedOut;
         waStatus = 'DISCONNECTED';
-        console.warn(`⚠️ [Baileys-310] Conexión cerrada (code=${statusCode}, loggedOut=${loggedOut}).`);
+        console.warn(`⚠️ [Baileys-310] Conexión cerrada (code=${statusCode}, loggedOut=${loggedOut}): ${errMsg}`);
         if (loggedOut) {
           try {
             fs.rmSync(AUTH_DIR, { recursive: true, force: true });
