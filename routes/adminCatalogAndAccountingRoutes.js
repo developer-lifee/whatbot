@@ -2604,99 +2604,30 @@ app.post('/api/admin/master-accounts/update', express.json(), async (req, res) =
 app.post('/api/admin/master-accounts/adjust-slots', express.json(), async (req, res) => {
     try {
         await ensureMasterAccountColumns();
-        const { platform, email, delta, password } = req.body || {};
+        const { platform, email, delta, reason, agentName, agentEmail, password } = req.body || {};
         if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
 
-        const deltaInt = parseInt(delta, 10);
-        if (!platform || !email || !deltaInt || deltaInt < -20 || deltaInt > 20) {
-            return res.status(400).json({ success: false, message: 'Parámetros inválidos (delta entre -20 y +20, distinto de 0)' });
-        }
+        const teamSession = verifyTeamRequest(req);
+        const effectiveAgentName = String(teamSession?.fullname || agentName || 'Admin').trim();
+        const effectiveAgentEmail = String(teamSession?.email || agentEmail || '').trim();
 
-        const { fetchRawData, updateExcelData, getJsDateFromExcel } = require('../apiService');
-        const allRows = await fetchRawData(3, 2000, true);
-        const targetPlatUpper = String(platform).trim().toUpperCase();
-        const targetEmailLower = String(email).trim().toLowerCase();
-
-        const matching = [];
-        allRows.forEach((row, i) => {
-            const rPlat = String(row.Streaming || row.Plataforma || '').trim().toUpperCase();
-            const rEmail = String(row.correo || row.Correo || '').trim().toLowerCase();
-            if (rPlat === targetPlatUpper && rEmail === targetEmailLower) {
-                matching.push({ row, rowNumber: row._rowNumber || (i + 2) });
-            }
+        const { adjustMasterAccountSlots } = require('../apiService');
+        const result = await adjustMasterAccountSlots({
+            pool,
+            platform,
+            email,
+            delta,
+            reason,
+            agentName: effectiveAgentName,
+            agentEmail: effectiveAgentEmail
         });
-
-        let newTotal = matching.length;
-
-        if (deltaInt > 0) {
-            const sample = matching[0]?.row || {};
-            const [dbRows] = await pool.query(
-                'SELECT * FROM stream_accounts WHERE LOWER(account_email) = ? AND LOWER(streaming_platform) = ? LIMIT 1',
-                [targetEmailLower, targetPlatUpper.toLowerCase()]
-            );
-            const dbAcc = dbRows[0] || {};
-            const passVal = String(sample['contraseña'] || sample.contraseña || sample.clave || dbAcc.account_password || '').trim();
-            const vencVal = formatDateIsoSafe(sample.vencimiento || sample.Vencimiento || dbAcc.expiration_date, getJsDateFromExcel);
-            const payVal = String(sample['Metodo de pago'] || sample['metodo de pago'] || dbAcc.payment_method || '').trim();
-
-            const startRow = allRows.length + 2;
-            for (let i = 0; i < deltaInt; i++) {
-                const updates = {
-                    "Streaming": sample.Streaming || platform,
-                    "correo": email.trim(),
-                    "contraseña": passVal,
-                    "Nombre": "",
-                    "whatsapp": "",
-                    "numero": "",
-                    "deben": ""
-                };
-                if (vencVal) updates["vencimiento"] = vencVal;
-                if (payVal) updates["Metodo de pago"] = payVal;
-                await updateExcelData(startRow + i, updates);
-            }
-            newTotal = matching.length + deltaInt;
-        } else {
-            const toRemove = Math.abs(deltaInt);
-            const freeMatches = matching.filter(m => isExcelSlotFree(m.row));
-            if (freeMatches.length < toRemove) {
-                return res.status(400).json({
-                    success: false,
-                    message: `Solo hay ${freeMatches.length} cupo(s) libre(s) para eliminar sin afectar clientes activos.`
-                });
-            }
-            for (let i = 0; i < toRemove; i++) {
-                await updateExcelData(freeMatches[i].rowNumber, {
-                    "Streaming": "",
-                    "correo": "",
-                    "contraseña": "",
-                    "Nombre": "",
-                    "apellido": "",
-                    "whatsapp": "",
-                    "numero": "",
-                    "vencimiento": "",
-                    "deben": "",
-                    "Metodo de pago": "",
-                    "observaciones": ""
-                });
-            }
-            newTotal = matching.length - toRemove;
-        }
-
-        await pool.query(
-            'UPDATE stream_accounts SET max_profiles = ? WHERE LOWER(account_email) = ? AND LOWER(streaming_platform) = ?',
-            [Math.max(0, newTotal), targetEmailLower, targetPlatUpper.toLowerCase()]
-        );
-
-        res.json({
-            success: true,
-            newTotalSlots: newTotal,
-            message: deltaInt > 0
-                ? `Se agregaron ${deltaInt} cupo(s) libre(s). Total actual: ${newTotal}.`
-                : `Se eliminaron ${Math.abs(deltaInt)} cupo(s) vacío(s). Total actual: ${newTotal}.`
-        });
+        res.json(result);
     } catch (e) {
-        console.error('[Master Accounts Adjust Slots Error]:', e);
-        res.status(500).json({ success: false, message: e.message, error: e.message });
+        const status = e.statusCode || 500;
+        if (status >= 500) {
+            console.error('[Master Accounts Adjust Slots Error]:', e);
+        }
+        res.status(status).json({ success: false, message: e.message, error: e.message });
     }
 });
 

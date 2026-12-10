@@ -1194,6 +1194,9 @@ function patchRawDataCacheRow(rowNumber, updates) {
   } else if (rowNumber >= 2 && (rowNumber - 2) < rawDataCache.length && rawDataCache[rowNumber - 2]) {
     rawDataCache[rowNumber - 2] = { ...rawDataCache[rowNumber - 2], ...updates };
     rawDataCacheTime = Date.now();
+  } else {
+    rawDataCache.push({ rowNumber, _rowNumber: rowNumber, ...updates });
+    rawDataCacheTime = Date.now();
   }
 }
 
@@ -1224,6 +1227,8 @@ async function flushExcelCacheFile() {
             parsed[idx] = { ...parsed[idx], ...upd };
           } else if (rowNum >= 2 && (rowNum - 2) < parsed.length) {
             parsed[rowNum - 2] = { ...parsed[rowNum - 2], ...upd };
+          } else {
+            parsed.push({ rowNumber: rowNum, _rowNumber: rowNum, ...upd });
           }
         }
         listToWrite = parsed;
@@ -1600,6 +1605,157 @@ async function getPricingRules() {
     };
 }
 
+/**
+ * Ajusta el número de cupos libres de una cuenta matriz en MariaDB y Excel Online.
+ * Exige motivo obligatorio cuando delta > 0 y registra trazabilidad en system_activity_logs.
+ */
+async function adjustMasterAccountSlots({ pool, platform, email, delta, reason = '', agentName = 'Admin', agentEmail = '' }) {
+  const deltaInt = parseInt(delta, 10);
+  if (!platform || !email || !deltaInt || deltaInt < -20 || deltaInt > 20) {
+    const err = new Error('Parámetros inválidos (delta entre -20 y +20, distinto de 0)');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const cleanReason = String(reason || '').trim();
+  if (deltaInt > 0 && cleanReason.length < 5) {
+    const err = new Error('Debes indicar el motivo obligatorio (¿para qué se agrega este cupo adicional? Mínimo 5 caracteres).');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const allRows = await fetchRawData(3, 2000, true);
+  const targetPlatUpper = String(platform).trim().toUpperCase();
+  const targetEmailLower = String(email).trim().toLowerCase();
+
+  const matching = [];
+  allRows.forEach((row, i) => {
+    const rPlat = String(row.Streaming || row.Plataforma || '').trim().toUpperCase();
+    const rEmail = String(row.correo || row.Correo || '').trim().toLowerCase();
+    if (rPlat === targetPlatUpper && rEmail === targetEmailLower) {
+      matching.push({ row, rowNumber: row._rowNumber || row.rowNumber || (i + 2) });
+    }
+  });
+
+  const isFree = (row) => {
+    const whatsapp = String(row.whatsapp || '').trim();
+    const nombre = String(row.Nombre || row.nombre || '').trim().toLowerCase();
+    const numero = String(row.numero || row.Numero || row.celular || '').replace(/\D/g, '');
+    return !whatsapp && !numero && (!nombre || nombre === 'libre' || nombre === 'disponible');
+  };
+
+  const formatIso = (val) => {
+    if (!val) return '';
+    if (typeof val === 'string' && /^\d{4}-\d{2}-\d{2}/.test(val.trim())) return val.trim().slice(0, 10);
+    const parsed = getJsDateFromExcel(val);
+    return (parsed && !isNaN(parsed.getTime())) ? parsed.toISOString().split('T')[0] : '';
+  };
+
+  let newTotal = matching.length;
+  const createdRowNumbers = [];
+
+  if (deltaInt > 0) {
+    const sample = matching[0]?.row || {};
+    const [dbRows] = await pool.query(
+      'SELECT * FROM stream_accounts WHERE LOWER(account_email) = ? AND LOWER(streaming_platform) = ? LIMIT 1',
+      [targetEmailLower, targetPlatUpper.toLowerCase()]
+    );
+    const dbAcc = dbRows[0] || {};
+    const passVal = String(sample['contraseña'] || sample.contraseña || sample.clave || dbAcc.account_password || '').trim();
+    const vencVal = formatIso(sample.vencimiento || sample.Vencimiento || dbAcc.expiration_date);
+    const payVal = String(sample['Metodo de pago'] || sample['metodo de pago'] || dbAcc.payment_method || '').trim();
+
+    const maxRowNum = allRows.reduce((max, r, idx) => Math.max(max, Number(r._rowNumber || r.rowNumber || (idx + 2))), 1);
+    const startRow = maxRowNum + 1;
+    const todayBogota = new Date(Date.now() - 5 * 3600 * 1000).toISOString().slice(0, 10);
+
+    for (let i = 0; i < deltaInt; i++) {
+      const targetRow = startRow + i;
+      const updates = {
+        "Streaming": sample.Streaming || platform,
+        "correo": email.trim(),
+        "contraseña": passVal,
+        "Nombre": "",
+        "whatsapp": "",
+        "numero": "",
+        "deben": "",
+        "observaciones": `Cupo adicional (${cleanReason}) - ${todayBogota}`
+      };
+      if (vencVal) updates["vencimiento"] = vencVal;
+      if (payVal) updates["Metodo de pago"] = payVal;
+      await updateExcelData(targetRow, updates);
+      createdRowNumbers.push(targetRow);
+    }
+    newTotal = matching.length + deltaInt;
+  } else {
+    const toRemove = Math.abs(deltaInt);
+    const freeMatches = matching.filter(m => isFree(m.row));
+    if (freeMatches.length < toRemove) {
+      const err = new Error(`Solo hay ${freeMatches.length} cupo(s) libre(s) para eliminar sin afectar clientes activos.`);
+      err.statusCode = 400;
+      throw err;
+    }
+    for (let i = 0; i < toRemove; i++) {
+      await updateExcelData(freeMatches[i].rowNumber, {
+        "Streaming": "",
+        "correo": "",
+        "contraseña": "",
+        "Nombre": "",
+        "apellido": "",
+        "whatsapp": "",
+        "numero": "",
+        "vencimiento": "",
+        "deben": "",
+        "Metodo de pago": "",
+        "observaciones": ""
+      });
+    }
+    newTotal = matching.length - toRemove;
+  }
+
+  await pool.query(
+    'UPDATE stream_accounts SET max_profiles = ? WHERE LOWER(account_email) = ? AND LOWER(streaming_platform) = ?',
+    [Math.max(0, newTotal), targetEmailLower, targetPlatUpper.toLowerCase()]
+  );
+
+  try {
+    const cleanAgentName = String(agentName || 'Admin').trim() || 'Admin';
+    const cleanAgentEmail = String(agentEmail || '').trim();
+    const desc = deltaInt > 0
+      ? `Agregó ${deltaInt} cupo(s) adicional(es) a ${targetPlatUpper} (${targetEmailLower}) | Motivo: ${cleanReason} | Filas: ${createdRowNumbers.join(', ')}`
+      : `Eliminó ${Math.abs(deltaInt)} cupo(s) vacío(s) de ${targetPlatUpper} (${targetEmailLower})`;
+    await pool.query(
+      'INSERT INTO system_activity_logs (agent_email, agent_name, action_type, description, metadata) VALUES (?, ?, ?, ?, ?)',
+      [
+        cleanAgentEmail,
+        cleanAgentName,
+        'MASTER_ACCOUNT_ADJUST_SLOTS',
+        desc,
+        JSON.stringify({
+          platform: targetPlatUpper,
+          email: targetEmailLower,
+          delta: deltaInt,
+          reason: cleanReason,
+          createdRowNumbers,
+          newTotalSlots: newTotal
+        })
+      ]
+    );
+  } catch (logErr) {
+    console.warn('[Adjust Slots Audit Log Warning]:', logErr.message);
+  }
+
+  return {
+    success: true,
+    newTotalSlots: newTotal,
+    createdRowNumbers,
+    reason: cleanReason,
+    message: deltaInt > 0
+      ? `Se agregaron ${deltaInt} cupo(s) libre(s) (fila${createdRowNumbers.length > 1 ? 's' : ''} ${createdRowNumbers.join(', ')}). Total actual: ${newTotal}.`
+      : `Se eliminaron ${Math.abs(deltaInt)} cupo(s) vacío(s). Total actual: ${newTotal}.`
+  };
+}
+
 module.exports = {
   fetchRawData,
   fetchCustomersData,
@@ -1615,6 +1771,7 @@ module.exports = {
   syncPendingExcelUpdates,
   createInventorySlot,
   deleteInventorySlot,
+  adjustMasterAccountSlots,
   getSupportKnowledge,
   getTodayInBogota,
   getJsDateFromExcel,

@@ -264,6 +264,14 @@ ACCIONES DISPONIBLES:
       "amount_cop": número opcional en COP para recargar saldo (ej. 30000, 70000),
       "amount_usd": número opcional en USD para recargar saldo (ej. 5, 10),
       "notes": "opcional"
+    }
+
+19. "adjust_master_account_slots": Agregar o quitar cupos libres a una cuenta matriz existente (ej. "agregale un cupo a la cuenta de claude max jordimemesmomazosdick@gmail.com porque se vendió por fuera", "sumale 1 cupo a sheerit08 de netflix para...", "quitale 1 cupo libre a correo@gmail.com"). Úsala cuando pidan crear/agregar/sumar/quitar un cupo adicional en una cuenta matriz existente. IMPORTANTE: si piden agregar cupos (delta > 0) pero NO explicaron el motivo / para qué, deja "reason": "" para que el sistema se lo pregunte obligatoriamente antes de crearlo.
+    params: {
+      "account_query": "correo o parte del correo de la cuenta matriz",
+      "platform": "opcional (CLAUDE MAX, NETFLIX, SPOTIFY, DISNEY, etc.)",
+      "delta": número entero (+1, +2, -1; default 1),
+      "reason": "motivo explícito dado por el asesor sobre para qué se necesita el cupo adicional (vacío si no lo dijo)"
     }`;
 
   const prompt = `${recentHistory ? `Historial reciente:\n${recentHistory}\n\n` : ''}Mensaje actual de ${agentName}: "${query}"\n\nDevuelve únicamente el JSON:`;
@@ -1515,6 +1523,105 @@ async function executeManageClaudeWorkspace(params, ctx) {
   };
 }
 
+async function executeAdjustMasterAccountSlots(params, ctx) {
+  const { agentName, agentEmail } = ctx;
+  const { fetchRawData, adjustMasterAccountSlots } = require('../apiService');
+
+  const accountQuery = String(params.account_query || '').trim().toLowerCase();
+  const platformFilter = String(params.platform || '').trim().toUpperCase();
+  const deltaInt = parseInt(params.delta !== undefined && params.delta !== null ? params.delta : 1, 10) || 1;
+  const reason = String(params.reason || '').trim();
+
+  if (!accountQuery && !platformFilter) {
+    return {
+      executed: false,
+      answer: '⚠️ Indícame a qué **cuenta matriz (correo)** y **plataforma** quieres agregar o quitar cupos, y **para qué** lo necesitas.',
+      buttons: [{ label: '📦 Ir a Agregar Stock', tab: 'inventory' }]
+    };
+  }
+
+  const allRows = await fetchRawData(3, 2000, false);
+  const grouped = new Map();
+
+  for (const row of (allRows || [])) {
+    const rPlat = String(row.Streaming || row.Plataforma || '').trim();
+    const rEmail = String(row.correo || row.Correo || '').trim();
+    if (!rPlat || !rEmail) continue;
+
+    const rPlatUpper = rPlat.toUpperCase();
+    const rEmailLower = rEmail.toLowerCase();
+
+    if (accountQuery && !rEmailLower.includes(accountQuery)) continue;
+    if (platformFilter && !rPlatUpper.includes(platformFilter)) continue;
+
+    const key = `${rPlatUpper}::${rEmailLower}`;
+    if (!grouped.has(key)) {
+      grouped.set(key, { platform: rPlat, email: rEmail, total: 0 });
+    }
+    grouped.get(key).total += 1;
+  }
+
+  const matches = Array.from(grouped.values());
+  if (matches.length === 0) {
+    return {
+      executed: false,
+      answer: `🔍 No encontré ninguna cuenta matriz que coincida con \`${accountQuery || platformFilter}\`. Verifica el correo exacto e inténtalo de nuevo.`,
+      buttons: [{ label: '📦 Ir a Agregar Stock', tab: 'inventory' }]
+    };
+  }
+
+  if (matches.length > 1) {
+    const listText = matches.slice(0, 8)
+      .map(m => `• **${m.platform}** — \`${m.email}\` (${m.total} cupos actuales)`)
+      .join('\n');
+    return {
+      executed: false,
+      answer: `⚠️ Encontré varias cuentas matrices coincidentes. Especifícame la **plataforma** o el **correo exacto** de cuál deseas ajustar:\n\n${listText}`,
+      buttons: [{ label: '📦 Ir a Agregar Stock', tab: 'inventory' }]
+    };
+  }
+
+  const target = matches[0];
+
+  if (deltaInt > 0 && reason.length < 5) {
+    return {
+      executed: false,
+      answer: `🔒 **Motivo obligatorio requerido**\n\nAgregar cupos adicionales a **${target.platform}** (\`${target.email}\`, actualmente ${target.total} cupos) solo se permite en **casos específicos**.\n\n👉 **¿Para qué necesitas este cupo adicional?** (Responde indicando el caso/cliente y lo creo de inmediato).`,
+      buttons: [{ label: '📦 Ir a Agregar Stock', tab: 'inventory' }]
+    };
+  }
+
+  const result = await adjustMasterAccountSlots({
+    pool,
+    platform: target.platform,
+    email: target.email,
+    delta: deltaInt,
+    reason,
+    agentName,
+    agentEmail
+  });
+
+  const rowsNote = Array.isArray(result.createdRowNumbers) && result.createdRowNumbers.length > 0
+    ? `\n• **Fila(s) creada(s) en Excel:** ${result.createdRowNumbers.join(', ')}`
+    : '';
+
+  return {
+    executed: true,
+    action: 'adjust_master_account_slots',
+    answer: `✅ **Cupos actualizados en ${target.platform}**\n\n` +
+      `• **Cuenta:** \`${target.email}\`\n` +
+      `• **Ajuste:** ${deltaInt > 0 ? `+${deltaInt}` : deltaInt} cupo(s)\n` +
+      `• **Total actual de cupos:** ${result.newTotalSlots}` +
+      rowsNote +
+      (reason ? `\n• **Motivo registrado:** ${reason}` : '') +
+      `\n• **Autorizado por:** ${agentName}`,
+    buttons: [
+      { label: '📦 Ver en Agregar Stock', tab: 'inventory' },
+      { label: '🗂️ Ir a Base de Datos', tab: 'db' }
+    ]
+  };
+}
+
 async function tryExecuteAdminAction({ query, history = [], agentName = 'Asesor', agentEmail = '', agentRole = '', waClient = null }) {
   const ctx = { agentName, agentEmail, agentRole, waClient };
 
@@ -1569,6 +1676,8 @@ async function tryExecuteAdminAction({ query, history = [], agentName = 'Asesor'
         return await executeCreateAndDeliverSale(params, ctx);
       case 'manage_claude_workspace':
         return await executeManageClaudeWorkspace(params, ctx);
+      case 'adjust_master_account_slots':
+        return await executeAdjustMasterAccountSlots(params, ctx);
       default:
         return null;
     }
