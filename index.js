@@ -2503,8 +2503,21 @@ app.get('/api/admin/tickets', async (req, res) => {
                         // Si ya está en 'resolved' o marcado como resuelto permanentemente, NUNCA reabrirlo durante un poll de GET /api/admin/tickets
                         // (solo un mensaje entrante real del cliente en el handler 'message' puede reabrir un ticket cerrado).
                         const isResolved = curStateStr === 'resolved' || isTicketPermanentlyResolved(curState);
+                        let isAwaitingChurnReason = curStateStr === 'awaiting_churn_reason';
+                        if (!isAwaitingChurnReason && typeof userStates.entries === 'function') {
+                            for (const [, val] of userStates.entries()) {
+                                if (val && typeof val === 'object' && val.state === 'awaiting_churn_reason') {
+                                    const vPhone = String(val.realPhone || '').replace(/\D/g, '').slice(-10);
+                                    const sameRow = val.rowNumber && (val.rowNumber === row._rowNumber || val.rowNumber === row.rowNumber);
+                                    if (sameRow || (vPhone && vPhone === last10) || (curState && curState.chatJid && val.chatJid === curState.chatJid)) {
+                                        isAwaitingChurnReason = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
 
-                        if (!isResolved) {
+                        if (!isResolved && !isAwaitingChurnReason) {
                             const serviceName = row.Streaming || row.streaming || 'Servicio';
                             const clientName = row.Nombre || row.nombre || 'Cliente';
                             const st = (typeof curState === 'object' ? curState : {}) || {};
@@ -2517,7 +2530,7 @@ app.get('/api/admin/tickets', async (req, res) => {
                                 category: 'Corte / Churn',
                                 nombre: (st.nombre && st.nombre !== 'Cliente') ? st.nombre : clientName,
                                 advisorReason: isExplicitCut 
-                                    ? `Corte de Servicio: ${updatedPlatforms.join(', ')} (Nota: ${row.observaciones || row.Observaciones || 'cortar'})`
+                                    ? `${String(row.observaciones || row.Observaciones || '').toLowerCase().includes('no renueva') ? 'No renovación voluntaria' : 'Corte de Servicio'}: ${updatedPlatforms.join(', ')} (Nota: ${row.observaciones || row.Observaciones || 'cortar'})`
                                     : `Corte de Servicio: ${updatedPlatforms.join(', ')} (Mora >= 3 días)`,
                                 churnPlatforms: updatedPlatforms,
                                 clientWaitingSince: st.clientWaitingSince || Date.now()
@@ -12364,10 +12377,10 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
                         nombre: foundName,
                         rowNumber: rowNumberToCancel
                     });
-                    // Guardado inmediato preventivo ("cortar") en caso de que el cliente no responda a la pregunta.
+                    // Guardado inmediato preventivo ("no renueva - cortar") en caso de que el cliente no responda a la pregunta.
                     const { updateExcelData } = require('./apiService');
                     const dateStr = new Date().toLocaleDateString('es-CO');
-                    updateExcelData(rowNumberToCancel, { "observaciones": `cortar (bot ${dateStr})` }).catch(e => console.error("[Churn] Error guardado preventivo:", e.message));
+                    updateExcelData(rowNumberToCancel, { "observaciones": `no renueva - cortar (bot ${dateStr})` }).catch(e => console.error("[Churn] Error guardado preventivo:", e.message));
 
                 } else {
                     await message.reply("🤖 Entiendo. ¡Aquí tienes tu casa para cuando decidas volver! 👋");
