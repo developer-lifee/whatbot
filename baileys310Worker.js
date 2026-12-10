@@ -231,7 +231,7 @@ async function handleIncomingBaileysMessage(msg) {
             mediaKind === 'audio'
               ? (msg.message?.audioMessage?.mimetype || 'audio/ogg')
               : (msg.message?.imageMessage?.mimetype || 'image/jpeg');
-          mediaData = { data: buf.toString('base64'), mimetype: mime };
+          mediaData = { data: buf.toString('base64'), mimeType: mime, mimetype: mime };
         }
       } catch (dlErr) {
         console.warn('[Baileys-310] No se pudo descargar media:', dlErr.message);
