@@ -119,11 +119,7 @@ async function processPendingChats(client, userStates, processIncomingMessage, i
             // Criterio estricto: Solo mensajes no leídos (> 0)
             if (!chat.unreadCount || chat.unreadCount <= 0) return false;
 
-            // NUNCA procesar si el chat está en atención humana o silenciado
-            const state = userStates.get(chatId);
-            const stateStr = typeof state === 'object' ? state.state : state;
-            if (stateStr === 'waiting_human') return false;
-
+            // Permitir que chats en waiting_human con mensajes no leídos pasen a evaluación de bypass de códigos
             return true;
         });
 
@@ -133,18 +129,14 @@ async function processPendingChats(client, userStates, processIncomingMessage, i
             try {
                 const { safeFetchMessages } = require('./salesService');
                 const unreadCount = chat.unreadCount || 0;
-                const fetchLimit = Math.max(unreadCount, 5);
+                const fetchLimit = Math.max(unreadCount, 10);
                 const messages = await safeFetchMessages(chat, fetchLimit);
 
                 if (messages.length > 0) {
                     const chatId = chat.id._serialized;
                     const currentState = userStates.get(chatId);
-                    const isSilenced = currentState && typeof currentState === 'object' && currentState.state === 'waiting_human';
-
-                    if (isSilenced) {
-                        console.log(`[BATCH] ⏩ Omitiendo ${chatId}: chat silenciado en waiting_human.`);
-                        continue;
-                    }
+                    const currentStateStr = typeof currentState === 'object' ? currentState.state : currentState;
+                    const isSilenced = currentStateStr === 'waiting_human';
 
                     // Verificar si el ÚLTIMO mensaje fue enviado por nosotros (asesor humano). Si es así, ya fue atendido.
                     const lastMsg = messages[messages.length - 1];
@@ -154,20 +146,40 @@ async function processPendingChats(client, userStates, processIncomingMessage, i
                         continue;
                     }
 
-                    // Buscar mensajes no leídos del cliente
-                    const customerMessages = messages.filter(m => {
-                        if (!m) return false;
-                        const isFromMe = m.fromMe || (m.id && m.id.fromMe);
-                        return !isFromMe;
-                    });
+                    // Recopilar todos los mensajes consecutivos del cliente posteriores al último mensaje saliente (fromMe)
+                    let lastFromMeIdx = -1;
+                    for (let i = messages.length - 1; i >= 0; i--) {
+                        const m = messages[i];
+                        if (m && (m.fromMe || (m.id && m.id.fromMe))) {
+                            lastFromMeIdx = i;
+                            break;
+                        }
+                    }
+                    const filteredMessages = messages.slice(lastFromMeIdx + 1).filter(Boolean);
 
-                    if (customerMessages.length > 0) {
-                        const countToTake = Math.min(unreadCount, customerMessages.length);
-                        const filteredMessages = customerMessages.slice(-countToTake);
+                    if (isSilenced) {
+                        const wantsCodeKeywords = [
+                            'código', 'codigo', 'actualizar hogar', 'mi codigo', 'mi código',
+                            'enviar código', 'enviar codigo', 'el código', 'el codigo',
+                            'pide codigo', 'pide código', 'authenticator', 'token', 'verificacion', 'verificación',
+                            'claude', 'claucode', 'claudecode', 'magic link', 'enlace temporal', 'enlace de hogar', 'hogar'
+                        ];
+                        const combinedText = filteredMessages.map(m => (m.body || '').trim().toLowerCase()).join(' ');
+                        const isNegatedCodeMsg = /\b(no\s+(envi[eé]|ped[ií]|solicit[eé]|quiero|necesito|mande|mand[eé]|estoy\s+pidiendo|me\s+pide)\s+(el\s+|un\s+|ning[uú]n\s+)?c[oó]digo|c[oó]digo\s+de\s+error|error[\s-]*code|error\s+\d+)\b/i.test(combinedText);
+                        const isCodeRequestInWaiting = !isNegatedCodeMsg && ((wantsCodeKeywords.some(kw => combinedText.includes(kw)) && !combinedText.includes('qr') && !combinedText.includes('barras') && !combinedText.includes('pago')) || combinedText.trim() === '?');
 
+                        if (!isCodeRequestInWaiting) {
+                            console.log(`[BATCH] ⏩ Omitiendo ${chatId}: chat silenciado en waiting_human.`);
+                            continue;
+                        }
+                        console.log(`[BATCH] 🔑 Solicitud de código detectada en chat silenciado ${chatId}. Permitiendo procesamiento automático.`);
+                    }
+
+                    if (filteredMessages.length > 0) {
                         console.log(`[BATCH] 🚀 Procesando ${filteredMessages.length} mensaje(s) del cliente para ${chatId}`);
                         await processIncomingMessage(filteredMessages);
                         await chat.sendSeen().catch(() => {});
+                        count++;
                     } else {
                         console.log(`[BATCH] ⏩ Omitiendo ${chatId}: no se encontraron mensajes no leídos del cliente.`);
                     }

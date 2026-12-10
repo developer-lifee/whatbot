@@ -5988,7 +5988,7 @@ client.on('ready', () => {
         try {
             const { processPendingChats } = require('./adminService');
             const count = await processPendingChats(client, userStates, processIncomingMessage, true);
-            console.log(`✅ Escaneo inicial completado. Se procesaron/ignoraron ${count} chats pendientes adecuadamente.`);
+            console.log(`✅ Escaneo inicial completado. Se procesaron ${count} chats pendientes (sendSeen aplicado solo tras procesar el lote completo sin errores).`);
         } catch (err) {
             console.error('Error en escaneo inicial de chats pendientes:', err);
             const uptimeSeconds = Math.floor(Date.now() / 1000) - BOT_START_TIME;
@@ -8482,7 +8482,7 @@ REGLAS:
             'código', 'codigo', 'actualizar hogar', 'mi codigo', 'mi código',
             'enviar código', 'enviar codigo', 'el código', 'el codigo',
             'pide codigo', 'pide código', 'authenticator', 'token', 'verificacion', 'verificación',
-            'claude', 'magic link', 'enlace temporal', 'enlace de hogar', 'hogar'
+            'claude', 'claucode', 'claudecode', 'magic link', 'enlace temporal', 'enlace de hogar', 'hogar'
         ];
         const isNegatedCodeMsg = /\b(no\s+(envi[eé]|ped[ií]|solicit[eé]|quiero|necesito|mande|mand[eé]|estoy\s+pidiendo|me\s+pide)\s+(el\s+|un\s+|ning[uú]n\s+)?c[oó]digo|c[oó]digo\s+de\s+error|error[\s-]*code|error\s+\d+)\b/i.test(cleanInput);
         const isCodeRequestInWaiting = !isNegatedCodeMsg && ((wantsCodeKeywords.some(kw => cleanInput.includes(kw)) && !cleanInput.includes('qr') && !cleanInput.includes('barras') && !cleanInput.includes('pago')) || cleanInput === '?');
