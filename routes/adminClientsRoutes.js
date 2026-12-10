@@ -1987,7 +1987,7 @@ app.post('/api/admin/client/cut-services-batch', express.json(), async (req, res
 
 app.post('/api/admin/actions/send-info', async (req, res) => {
     try {
-        const { phone, type, password, message: customMessage, platform } = req.body;
+        const { phone, type, password, message: customMessage, platform, rowNumber, rowNumbers } = req.body;
         if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
 
         const cleanPhone = phone ? phone.toString().replace(/\D/g, '') : '';
@@ -2023,23 +2023,38 @@ app.post('/api/admin/actions/send-info', async (req, res) => {
             let accounts = await getAccountsByPhone(cleanPhone);
             if (!accounts || accounts.length === 0) return res.status(404).json({ success: false, message: 'Client not found', error: 'Client not found' });
 
-            if (platform && platform.toString().trim() !== "") {
-                const targetPlat = platform.toString().toLowerCase().trim().replace(/\s+/g, ' ');
+            const requestedRows = Array.isArray(rowNumbers)
+                ? rowNumbers.map(n => parseInt(n, 10)).filter(n => !isNaN(n))
+                : (rowNumber !== undefined && rowNumber !== null && rowNumber !== '' && !isNaN(parseInt(rowNumber, 10))
+                    ? [parseInt(rowNumber, 10)]
+                    : []);
+
+            if (requestedRows.length > 0) {
+                const rowFiltered = accounts.filter(acc => requestedRows.includes(parseInt(acc._rowNumber || acc.rowNumber, 10)));
+                if (rowFiltered.length === 0) {
+                    return res.status(404).json({ success: false, message: 'No matching account row found for client', error: 'No matching account row found for client' });
+                }
+                accounts = rowFiltered;
+            } else if (platform && platform.toString().trim() !== "") {
+                const targetPlats = platform.toString().split(',').map(p => p.toLowerCase().trim().replace(/\s+/g, ' ')).filter(Boolean);
                 const exactAccounts = accounts.filter(acc => {
                     const streaming = (acc.Streaming || acc.Plataforma || '').toString().toLowerCase().trim().replace(/\s+/g, ' ');
-                    return streaming === targetPlat;
+                    return targetPlats.includes(streaming);
                 });
                 if (exactAccounts.length > 0) {
                     accounts = exactAccounts;
                 } else {
                     const filteredAccounts = accounts.filter(acc => {
                         const streaming = (acc.Streaming || acc.Plataforma || '').toString().toLowerCase().trim().replace(/\s+/g, ' ');
-                        if (!targetPlat.includes('extra') && streaming.includes('extra')) return false;
-                        return streaming.includes(targetPlat) || targetPlat.includes(streaming);
+                        return targetPlats.some(tp => {
+                            if (!tp.includes('extra') && streaming.includes('extra')) return false;
+                            return streaming.includes(tp) || tp.includes(streaming);
+                        });
                     });
-                    if (filteredAccounts.length > 0) {
-                        accounts = filteredAccounts;
+                    if (filteredAccounts.length === 0) {
+                        return res.status(404).json({ success: false, message: `No matching platform (${platform}) found for client`, error: 'Platform not found for client' });
                     }
+                    accounts = filteredAccounts;
                 }
             }
 
@@ -2056,14 +2071,16 @@ app.post('/api/admin/actions/send-info', async (req, res) => {
                     const email = (clientData.correo && clientData.correo.length > 3) ? clientData.correo : (customerMail || clientData.correo || 'N/A');
                     const accessUrl = extractIptvAccessUrl(clientData, streaming);
 
+                    const isSpotifyPersonal = streamingLower.includes('spotify') && (Boolean(customerMail) || !pass || streamingLower.includes('personal') || streamingLower.includes('individual') || streamingLower.includes('familiar'));
                     const isFamilyOrInvitation = streamingLower.includes('youtube') ||
                         streamingLower.includes('apple') ||
-                        streamingLower.includes('spotify familiar') ||
-                        streamingLower.includes('extra');
+                        streamingLower.includes('extra') ||
+                        isSpotifyPersonal;
 
                     message += `🍿 *Servicio:* ${streaming.toUpperCase()}\n`;
-                    if (isFamilyOrInvitation && (customerMail || !pass)) {
-                        message += `📧 *Correo registrado:* ${customerMail || email}\n` +
+                    if (isFamilyOrInvitation && (customerMail || !pass || isSpotifyPersonal)) {
+                        const safePersonalEmail = customerMail || (!pass ? email : 'Cuenta personal del cliente');
+                        message += `📧 *Correo registrado:* ${safePersonalEmail}\n` +
                             `📌 *Estado:* Acceso por invitación / perfil propio\n`;
                     } else {
                         message += `📧 *Usuario:* ${email}\n`;
