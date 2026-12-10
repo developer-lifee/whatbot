@@ -1,5 +1,7 @@
 const express = require('express');
 const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
 const { pool } = require('../database');
 const { hashPassword, verifyAgentPassword, signSessionToken, verifySessionToken } = require('../authService');
 const { transcribeAudioWithGemini } = require('../aiService');
@@ -92,6 +94,286 @@ function signClaudeSessionToken(payload) {
   const encoded = Buffer.from(JSON.stringify(data), 'utf8').toString('base64url');
   const sig = crypto.createHmac('sha256', CLAUDE_SESSION_SECRET).update(encoded).digest('base64url');
   return `${encoded}.${sig}`;
+}
+
+const GENERATED_DOCS_DIR = path.join(__dirname, '..', 'claude_generated_docs');
+try {
+  fs.mkdirSync(GENERATED_DOCS_DIR, { recursive: true });
+} catch (_) {}
+
+function signGeneratedDocToken(docId, userId) {
+  const payload = Buffer.from(JSON.stringify({ docId, userId, iat: Date.now() }), 'utf8').toString('base64url');
+  const sig = crypto.createHmac('sha256', CLAUDE_SESSION_SECRET).update(payload).digest('base64url');
+  return `${payload}.${sig}`;
+}
+
+function verifyGeneratedDocToken(docId, token) {
+  const parts = String(token || '').split('.');
+  if (parts.length !== 2) return null;
+  const [encoded, sig] = parts;
+  const expected = crypto.createHmac('sha256', CLAUDE_SESSION_SECRET).update(encoded).digest('base64url');
+  if (!sig || sig.length !== expected.length) return null;
+  if (!crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected))) return null;
+  try {
+    const data = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8'));
+    if (data.docId !== docId) return null;
+    return data;
+  } catch {
+    return null;
+  }
+}
+
+const DOCUMENT_ANTHROPIC_TOOLS = [
+  {
+    name: 'create_document',
+    description:
+      'Genera un documento real descargable en el servidor (.docx Word, .xlsx Excel, .csv, .md, .txt o .html) a partir de contenido estructurado y devuelve un enlace directo de descarga para el usuario.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        filename: {
+          type: 'string',
+          description: 'Nombre del archivo con su extensión, ej: informe_ventas.docx o presupuesto.xlsx'
+        },
+        format: {
+          type: 'string',
+          enum: ['docx', 'xlsx', 'csv', 'md', 'txt', 'html'],
+          description: 'Formato de salida del documento.'
+        },
+        title: {
+          type: 'string',
+          description: 'Título principal opcional del documento.'
+        },
+        content: {
+          type: 'string',
+          description:
+            'Contenido completo. Para docx/md/txt/html usar Markdown limpio (títulos #, ##, ###, listas - o 1., **negritas**, *cursivas* y tablas | a | b |). Para xlsx/csv enviar JSON {"sheets":[{"name":"Hoja1","rows":[["Col1","Col2"],["val1","val2"]]}]} o tabla Markdown o CSV.'
+        }
+      },
+      required: ['filename', 'format', 'content']
+    }
+  }
+];
+
+function parseMarkdownInlineRuns(text, TextRun) {
+  const runs = [];
+  const raw = String(text || '');
+  const regex = /(\*\*[^*]+\*\*|\*[^*]+\*)/g;
+  let lastIdx = 0;
+  let m;
+  while ((m = regex.exec(raw)) !== null) {
+    if (m.index > lastIdx) {
+      runs.push(new TextRun(raw.slice(lastIdx, m.index)));
+    }
+    const tok = m[0];
+    if (tok.startsWith('**') && tok.endsWith('**')) {
+      runs.push(new TextRun({ text: tok.slice(2, -2), bold: true }));
+    } else if (tok.startsWith('*') && tok.endsWith('*')) {
+      runs.push(new TextRun({ text: tok.slice(1, -1), italics: true }));
+    }
+    lastIdx = regex.lastIndex;
+  }
+  if (lastIdx < raw.length) {
+    runs.push(new TextRun(raw.slice(lastIdx)));
+  }
+  return runs.length > 0 ? runs : [new TextRun('')];
+}
+
+async function generateWorkspaceDocument({ userId, filename, format, title = '', content = '' }) {
+  const safeFormat = ['docx', 'xlsx', 'csv', 'md', 'txt', 'html'].includes(String(format || '').toLowerCase())
+    ? String(format).toLowerCase()
+    : 'docx';
+  let cleanFilename = String(filename || `documento.${safeFormat}`)
+    .replace(/[^a-zA-Z0-9._-]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 120);
+  if (!cleanFilename) cleanFilename = `documento.${safeFormat}`;
+  if (!cleanFilename.toLowerCase().endsWith(`.${safeFormat}`)) {
+    cleanFilename = `${cleanFilename}.${safeFormat}`;
+  }
+
+  let fileBuffer;
+  let mimeType;
+
+  if (safeFormat === 'docx') {
+    const { Document, Packer, Paragraph, TextRun, HeadingLevel, Table, TableRow, TableCell, WidthType, ShadingType } = require('docx');
+    const children = [];
+    const cleanTitle = String(title || '').trim();
+    const lines = String(content || '').replace(/\r\n/g, '\n').split('\n');
+    const firstNonEmpty = lines.find((l) => l.trim().length > 0) || '';
+    if (cleanTitle && !firstNonEmpty.trim().startsWith('# ')) {
+      children.push(
+        new Paragraph({
+          heading: HeadingLevel.TITLE,
+          spacing: { after: 220 },
+          children: [new TextRun({ text: cleanTitle, bold: true })]
+        })
+      );
+    }
+
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      const trimmed = line.trim();
+      if (!trimmed) {
+        children.push(new Paragraph({ text: '', spacing: { after: 80 } }));
+        continue;
+      }
+      if (/^[-*_]{3,}$/.test(trimmed)) continue;
+
+      // Tabla Markdown
+      if (
+        trimmed.startsWith('|') &&
+        trimmed.endsWith('|') &&
+        i + 1 < lines.length &&
+        /^\|[\s:|-]+\|$/.test(lines[i + 1].trim())
+      ) {
+        const parseRow = (r) => r.trim().slice(1, -1).split('|').map((c) => c.trim());
+        const headers = parseRow(lines[i]);
+        i += 2;
+        const bodyRows = [];
+        while (i < lines.length && lines[i].trim().startsWith('|') && lines[i].trim().endsWith('|')) {
+          bodyRows.push(parseRow(lines[i]));
+          i++;
+        }
+        i -= 1;
+
+        const allTableRows = [
+          new TableRow({
+            tableHeader: true,
+            children: headers.map(
+              (h) =>
+                new TableCell({
+                  shading: { type: ShadingType.SOLID, color: 'EAE6DF', fill: 'EAE6DF' },
+                  children: [new Paragraph({ children: [new TextRun({ text: h, bold: true })] })]
+                })
+            )
+          }),
+          ...bodyRows.map(
+            (r) =>
+              new TableRow({
+                children: headers.map(
+                  (_, cIdx) =>
+                    new TableCell({
+                      children: [new Paragraph({ children: parseMarkdownInlineRuns(r[cIdx] ?? '', TextRun) })]
+                    })
+                )
+              })
+          )
+        ];
+        children.push(
+          new Table({
+            width: { size: 100, type: WidthType.PERCENTAGE },
+            rows: allTableRows
+          })
+        );
+        children.push(new Paragraph({ text: '', spacing: { after: 120 } }));
+        continue;
+      }
+
+      if (trimmed.startsWith('### ')) {
+        children.push(new Paragraph({ heading: HeadingLevel.HEADING_3, spacing: { before: 160, after: 80 }, children: parseMarkdownInlineRuns(trimmed.slice(4), TextRun) }));
+      } else if (trimmed.startsWith('## ')) {
+        children.push(new Paragraph({ heading: HeadingLevel.HEADING_2, spacing: { before: 200, after: 100 }, children: parseMarkdownInlineRuns(trimmed.slice(3), TextRun) }));
+      } else if (trimmed.startsWith('# ')) {
+        children.push(new Paragraph({ heading: HeadingLevel.HEADING_1, spacing: { before: 240, after: 140 }, children: parseMarkdownInlineRuns(trimmed.slice(2), TextRun) }));
+      } else if (/^[-*•]\s+/.test(trimmed)) {
+        children.push(
+          new Paragraph({
+            bullet: { level: 0 },
+            spacing: { after: 60 },
+            children: parseMarkdownInlineRuns(trimmed.replace(/^[-*•]\s+/, ''), TextRun)
+          })
+        );
+      } else if (/^\d+\.\s+/.test(trimmed)) {
+        children.push(
+          new Paragraph({
+            indent: { left: 360 },
+            spacing: { after: 60 },
+            children: parseMarkdownInlineRuns(trimmed, TextRun)
+          })
+        );
+      } else {
+        children.push(
+          new Paragraph({
+            spacing: { after: 100 },
+            children: parseMarkdownInlineRuns(line, TextRun)
+          })
+        );
+      }
+    }
+
+    const doc = new Document({
+      sections: [{ properties: {}, children: children.length > 0 ? children : [new Paragraph('')] }]
+    });
+    fileBuffer = await Packer.toBuffer(doc);
+    mimeType = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+  } else if (safeFormat === 'xlsx') {
+    const XLSX = require('xlsx');
+    const wb = XLSX.utils.book_new();
+    let addedSheet = false;
+    const rawContent = String(content || '').trim();
+    if (rawContent.startsWith('{')) {
+      try {
+        const parsed = JSON.parse(rawContent);
+        if (Array.isArray(parsed.sheets) && parsed.sheets.length > 0) {
+          for (const sh of parsed.sheets.slice(0, 12)) {
+            const sName = String(sh.name || 'Hoja1').replace(/[\\/?*[\]:]/g, '').slice(0, 31) || 'Hoja1';
+            const rows = Array.isArray(sh.rows) ? sh.rows : [];
+            XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(rows), sName);
+            addedSheet = true;
+          }
+        }
+      } catch (_) {}
+    }
+    if (!addedSheet) {
+      const lines = rawContent.split(/\r?\n/).filter((l) => l.trim() && !/^\|[\s:|-]+\|$/.test(l.trim()));
+      const aoa = lines.map((l) => {
+        const tr = l.trim();
+        if (tr.startsWith('|') && tr.endsWith('|')) {
+          return tr.slice(1, -1).split('|').map((c) => c.trim());
+        }
+        return tr.split(/[,;\t]/).map((c) => c.trim());
+      });
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(aoa.length > 0 ? aoa : [['']]), 'Datos');
+    }
+    fileBuffer = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
+    mimeType = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+  } else {
+    fileBuffer = Buffer.from(String(content || ''), 'utf8');
+    const textMimes = {
+      csv: 'text/csv; charset=utf-8',
+      md: 'text/markdown; charset=utf-8',
+      txt: 'text/plain; charset=utf-8',
+      html: 'text/html; charset=utf-8'
+    };
+    mimeType = textMimes[safeFormat] || 'application/octet-stream';
+  }
+
+  const docId = `doc_${Date.now().toString(36)}_${crypto.randomBytes(5).toString('hex')}`;
+  const storedPath = path.join(GENERATED_DOCS_DIR, `${docId}_${cleanFilename}`);
+  const metaPath = path.join(GENERATED_DOCS_DIR, `${docId}.meta.json`);
+  await fs.promises.writeFile(storedPath, fileBuffer);
+  await fs.promises.writeFile(
+    metaPath,
+    JSON.stringify({
+      id: docId,
+      userId,
+      filename: cleanFilename,
+      mimeType,
+      size: fileBuffer.length,
+      storedPath,
+      createdAt: new Date().toISOString()
+    }),
+    'utf8'
+  );
+
+  const token = signGeneratedDocToken(docId, userId);
+  return {
+    docId,
+    filename: cleanFilename,
+    size: fileBuffer.length,
+    downloadUrl: `/api/claude-workspace/files/${docId}?t=${encodeURIComponent(token)}`
+  };
 }
 const AVG_TURN_INPUT_TOKENS = 2000;
 const AVG_TURN_OUTPUT_TOKENS = 600;
@@ -861,7 +1143,8 @@ function buildClaudeSystemPrompt({
     `Fecha actual (Colombia): ${todayBogota}.`,
     'Tienes acceso nativo a internet en tiempo real mediante `web_search` (búsqueda web actualizada) y `web_fetch` (leer el contenido de cualquier URL pública o documentación), incluso cuando el usuario escribe desde el celular sin PC conectado. Úsalos siempre que necesites información actualizada, precios, noticias o revisar enlaces que comparta el usuario.',
     'Responde siempre en el idioma en el que te escriba el usuario (por defecto español claro y natural).',
-    'Cuando entregues código fuente completo o componentes HTML/SVG, colócalos dentro de bloques Markdown con su lenguaje explícito (```html, ```svg, ```tsx, ```python, etc.) para que el usuario pueda previsualizarlos en Artifacts. Para texto normal, listas o tablas, respóndelos directamente en Markdown (usa tablas Markdown estándar con | y ---; NO encierres texto normal ni tablas dentro de bloques ```text o ```plaintext).'
+    'Cuando entregues código fuente completo o componentes HTML/SVG, colócalos dentro de bloques Markdown con su lenguaje explícito (```html, ```svg, ```tsx, ```python, etc.) para que el usuario pueda previsualizarlos en Artifacts. Para texto normal, listas o tablas, respóndelos directamente en Markdown (usa tablas Markdown estándar con | y ---; NO encierres texto normal ni tablas dentro de bloques ```text o ```plaintext).',
+    'Cuando el usuario te pida generar, crear, redactar o exportar un documento descargable (Word .docx, Excel .xlsx, CSV, HTML, Markdown o TXT), llama SIEMPRE a la herramienta `create_document` para construir el archivo real e incluye en tu respuesta final el enlace Markdown exacto de descarga que te devuelva la herramienta (ej. [📥 Descargar documento.docx](/api/claude-workspace/files/...)).'
   ];
 
   if (verbosity === 'concise') {
@@ -943,15 +1226,78 @@ async function buildAnthropicContentParts(text, attachments = []) {
         console.warn('[Claude Workspace Audio Attachment] Error transcribiendo:', audioErr?.message || audioErr);
         textExtras.push(`[Audio adjunto ${name}: error temporal al transcribir (${audioErr?.message || 'sin detalle'})]`);
       }
-    } else if (mimeType === 'application/pdf') {
-      blocks.push({
-        type: 'document',
-        source: {
-          type: 'base64',
-          media_type: 'application/pdf',
-          data: base64Data
+    } else if (mimeType === 'application/pdf' || /\.pdf$/i.test(name)) {
+      const pdfBuf = Buffer.from(base64Data, 'base64');
+      if (pdfBuf.length <= 5 * 1024 * 1024) {
+        blocks.push({
+          type: 'document',
+          source: {
+            type: 'base64',
+            media_type: 'application/pdf',
+            data: base64Data
+          }
+        });
+      } else {
+        const sizeMb = (pdfBuf.length / (1024 * 1024)).toFixed(1);
+        try {
+          const { PDFParse } = require('pdf-parse');
+          const parser = new PDFParse({ data: pdfBuf });
+          const parsed = await parser.getText();
+          await parser.destroy().catch(() => {});
+          const extracted = String(parsed?.text || '').trim();
+          const pages = parsed?.total || (Array.isArray(parsed?.pages) ? parsed.pages.length : '?');
+          if (extracted) {
+            textExtras.push(
+              `--- PDF adjunto (${name}, ${pages} páginas, ${sizeMb} MB, texto extraído) ---\n${extracted.slice(0, 120000)}\n--- Fin de ${name} ---`
+            );
+          } else {
+            textExtras.push(
+              `[PDF adjunto ${name} (${sizeMb} MB): no contiene texto seleccionable (posiblemente escaneado como imágenes). Indica al usuario que puede enviar capturas de pantalla de las páginas clave si lo necesita.]`
+            );
+          }
+        } catch (pdfErr) {
+          console.warn('[Claude Workspace PDF Extract] Error:', pdfErr?.message || pdfErr);
+          textExtras.push(`[PDF adjunto ${name} (${sizeMb} MB): error extrayendo texto (${pdfErr?.message || 'sin detalle'})]`);
         }
-      });
+      }
+    } else if (mimeType.includes('wordprocessingml') || /\.docx$/i.test(name)) {
+      try {
+        const mammoth = require('mammoth');
+        const docBuf = Buffer.from(base64Data, 'base64');
+        const extractedRes = await mammoth.extractRawText({ buffer: docBuf });
+        const extracted = String(extractedRes?.value || '').trim();
+        if (extracted) {
+          textExtras.push(`--- Documento Word adjunto: ${name} ---\n${extracted.slice(0, 120000)}\n--- Fin de ${name} ---`);
+        } else {
+          textExtras.push(`[Documento Word ${name}: está vacío o solo contiene imágenes sin texto]`);
+        }
+      } catch (docErr) {
+        console.warn('[Claude Workspace DOCX Extract] Error:', docErr?.message || docErr);
+        textExtras.push(`[Documento Word ${name}: error leyendo .docx (${docErr?.message || 'sin detalle'})]`);
+      }
+    } else if (
+      mimeType.includes('spreadsheetml') ||
+      mimeType.includes('ms-excel') ||
+      /\.(xlsx|xls)$/i.test(name)
+    ) {
+      try {
+        const XLSX = require('xlsx');
+        const wbBuf = Buffer.from(base64Data, 'base64');
+        const wb = XLSX.read(wbBuf, { type: 'buffer' });
+        const sheetTexts = (wb.SheetNames || []).slice(0, 12).map((sName) => {
+          const csv = XLSX.utils.sheet_to_csv(wb.Sheets[sName] || {});
+          return `### Hoja: ${sName}\n${csv}`;
+        });
+        const combined = sheetTexts.join('\n\n').trim();
+        textExtras.push(
+          combined
+            ? `--- Hoja de cálculo adjunta: ${name} ---\n${combined.slice(0, 120000)}\n--- Fin de ${name} ---`
+            : `[Hoja de cálculo ${name}: sin datos visibles]`
+        );
+      } catch (xlsErr) {
+        console.warn('[Claude Workspace XLSX Extract] Error:', xlsErr?.message || xlsErr);
+        textExtras.push(`[Hoja de cálculo ${name}: error leyendo archivo (${xlsErr?.message || 'sin detalle'})]`);
+      }
     } else if (
       mimeType.startsWith('text/') ||
       mimeType.includes('json') ||
@@ -2087,7 +2433,7 @@ function registerClaudeWorkspaceRoutes(app) {
   });
 
   // --- Chat Streaming SSE con Anthropic ---
-  app.post('/api/claude-workspace/chat', express.json({ limit: '20mb' }), requireClaudeUser, async (req, res) => {
+  app.post('/api/claude-workspace/chat', express.json({ limit: '50mb' }), requireClaudeUser, async (req, res) => {
     let sseStarted = false;
     const sendSse = (obj) => {
       if (!res.writableEnded) {
@@ -2383,6 +2729,7 @@ function registerClaudeWorkspaceRoutes(app) {
       const webToolsActive = req.body?.enableWeb !== false;
       const combinedTools = [
         ...MEMORY_ANTHROPIC_TOOLS,
+        ...DOCUMENT_ANTHROPIC_TOOLS,
         ...(webToolsActive ? WEB_SERVER_TOOLS : []),
         ...(browserToolsActive ? BROWSER_EXTENSION_ANTHROPIC_TOOLS : []),
         ...(pcToolsActive ? PC_BRIDGE_ANTHROPIC_TOOLS : []),
@@ -2793,6 +3140,25 @@ function registerClaudeWorkspaceRoutes(app) {
             } catch (memErr) {
               toolRes = { ok: false, error: memErr.message || 'No se pudo eliminar la memoria.' };
             }
+          } else if (tu.name === 'create_document') {
+            try {
+              const generated = await generateWorkspaceDocument({
+                userId: user.id,
+                filename: tu.input?.filename,
+                format: tu.input?.format,
+                title: tu.input?.title,
+                content: tu.input?.content
+              });
+              toolRes = {
+                ok: true,
+                output:
+                  `Documento "${generated.filename}" (${Math.max(1, Math.round(generated.size / 1024))} KB) generado correctamente.\n` +
+                  `Incluye en tu respuesta final exactamente este enlace Markdown para que el usuario lo descargue:\n` +
+                  `[📥 Descargar ${generated.filename}](${generated.downloadUrl})`
+              };
+            } catch (genErr) {
+              toolRes = { ok: false, error: genErr.message || 'No se pudo generar el documento.' };
+            }
           } else if (mcpEntry) {
             toolRes = await callUserMcpTool(mcpEntry, tu.input || {});
           } else if (String(tu.name || '').startsWith('browser_')) {
@@ -2932,6 +3298,31 @@ function registerClaudeWorkspaceRoutes(app) {
       } else {
         res.status(500).json({ success: false, message: err.message });
       }
+    }
+  });
+
+  // --- Descarga segura de documentos generados por Claude ---
+  app.get('/api/claude-workspace/files/:docId', async (req, res) => {
+    try {
+      const docId = String(req.params.docId || '').replace(/[^a-zA-Z0-9_-]/g, '');
+      const token = String(req.query.t || '');
+      const verified = docId ? verifyGeneratedDocToken(docId, token) : null;
+      if (!verified) {
+        return res.status(403).send('Enlace de descarga inválido o expirado.');
+      }
+      const metaPath = path.join(GENERATED_DOCS_DIR, `${docId}.meta.json`);
+      if (!fs.existsSync(metaPath)) {
+        return res.status(404).send('Documento no encontrado.');
+      }
+      const meta = JSON.parse(await fs.promises.readFile(metaPath, 'utf8'));
+      if (meta.userId !== verified.userId || !meta.storedPath || !fs.existsSync(meta.storedPath)) {
+        return res.status(404).send('Archivo no disponible.');
+      }
+      res.setHeader('Content-Type', meta.mimeType || 'application/octet-stream');
+      res.setHeader('Content-Disposition', `attachment; filename="${meta.filename || 'documento'}"`);
+      res.sendFile(meta.storedPath);
+    } catch (err) {
+      res.status(500).send(err.message || 'Error descargando archivo.');
     }
   });
 

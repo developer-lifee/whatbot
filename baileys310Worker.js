@@ -21,6 +21,12 @@ const { saveMessage } = require('./messageLogger');
 const { pool } = require('./database');
 const apiService = require('./apiService');
 const aiService = require('./aiService');
+const billingService = require('./billingService');
+const gmailService = require('./gmailService');
+const totpService = require('./totpService');
+const { isAiLimitedPlatform, checkAndIncrementUsage, registerDeviceRequest } = require('./deviceLimitService');
+
+const baileysUserStates = new Map();
 
 const PORT = Number(process.env.PORT || 3005);
 const WHATBOT_INTERNAL_URL = process.env.WA_WORKER_URL || 'http://127.0.0.1:3001';
@@ -156,6 +162,237 @@ function maybeAppendMigrationNotice(phoneKey, replyText) {
   );
 }
 
+function createBaileysClientShim(remoteJid, cleanPhone, storageChatId, senderName) {
+  const shim = { sentCount: 0 };
+  const sendText = async (text) => {
+    const body = String(text || '').trim();
+    if (!body || !sock) return null;
+    const finalReply = maybeAppendMigrationNotice(cleanPhone || remoteJid, body);
+    const sent = await sock.sendMessage(remoteJid, { text: finalReply });
+    shim.sentCount += 1;
+    await logToMariaDb({
+      msgId: `true_${storageChatId}_b310_${Date.now()}_${shim.sentCount}`,
+      chatId: storageChatId,
+      fromMe: true,
+      body: finalReply,
+      senderName: 'Bot 310 (Baileys)'
+    });
+    return sent;
+  };
+  shim.sendMessage = async (_jid, content) => {
+    const text = typeof content === 'string' ? content : String(content?.text || content?.caption || '');
+    return sendText(text);
+  };
+  shim.getChatById = async () => ({
+    sendStateTyping: async () => {},
+    sendMessage: async (content) => sendText(typeof content === 'string' ? content : String(content?.text || ''))
+  });
+  shim.getContactById = async () => ({
+    name: senderName || '',
+    pushname: senderName || '',
+    number: cleanPhone || ''
+  });
+  return shim;
+}
+
+async function handleBaileysCodeRequest({ rawText, remoteJid, cleanPhone, storageChatId, senderName, userAccounts }) {
+  const sendAndLog = async (replyBody, escalate = false) => {
+    if (escalate) {
+      await notifyWhatbotTicket({
+        phone: cleanPhone || remoteJid,
+        jid: storageChatId,
+        lastMessage: rawText,
+        name: senderName,
+        state: 'waiting_human'
+      });
+    }
+    const finalReply = maybeAppendMigrationNotice(cleanPhone || remoteJid, replyBody);
+    await sock.sendMessage(remoteJid, { text: finalReply });
+    await logToMariaDb({
+      msgId: `true_${storageChatId}_b310_otp_${Date.now()}`,
+      chatId: storageChatId,
+      fromMe: true,
+      body: finalReply,
+      senderName: 'Bot 310 (Baileys)'
+    });
+  };
+
+  if (!userAccounts || userAccounts.length === 0) {
+    await sendAndLog(
+      '🤖 No encontré servicios activos vinculados a este número para buscar el código. Si compraste desde otro número o necesitas ayuda, ya pasé tu solicitud a un asesor en la ticketera.',
+      true
+    );
+    return true;
+  }
+
+  let detectedPlatform = billingService.extractPlatformFromText(rawText);
+  if (!detectedPlatform && /\b(claucode|claudecode|claude\s*code)\b/i.test(rawText)) {
+    detectedPlatform = 'CLAUDE';
+  }
+
+  let matchingAccounts = detectedPlatform
+    ? userAccounts.filter(acc => billingService.isStreamingMatch(acc.Streaming || acc.streaming || '', detectedPlatform))
+    : [...userAccounts];
+
+  if (matchingAccounts.length === 0) {
+    const plats = [...new Set(userAccounts.map(a => String(a.Streaming || a.streaming || '').trim()).filter(Boolean))];
+    await sendAndLog(
+      `🤖 No encontré *${detectedPlatform}* activo en este número. Tus servicios activos son: *${plats.join(', ')}*.\n\nDime para cuál de esas plataformas necesitas el código.`,
+      false
+    );
+    return true;
+  }
+
+  const distinctPlatforms = [...new Set(matchingAccounts.map(a => String(a.Streaming || a.streaming || '').trim().toUpperCase()).filter(Boolean))];
+  if (!detectedPlatform && distinctPlatforms.length > 1) {
+    await sendAndLog(
+      `🤖 Tienes varias plataformas activas en tu cuenta:\n${distinctPlatforms.map(p => `• *${p}*`).join('\n')}\n\nEscríbeme el nombre de la plataforma para buscarte el código de inmediato (ej: *"código de Netflix"* o *"código de ChatGPT"*).`,
+      false
+    );
+    return true;
+  }
+
+  const targetAccount = matchingAccounts[0];
+  const streamingName = String(targetAccount.Streaming || targetAccount.streaming || detectedPlatform || 'SERVICIO').trim();
+  const nameUpper = streamingName.toUpperCase();
+  const nameLower = streamingName.toLowerCase();
+  const accountEmail = String(targetAccount.correo || targetAccount.Correo || '').trim().toLowerCase();
+
+  if (!accountEmail || !accountEmail.includes('@')) {
+    await sendAndLog(
+      `🤖 Tu servicio de *${streamingName}* no tiene correo configurado para extraer códigos automáticos. Ya lo pasé a un asesor para ayudarte.`,
+      true
+    );
+    return true;
+  }
+
+  const isChatGpt = nameUpper.includes('GPT') || nameUpper.includes('CHATGPT');
+  const isClaude = nameLower.includes('claude');
+
+  // 1. Intentar TOTP primero para ChatGPT / OpenAI (si tiene secreto guardado)
+  if (isChatGpt || totpService.loadSecrets()[accountEmail]) {
+    const secrets = totpService.loadSecrets();
+    const secretEntry = secrets[accountEmail];
+    if (secretEntry) {
+      const secretService = String(secretEntry.service || '').toUpperCase();
+      if (nameUpper.includes(secretService) || secretService.includes(nameUpper) || isChatGpt) {
+        const isAi = isAiLimitedPlatform(streamingName);
+        let deviceStatus = null;
+        if (isAi) {
+          const profileIdent = targetAccount.Nombre || targetAccount.nombre || targetAccount['pin perfil'] || '';
+          deviceStatus = checkAndIncrementUsage(cleanPhone || storageChatId, accountEmail, 3, 3 * 60 * 1000, profileIdent, null, 'WhatsApp 310');
+          if (!deviceStatus.canRequest) {
+            await sendAndLog(
+              `🤖 *Límite de dispositivos alcanzado (3/3)*\n\nHas alcanzado el límite de *3 dispositivos permitidos* para tu perfil de *${streamingName}*.\n\nPor políticas del servicio y seguridad, comunícate con un asesor para transferir tu acceso. 😊`,
+              true
+            );
+            return true;
+          }
+        }
+        const code = totpService.generateGPTCode(accountEmail);
+        if (code) {
+          const remMsg = isAi && deviceStatus
+            ? `\n\n📱 *Dispositivos:* Te queda(n) *${deviceStatus.devicesRemaining}* dispositivo(s) disponible(s) (${deviceStatus.devicesUsed}/${deviceStatus.maxDevices} usados).`
+            : '';
+          const gptHint = isChatGpt
+            ? `\n\n🔐 *Por seguridad:* Ingresa con *correo + contraseña* ("Continuar con contraseña") para que ChatGPT te pida este código *2FA*.`
+            : '';
+          await sendAndLog(
+            `🤖 🔐 *Tu código de acceso (2FA) para ${streamingName}:* 🚀\n\n🔢 Código: *${code}*${remMsg}\n\n_Este código cambia cada 30 segundos. Úsalo pronto._${gptHint}`,
+            false
+          );
+          return true;
+        }
+      }
+    }
+  }
+
+  // 2. Buscar en Gmail (si existe token_correo.json)
+  const tokenExists = fs.existsSync(path.join(__dirname, 'tokens', `token_${accountEmail}.json`));
+  if (!tokenExists) {
+    await sendAndLog(
+      `🤖 Esta cuenta de *${streamingName}* (\`${accountEmail}\`) aún no tiene extracción automática de correo habilitada. Ya notifiqué a un asesor para entregarte el código manualmente.`,
+      true
+    );
+    return true;
+  }
+
+  let searchFilter = '';
+  if (isClaude) searchFilter = '(claude OR anthropic)';
+  else if (nameLower.includes('youtube')) searchFilter = '(youtube OR google)';
+  else if (nameLower.includes('netflix')) searchFilter = 'netflix';
+  else if (nameLower.includes('disney') || nameLower.includes('star')) searchFilter = '(disney OR star)';
+  else if (nameLower.includes('amazon') || nameLower.includes('prime')) searchFilter = '(amazon OR prime)';
+  else if (nameLower.includes('hbo') || nameLower.includes('max')) searchFilter = '(max OR hbo)';
+  else if (nameLower.includes('paramount')) searchFilter = 'paramount';
+  else if (isChatGpt) searchFilter = '(openai OR chatgpt)';
+  else if (nameLower.includes('canva')) searchFilter = 'canva';
+  else if (nameLower.includes('apple')) searchFilter = 'apple';
+
+  let codes = await gmailService.findRecentCodes(accountEmail, isChatGpt ? 15 : 10, searchFilter, streamingName);
+
+  if (codes && codes.length > 0 && isChatGpt) {
+    codes = codes
+      .map(c => ({ ...c, link: null, code: (c.code && /^\d{6}$/.test(String(c.code).trim())) ? String(c.code).trim() : null }))
+      .filter(c => Boolean(c.code));
+  }
+
+  if (codes && codes.length > 0 && nameLower.includes('netflix')) {
+    const isPasswordReset = (url) => {
+      const l = String(url || '').toLowerCase();
+      return l.includes('/password') || l.includes('lkid=url_password') || l.includes('password-reset') || l.includes('forgot-password') || l.includes('reset-password') || l.includes('reset_password');
+    };
+    codes = codes
+      .map(c => ({ ...c, link: isPasswordReset(c.link) ? null : c.link }))
+      .filter(c => Boolean(c.link) || Boolean(c.code && /^\d{4}$/.test(String(c.code).trim())));
+  }
+
+  if (codes && codes.length > 0 && isClaude) {
+    const invalidStaticCodes = new Set(['90375', '94104', '94105', '94107', '94108', '548']);
+    codes = codes.map(c => {
+      const cleanCode = c.code ? String(c.code).trim() : null;
+      return { ...c, code: cleanCode && !invalidStaticCodes.has(cleanCode) && /^\d{6}$/.test(cleanCode) ? cleanCode : null };
+    }).filter(c => c.link || c.code || /claude|anthropic/i.test(`${c.subject || ''} ${c.snippet || ''}`));
+  }
+
+  if (codes && codes.length > 0) {
+    const isAi = isAiLimitedPlatform(streamingName);
+    let deviceStatus = null;
+    if (isAi) {
+      const profileIdent = targetAccount.Nombre || targetAccount.nombre || targetAccount['pin perfil'] || '';
+      deviceStatus = registerDeviceRequest(cleanPhone || storageChatId, accountEmail || streamingName, null, 3, 3 * 60 * 1000, profileIdent, null, 'WhatsApp 310');
+      if (!deviceStatus.canRequest) {
+        await sendAndLog(
+          `🤖 *Límite de dispositivos alcanzado (3/3)*\n\nHas alcanzado el límite de *3 dispositivos permitidos* para tu perfil de *${streamingName}*.\n\nPor políticas del servicio y seguridad, comunícate con un asesor para ayudarte. 😊`,
+          true
+        );
+        return true;
+      }
+    }
+
+    const latest = codes[0];
+    const remMsg = isAi && deviceStatus
+      ? `\n\n📱 *Dispositivos:* Te queda(n) *${deviceStatus.devicesRemaining}* dispositivo(s) disponible(s) (${deviceStatus.devicesUsed}/${deviceStatus.maxDevices} usados).`
+      : '';
+    let msgText = `🤖 *Acceso / Código encontrado para ${streamingName}* (${accountEmail}):\n\n`;
+    if (latest.code) msgText += `🔢 *Código:* *${latest.code}*\n`;
+    if (latest.link) msgText += `🔗 *Enlace de verificación:* ${latest.link}\n`;
+    if (!latest.code && !latest.link && latest.subject) msgText += `📩 *Asunto:* ${latest.subject}\n`;
+    msgText += `${remMsg}\n_Presiona el enlace o ingresa el código de inmediato en tu pantalla._`;
+    await sendAndLog(msgText.trim(), false);
+    return true;
+  }
+
+  const isFailure = totpService.isCodeFailureReport(rawText);
+  await sendAndLog(
+    isFailure
+      ? `🤖 No encontré un código nuevo reciente en *${accountEmail}* para *${streamingName}*. Como me indicas que te está fallando, ya pasé tu caso a un asesor para revisarlo de inmediato.`
+      : `🤖 No encontré códigos recientes en *${accountEmail}* para *${streamingName}*. Por favor, asegúrate de presionar *"Enviar código"* o *"Actualizar hogar"* en tu pantalla y vuelve a escribirme *"ya envié el código"*.`,
+    isFailure
+  );
+  return true;
+}
+
 async function handleIncomingBaileysMessage(msg) {
   try {
     if (!msg || !msg.key) return;
@@ -220,6 +457,10 @@ async function handleIncomingBaileysMessage(msg) {
       } catch {}
     }
 
+    if (cleanPhone) {
+      baileysUserStates.set(storageChatId, { realPhone: cleanPhone, nombre: senderName || '' });
+    }
+
     let mediaData = null;
     let isMedia = false;
     if ((mediaKind === 'image' || mediaKind === 'audio') && sock) {
@@ -235,6 +476,36 @@ async function handleIncomingBaileysMessage(msg) {
         }
       } catch (dlErr) {
         console.warn('[Baileys-310] No se pudo descargar media:', dlErr.message);
+      }
+    }
+
+    const trimmedText = String(rawText || '').trim();
+    if (trimmedText) {
+      // A. Interceptor directo de códigos OTP / 2FA / enlace hogar
+      const wantsCode = totpService.isCodeRequest(trimmedText) ||
+        /\b(c[oó]digo|otp|2fa|token|hogar|verificaci[oó]n|enlace|link|pin|claucode|claudecode|ya\s+env[ií]e)\b/i.test(trimmedText);
+      if (wantsCode) {
+        const handledCode = await handleBaileysCodeRequest({
+          rawText: trimmedText,
+          remoteJid,
+          cleanPhone,
+          storageChatId,
+          senderName,
+          userAccounts
+        });
+        if (handledCode) return;
+      }
+
+      // B. Interceptor directo de entrega de credenciales / datos de cuenta / vencimiento
+      const wantsCredentials = /\b(credencial|credenciales|contrase[ñn]a|clave|correo|datos\s+de\s+(?:mi\s+)?cuenta|acceso|accesos|mi\s+cuenta|mis\s+cuentas|cu[aá]ndo\s+vence|vencimiento|fecha\s+de\s+pago)\b/i.test(trimmedText);
+      if (wantsCredentials && typeof billingService.processCheckCredentials === 'function') {
+        try {
+          const clientShim = createBaileysClientShim(remoteJid, cleanPhone, storageChatId, senderName);
+          await billingService.processCheckCredentials(storageChatId, clientShim, trimmedText, '', baileysUserStates, userAccounts);
+          if (clientShim.sentCount > 0) return;
+        } catch (credErr) {
+          console.warn('[Baileys-310] Error en processCheckCredentials:', credErr.message);
+        }
       }
     }
 
