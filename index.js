@@ -4134,6 +4134,7 @@ async function downloadMediaWithRetry(msg, retries = 3, delay = 1500) {
 
 async function resolveJidForPhone(phone) {
     if (!phone) return '';
+    if (String(phone).includes('@g.us')) return String(phone).trim();
     const cleanPhone = phone.replace(/\D/g, '').slice(-10);
     const fullClean = phone.replace(/\D/g, '');
 
