@@ -6367,7 +6367,9 @@ client.on('message_create', async (msg) => {
         const body = msg.body.toLowerCase();
         const isTestCommand = body === 'pruebas' || body.includes('prueba de escritura');
         const isBotCommand = body.includes('@bot');
+        const isTrackedBotMsg = Boolean(global.botSentMessageIds && msg.id && msg.id._serialized && global.botSentMessageIds.has(msg.id._serialized));
         const isSystemResponse =
+            isTrackedBotMsg ||
             body.includes('¡he despertado, jefe!') ||
             body.includes('modo dormido activado, jefe') ||
             body.includes('bot reactivado') ||
@@ -6376,7 +6378,12 @@ client.on('message_create', async (msg) => {
             body.includes('código de verificación') ||
             body.includes('enlace temporal de hogar') ||
             body.includes('sheerit te informa que tu cuenta vence') ||
-            body.includes('te recomiendo usar la llave');
+            body.includes('te recomiendo usar la llave') ||
+            body.includes('¿en qué plataforma o servicio estás interesad@ hoy?') ||
+            body.includes('estoy listo para ayudarte con tu servicio de streaming') ||
+            body.includes('qué plataforma te gustaría activar hoy') ||
+            body.includes('¿en qué plataforma estás interesad@ hoy?') ||
+            body.includes('¿por cuál medio deseas realizar la transferencia?');
 
         if (!msg.body.includes('🤖') && !isTestCommand && !isBotCommand && !isSystemResponse) {
             const cleanTargetJid = targetId.split('@')[0].split(':')[0].replace(/\D/g, '') + '@c.us';
@@ -12529,6 +12536,12 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
                     }
 
                     console.log(`[Flow Optimization] Saltando menú de plataformas para @${userId}. Plataforma detectada: ${detection.detectedPlatform}`);
+
+                    const rawMsgForFlow = (message.combinedBody || message.body || '').trim();
+                    const isShortGreetingOnly = /^(hola|buenas|buenos d[ií]as|buenas tardes|buenas noches|hey|que tal|qué tal)\b/i.test(rawMsgForFlow) && rawMsgForFlow.length < 25;
+                    if (isShortGreetingOnly && detection.detectedPlatform && !rawMsgForFlow.toLowerCase().includes(String(detection.detectedPlatform).toLowerCase())) {
+                        message.combinedBody = `${rawMsgForFlow} ${detection.detectedPlatform}`;
+                    }
 
                     const nextState = { ...existingState, state: 'awaiting_purchase_platforms', nombre: foundName, isRenewal: false, items: [], total: 0 };
                     userStates.set(userId, nextState);

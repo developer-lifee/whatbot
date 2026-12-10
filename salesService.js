@@ -308,6 +308,9 @@ async function handleSubscriptionInterest(message, userId, userStates, client, G
             .replace(/\n*📌\s*\*?Tu turno en la cola de espera:\*?[^\n\.]*[\n\.]*/gi, '')
             .replace(/dejo tu caso para que un asesor lo eval[uú]e/gi, 'si de todas formas deseas que un asesor lo evalúe, puedes pedirlo escribiendo *asesor*');
         }
+        if (!cleanReply.includes('🤖')) {
+          cleanReply = `🤖 ${cleanReply.trim()}`;
+        }
         await message.reply(cleanReply);
         return;
       }
@@ -315,7 +318,9 @@ async function handleSubscriptionInterest(message, userId, userStates, client, G
 
     let replyMsg = "";
     if (empathyGreeting && empathyGreeting.trim().length > 0) {
-      replyMsg = `${empathyGreeting.trim()}\n\n¿En qué plataforma o servicio estás interesad@ hoy? (Tenemos Netflix, YouTube Premium, Disney+, Spotify, HBO Max, Prime Video, etc.) 😊`;
+      const greetingText = empathyGreeting.trim();
+      const prefixedGreeting = greetingText.includes('🤖') ? greetingText : `🤖 ${greetingText}`;
+      replyMsg = `${prefixedGreeting}\n\n¿En qué plataforma o servicio estás interesad@ hoy? (Tenemos Netflix, YouTube Premium, Disney+, Spotify, HBO Max, Prime Video, etc.) 😊`;
     } else {
       if (isSimpleGreeting) {
         replyMsg = "🤖 ¡Hola! Buenas tardes. 😊 Bienvenid@ a Sheerit. ¿En qué plataforma o servicio estás interesad@ hoy? (Tenemos Netflix, YouTube Premium, Disney+, Spotify, HBO Max, Prime Video, etc.)";
@@ -361,6 +366,9 @@ async function handleSubscriptionInterest(message, userId, userStates, client, G
       if (fallback && fallback.replyMessage) {
         let cleanReply = fallback.replyMessage
           .replace(/\n*📌\s*\*?Tu turno en la cola de espera:\*?[^\n\.]*[\n\.]*/gi, '');
+        if (!cleanReply.includes('🤖')) {
+          cleanReply = `🤖 ${cleanReply.trim()}`;
+        }
         await message.reply(cleanReply);
         return;
       }
@@ -901,7 +909,11 @@ async function handleSelectingPlans(message, userId, userStates) {
         const historyText = await getChatHistoryText(message);
         const fallback = await generateEmpatheticFallback(message.combinedBody || message.body, false, historyText, null, [], userId, userStates);
         if (fallback && fallback.replyMessage) {
-          await message.reply(fallback.replyMessage);
+          let cleanFallback = fallback.replyMessage;
+          if (!cleanFallback.includes('🤖')) {
+            cleanFallback = `🤖 ${cleanFallback.trim()}`;
+          }
+          await message.reply(cleanFallback);
           return;
         }
       } catch (fbErr) {
