@@ -1240,12 +1240,10 @@ async function buildAnthropicContentParts(text, attachments = []) {
       } else {
         const sizeMb = (pdfBuf.length / (1024 * 1024)).toFixed(1);
         try {
-          const { PDFParse } = require('pdf-parse');
-          const parser = new PDFParse({ data: pdfBuf });
-          const parsed = await parser.getText();
-          await parser.destroy().catch(() => {});
+          const pdfParse = require('pdf-parse');
+          const parsed = await pdfParse(pdfBuf);
           const extracted = String(parsed?.text || '').trim();
-          const pages = parsed?.total || (Array.isArray(parsed?.pages) ? parsed.pages.length : '?');
+          const pages = parsed?.numpages || '?';
           if (extracted) {
             textExtras.push(
               `--- PDF adjunto (${name}, ${pages} páginas, ${sizeMb} MB, texto extraído) ---\n${extracted.slice(0, 120000)}\n--- Fin de ${name} ---`
