@@ -18,6 +18,7 @@ const {
 } = baileys;
 
 const { saveMessage } = require('./messageLogger');
+const { pool } = require('./database');
 const apiService = require('./apiService');
 const aiService = require('./aiService');
 
@@ -41,6 +42,25 @@ let isShuttingDown = false;
 // Evita repetir el aviso de regreso al 311 más de 1 vez cada 24h por cliente
 const lastMigrationNoticeAt = new Map();
 const processedMsgIds = new Set();
+const phoneToLidMap = new Map();
+
+async function resolveFallbackLidForPhone(rawPhone) {
+  const clean = normalizeColombianPhone(rawPhone);
+  if (!clean) return null;
+  if (phoneToLidMap.has(clean)) return phoneToLidMap.get(clean);
+  const last10 = clean.slice(-10);
+  try {
+    const [rows] = await pool.query(
+      "SELECT chat_id FROM chats WHERE chat_id LIKE '%@lid' AND (customer_phone = ? OR customer_phone LIKE ?) ORDER BY last_message_time DESC LIMIT 1",
+      [clean, `%${last10}`]
+    );
+    if (rows && rows[0]?.chat_id) {
+      phoneToLidMap.set(clean, rows[0].chat_id);
+      return rows[0].chat_id;
+    }
+  } catch (_) {}
+  return null;
+}
 
 function normalizeColombianPhone(raw) {
   const digits = String(raw || '').replace(/@.*$/, '').replace(/\D/g, '');
@@ -154,6 +174,9 @@ async function handleIncomingBaileysMessage(msg) {
 
     const altPhoneRaw = msg.key.remoteJidAlt || msg.key.senderPn || (!remoteJid.endsWith('@lid') ? remoteJid : '');
     const cleanPhone = normalizeColombianPhone(altPhoneRaw);
+    if (cleanPhone && remoteJid.endsWith('@lid')) {
+      phoneToLidMap.set(cleanPhone, remoteJid);
+    }
     const storageChatId = cleanPhone ? `${cleanPhone}@c.us` : remoteJid;
     const senderName = String(msg.pushName || '').trim() || null;
 
@@ -378,12 +401,27 @@ app.post('/send', async (req, res) => {
     if (!sock || waStatus !== 'CONNECTED') {
       return res.status(503).json({ success: false, message: 'Línea 310 (Baileys) aún no está conectada.' });
     }
-    const targetJid = toBaileysJid(phone);
+    let targetJid = toBaileysJid(phone);
     if (!targetJid) {
       return res.status(400).json({ success: false, message: 'Número o JID inválido para enviar por Baileys 310.' });
     }
-    await sock.sendMessage(targetJid, { text: String(message) });
-    const storageChatId = toStorageChatId(phone);
+    try {
+      await sock.sendMessage(targetJid, { text: String(message) });
+    } catch (sendErr) {
+      // Baileys 6.7.x puede responder "bad-request" con @s.whatsapp.net para contactos con sesión @lid activa
+      if (targetJid.endsWith('@s.whatsapp.net') && /bad-request|not-authorized|item-not-found/i.test(String(sendErr?.message || ''))) {
+        const lidFallback = await resolveFallbackLidForPhone(phone);
+        if (lidFallback) {
+          targetJid = lidFallback;
+          await sock.sendMessage(targetJid, { text: String(message) });
+        } else {
+          throw sendErr;
+        }
+      } else {
+        throw sendErr;
+      }
+    }
+    const storageChatId = toStorageChatId(targetJid);
     await logToMariaDb({
       msgId: `true_${storageChatId}_b310_${Date.now()}`,
       chatId: storageChatId,
