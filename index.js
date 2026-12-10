@@ -8234,12 +8234,23 @@ REGLAS:
     // 0. BYPASS UNIVERSAL DE COMPROBANTE DE PAGO:
     // Si el cliente envía una imagen de comprobante bancario (ej: respondiendo a un cobro de corte manual de asesor),
     // el bot NUNCA debe silenciarse. Debe validar y procesar el pago de inmediato.
-    if (message.hasMedia) {
+    let receiptMediaMessage = (isMedia || message.hasMedia)
+        ? (effectiveMessages.find(m => m.hasMedia || m.type === 'image' || m.type === 'document') || message)
+        : null;
+    if (!receiptMediaMessage && message.hasQuotedMsg && /^[?¿!¡\s\-_.,*#@]+$/.test((message.body || '').trim())) {
         try {
-            const media = await downloadMediaWithRetry(message);
+            const quotedMsg = await message.getQuotedMessage();
+            if (quotedMsg && (quotedMsg.hasMedia || quotedMsg.type === 'image' || quotedMsg.type === 'document')) {
+                receiptMediaMessage = quotedMsg;
+            }
+        } catch (_) {}
+    }
+    if (receiptMediaMessage) {
+        try {
+            const media = await downloadMediaWithRetry(receiptMediaMessage);
             if (media && media.data && media.mimetype) {
                 const cleanMime = media.mimetype.split(';')[0].trim();
-                const isAudio = message.type === 'ptt' || message.type === 'audio' || cleanMime.startsWith('audio/');
+                const isAudio = receiptMediaMessage.type === 'ptt' || receiptMediaMessage.type === 'audio' || cleanMime.startsWith('audio/');
                 if (!isAudio) {
                     const { isPaymentReceipt } = require('./aiService');
                     const hist = await getChatHistoryText(message, 10);
@@ -8376,9 +8387,10 @@ REGLAS:
 
     // BYPASS DE LLAVE O SOLICITUD DE CUENTA DE PAGO:
     // Si el cliente pide la llave, número de cuenta o medios de pago (ej. "Me confirma porfa el número", "a qué cuenta pago")
-    const cleanInputBody = (message.body || '').trim().toLowerCase();
+    const cleanInputBody = (combinedBody || message.body || '').trim().toLowerCase();
+    const isAlreadyPaidStatement = /\b(te\s+cancel[eé]|ya\s+pagu[eé]|ya\s+transfer[ií]|te\s+transfer[ií]|te\s+consign[eé]|ya\s+consign[eé]|ah[ií]\s+te\s+mand[eé]|ya\s+te\s+mand[eé]|listo\s+el\s+pago)\b/i.test(cleanInputBody);
     const isPaymentAccountRequest = /me\s*confirma.*(n[uú]mero|cuenta|llave)|n[uú]mero\s*de\s*(cuenta|nequi|bancolombia|daviplata)|cu[aá]l\s*es\s*la\s*llave|donde\s*(te\s*)?(transfiero|pago)|p[aá]same\s*la\s*llave|datos?\s*de\s*pago|medios?\s*de\s*pago|\bnequi\b|\bdaviplata\b|\bbancolombia\b|\bllave\b|\bbre-v\b|\bbrev\b/i.test(cleanInputBody) && !cleanInputBody.includes('falla') && !cleanInputBody.includes('caida') && !cleanInputBody.includes('pantalla');
-    if (isPaymentAccountRequest && !message.hasMedia) {
+    if (isPaymentAccountRequest && !isMedia && !message.hasMedia && !isAlreadyPaidStatement) {
         console.log(`[Payment Request Universal Bypass] @${userId} solicita llave o datos de pago ("${message.body}"). Entregando medios de pago de inmediato.`);
         await sendPaymentMethodDetails(message, userId, null);
         return;
