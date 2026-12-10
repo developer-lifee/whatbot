@@ -79,23 +79,49 @@ async function getAllCustomBillingRules() {
   return rows || [];
 }
 
-function findMatchingCustomRule(rules, platformName) {
+function findMatchingCustomRule(rules, platformName, accountEmail = '') {
   if (!Array.isArray(rules) || rules.length === 0) return null;
   const target = String(platformName || '').trim().toUpperCase();
   if (!target) return null;
 
-  // 1. Coincidencia exacta
+  const cleanEmail = String(accountEmail || '').trim().toLowerCase();
+  const matchesEmail = (r) => {
+    if (!cleanEmail) return false;
+    const ruleEmail = String(r.account_email || '').trim().toLowerCase();
+    return Boolean(ruleEmail && ruleEmail === cleanEmail);
+  };
+
+  // 1. Coincidencia exacta de plataforma (priorizando coincidencia de account_email si se provee)
+  if (cleanEmail) {
+    const exactWithEmail = rules.find(
+      r => String(r.platform || '').trim().toUpperCase() === target && matchesEmail(r)
+    );
+    if (exactWithEmail) return exactWithEmail;
+  }
   const exact = rules.find(r => String(r.platform || '').trim().toUpperCase() === target);
   if (exact) return exact;
 
-  // 2. Coincidencia parcial (ej. APPLE TV vs APPLE TV+, APPLE ONE)
+  // 2. Si el servicio es variante OWNER (ej. APPLE OWNER vs APPLE ONE) o coincide por correo de cuenta
+  if (cleanEmail) {
+    const emailMatch = rules.find(r => {
+      const rp = String(r.platform || '').trim().toUpperCase();
+      return rp && rp !== 'ALL' && matchesEmail(r);
+    });
+    if (emailMatch) return emailMatch;
+  }
+
+  // 3. Coincidencia parcial (ej. APPLE TV vs APPLE TV+, APPLE ONE) o misma raíz en variantes OWNER
+  const targetRoot = target.replace(/\bOWNER\b/g, '').trim();
   const partial = rules.find(r => {
     const rp = String(r.platform || '').trim().toUpperCase();
-    return rp && rp !== 'ALL' && (target.includes(rp) || rp.includes(target));
+    if (!rp || rp === 'ALL') return false;
+    if (target.includes(rp) || rp.includes(target)) return true;
+    if (target.includes('OWNER') && targetRoot && rp.includes(targetRoot)) return true;
+    return false;
   });
   if (partial) return partial;
 
-  // 3. Regla global ALL
+  // 4. Regla global ALL
   return rules.find(r => String(r.platform || '').trim().toUpperCase() === 'ALL') || null;
 }
 

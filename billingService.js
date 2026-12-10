@@ -1545,13 +1545,16 @@ async function processCheckPrices(message, userId, userStates, inputToUse = "", 
                 }
             }
 
-            const matchedRule = findMatchingCustomRule(customRules, acc.Streaming || '');
+            const accStreamUpper = String(acc.Streaming || '').trim().toUpperCase();
+            const accMailStr = String(acc.correo || acc.Correo || '').trim();
+            const matchedRule = findMatchingCustomRule(customRules, acc.Streaming || '', accMailStr);
             const isManualAgreement = matchedRule && (matchedRule.mode === 'manual_only' || matchedRule.mode === 'owner_settlement');
-            let price = getPlatformPriceFromExcel(acc, platforms, inputToUse);
-            if (matchedRule && matchedRule.mode === 'custom_price' && Number(matchedRule.custom_amount) > 0) {
+            const isOwnerCoveredByRule = accStreamUpper.includes('OWNER') && matchedRule && matchedRule.mode === 'custom_price' && !String(matchedRule.platform || '').toUpperCase().includes('OWNER');
+            let price = isOwnerCoveredByRule ? 0 : getPlatformPriceFromExcel(acc, platforms, inputToUse);
+            if (!isOwnerCoveredByRule && matchedRule && matchedRule.mode === 'custom_price' && Number(matchedRule.custom_amount) > 0) {
                 price = Number(matchedRule.custom_amount);
             }
-            if (!isManualAgreement && price === 0) hasZeroPrice = true;
+            if (!isManualAgreement && !isOwnerCoveredByRule && price === 0) hasZeroPrice = true;
             
             const profile = acc['pin perfil'] || acc['Nombre'] || "";
             const profileStr = profile ? ` (Perfil: ${profile})` : "";
@@ -1957,15 +1960,19 @@ async function sendBulkCharges(client, records, requesterId = null, userStates =
         targetAccounts.forEach(({ acc, rule }) => {
           const streaming = (acc.Streaming || "").toUpperCase();
           if (streaming) billedServicesList.push(streaming);
-          let price = getPlatformPriceFromExcel(acc, platforms);
-          if (rule && rule.mode === 'custom_price' && Number(rule.custom_amount) > 0) {
-              price = Number(rule.custom_amount);
+          const effectiveRule = rule || findMatchingCustomRule(customRules, acc.Streaming || '', acc.correo || acc.Correo || '');
+          const isOwnerCoveredByRule = streaming.includes('OWNER') && effectiveRule && effectiveRule.mode === 'custom_price' && !String(effectiveRule.platform || '').toUpperCase().includes('OWNER');
+          let price = isOwnerCoveredByRule ? 0 : getPlatformPriceFromExcel(acc, platforms);
+          if (!isOwnerCoveredByRule && effectiveRule && effectiveRule.mode === 'custom_price' && Number(effectiveRule.custom_amount) > 0) {
+              price = Number(effectiveRule.custom_amount);
           }
           totalSum += price;
         });
 
-        // Apply combo discount in automatic charging notice ONLY if accounts share the same expiration cycle
-        const imminentRenewals = targetAccounts.filter(({ acc }) => {
+        // Apply combo discount in automatic charging notice ONLY if accounts share the same expiration cycle (excluding custom_price agreements)
+        const imminentRenewals = targetAccounts.filter(({ acc, rule }) => {
+            const effectiveRule = rule || findMatchingCustomRule(customRules, acc.Streaming || '', acc.correo || acc.Correo || '');
+            if (effectiveRule && effectiveRule.mode === 'custom_price') return false;
             const expDate = getJsDateFromExcel(acc.deben || acc.vencimiento);
             if (!expDate) return false;
             const diffDays = Math.floor((expDate - today) / (1000 * 60 * 60 * 24));
