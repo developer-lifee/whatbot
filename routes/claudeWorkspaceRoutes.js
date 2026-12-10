@@ -99,7 +99,7 @@ function signClaudeSessionToken(payload) {
 const GENERATED_DOCS_DIR = path.join(__dirname, '..', 'claude_generated_docs');
 try {
   fs.mkdirSync(GENERATED_DOCS_DIR, { recursive: true });
-} catch (_) {}
+} catch (_) { }
 
 function signGeneratedDocToken(docId, userId) {
   const payload = Buffer.from(JSON.stringify({ docId, userId, iat: Date.now() }), 'utf8').toString('base64url');
@@ -452,7 +452,7 @@ async function generateWorkspaceDocument({ userId, filename, format, title = '',
             addedSheet = true;
           }
         }
-      } catch (_) {}
+      } catch (_) { }
     }
     if (!addedSheet) {
       const lines = rawContent.split(/\r?\n/).filter((l) => l.trim() && !/^\|[\s:|-]+\|$/.test(l.trim()));
@@ -497,11 +497,12 @@ async function generateWorkspaceDocument({ userId, filename, format, title = '',
   );
 
   const token = signGeneratedDocToken(docId, userId);
+  const publicBase = String(process.env.PUBLIC_BASE_URL || 'https://sheerit.co').replace(/\/+$/, '');
   return {
     docId,
     filename: cleanFilename,
     size: fileBuffer.length,
-    downloadUrl: `/api/claude-workspace/files/${docId}?t=${encodeURIComponent(token)}`
+    downloadUrl: `${publicBase}/api/claude-workspace/files/${docId}?t=${encodeURIComponent(token)}`
   };
 }
 const AVG_TURN_INPUT_TOKENS = 2000;
@@ -805,7 +806,7 @@ async function ensureClaudeWorkspaceTables() {
 
     try {
       await pool.query('ALTER TABLE claude_workspace_mcps ADD COLUMN oauth_data_enc TEXT NULL AFTER auth_header_enc');
-    } catch {}
+    } catch { }
 
     try {
       await pool.query(
@@ -814,7 +815,7 @@ async function ensureClaudeWorkspaceTables() {
       await pool.query(
         'UPDATE claude_workspace_users SET monthly_budget_usd = 24.00 WHERE monthly_price = 60000 AND (monthly_budget_usd IS NULL OR monthly_budget_usd IN (16.67, 23.81))'
       );
-    } catch {}
+    } catch { }
 
     try {
       await pool.query(
@@ -1067,7 +1068,7 @@ async function requireClaudeUser(req, res, next) {
     }
     if (user.expires_at && new Date(user.expires_at).getTime() < Date.now()) {
       if (user.status !== 'expired') {
-        await pool.query("UPDATE claude_workspace_users SET status = 'expired' WHERE id = ?", [user.id]).catch(() => {});
+        await pool.query("UPDATE claude_workspace_users SET status = 'expired' WHERE id = ?", [user.id]).catch(() => { });
       }
       return res.status(403).json({ success: false, message: 'Tu plan ha vencido. Renuévalo en Sheerit para continuar.' });
     }
@@ -1083,7 +1084,7 @@ async function requireClaudeUser(req, res, next) {
       return res.status(401).json({ success: false, message: 'Sesión cerrada o superó el límite de dispositivos conectados.' });
     }
 
-    pool.query('UPDATE claude_workspace_sessions SET last_seen_at = NOW() WHERE id = ?', [sessRows[0].id]).catch(() => {});
+    pool.query('UPDATE claude_workspace_sessions SET last_seen_at = NOW() WHERE id = ?', [sessRows[0].id]).catch(() => { });
     req.claudeUser = user;
     req.claudeSessionJti = String(payload.jti);
     next();
@@ -1273,7 +1274,7 @@ function buildClaudeSystemPrompt({
     'Tienes acceso nativo a internet en tiempo real mediante `web_search` (búsqueda web actualizada) y `web_fetch` (leer el contenido de cualquier URL pública o documentación), incluso cuando el usuario escribe desde el celular sin PC conectado. Úsalos siempre que necesites información actualizada, precios, noticias o revisar enlaces que comparta el usuario.',
     'Responde siempre en el idioma en el que te escriba el usuario (por defecto español claro y natural).',
     'Cuando entregues código fuente completo o componentes HTML/SVG, colócalos dentro de bloques Markdown con su lenguaje explícito (```html, ```svg, ```tsx, ```python, etc.) para que el usuario pueda previsualizarlos en Artifacts. Para texto normal, listas o tablas, respóndelos directamente en Markdown (usa tablas Markdown estándar con | y ---; NO encierres texto normal ni tablas dentro de bloques ```text o ```plaintext).',
-    'Cuando el usuario te pida generar, crear, redactar o exportar un documento descargable (Word .docx, PDF .pdf, Excel .xlsx, CSV, HTML, Markdown o TXT), llama SIEMPRE a la herramienta `create_document` para construir el archivo real e incluye en tu respuesta final el enlace Markdown exacto de descarga que te devuelva la herramienta (ej. [📥 Descargar documento.pdf](/api/claude-workspace/files/...)).'
+    'Cuando el usuario te pida generar, crear, redactar o exportar un documento descargable (Word .docx, PDF .pdf, Excel .xlsx, CSV, HTML, Markdown o TXT), llama SIEMPRE a la herramienta `create_document` para construir el archivo real e incluye en tu respuesta final el enlace Markdown exacto de descarga que te devuelva la herramienta (ej. [📥 Descargar documento.pdf](https://sheerit.co/api/claude-workspace/files/...)).'
   ];
 
   if (verbosity === 'concise') {
@@ -1686,7 +1687,7 @@ function registerClaudeWorkspaceRoutes(app) {
         ]
       );
 
-      await ensureUserCliApiKey({ id: ins.insertId }).catch(() => {});
+      await ensureUserCliApiKey({ id: ins.insertId }).catch(() => { });
 
       res.json({
         success: true,
@@ -1908,7 +1909,7 @@ function registerClaudeWorkspaceRoutes(app) {
         return res.status(403).json({ success: false, message: 'Tu acceso está suspendido. Escríbenos por WhatsApp para reactivarlo.' });
       }
       if (user.expires_at && new Date(user.expires_at).getTime() < Date.now()) {
-        await pool.query("UPDATE claude_workspace_users SET status = 'expired' WHERE id = ?", [user.id]).catch(() => {});
+        await pool.query("UPDATE claude_workspace_users SET status = 'expired' WHERE id = ?", [user.id]).catch(() => { });
         return res.status(403).json({ success: false, message: 'Tu suscripción venció. Renuévala en Sheerit para seguir usando Claude.' });
       }
       if (user.status === 'expired') {
@@ -2715,7 +2716,7 @@ function registerClaudeWorkspaceRoutes(app) {
         if (!res.writableEnded) {
           try {
             res.write(': ping\n\n');
-          } catch {}
+          } catch { }
         }
       }, 15000);
       res.on('close', () => clearInterval(sseHeartbeatTimer));
@@ -2775,13 +2776,13 @@ function registerClaudeWorkspaceRoutes(app) {
       }
       const [skillRows] = activeFolderId
         ? await pool.query(
-            'SELECT name, description, content FROM claude_workspace_skills WHERE user_id = ? AND enabled = 1 AND (folder_id IS NULL OR folder_id = ?) ORDER BY updated_at DESC',
-            [user.id, activeFolderId]
-          )
+          'SELECT name, description, content FROM claude_workspace_skills WHERE user_id = ? AND enabled = 1 AND (folder_id IS NULL OR folder_id = ?) ORDER BY updated_at DESC',
+          [user.id, activeFolderId]
+        )
         : await pool.query(
-            'SELECT name, description, content FROM claude_workspace_skills WHERE user_id = ? AND enabled = 1 AND folder_id IS NULL ORDER BY updated_at DESC',
-            [user.id]
-          );
+          'SELECT name, description, content FROM claude_workspace_skills WHERE user_id = ? AND enabled = 1 AND folder_id IS NULL ORDER BY updated_at DESC',
+          [user.id]
+        );
       if (skillRows && skillRows.length > 0) {
         const skillBlocks = skillRows.map((s) =>
           `### Skill: ${s.name}${s.description ? ` (${s.description})` : ''}\n${String(s.content || '').trim()}`
@@ -3311,16 +3312,16 @@ function registerClaudeWorkspaceRoutes(app) {
           });
           const resultPayload = toolRes.imageBase64
             ? [
-                { type: 'text', text: String(resultStr).slice(0, 12000) },
-                {
-                  type: 'image',
-                  source: {
-                    type: 'base64',
-                    media_type: toolRes.imageMime || 'image/jpeg',
-                    data: toolRes.imageBase64
-                  }
+              { type: 'text', text: String(resultStr).slice(0, 12000) },
+              {
+                type: 'image',
+                source: {
+                  type: 'base64',
+                  media_type: toolRes.imageMime || 'image/jpeg',
+                  data: toolRes.imageBase64
                 }
-              ]
+              }
+            ]
             : String(resultStr).slice(0, 18000);
           toolResultsContent.push({
             type: 'tool_result',
@@ -3606,7 +3607,7 @@ async function provisionClaudeWorkspaceAccount({
     ]
   );
 
-  await ensureUserCliApiKey({ id: ins.insertId }).catch(() => {});
+  await ensureUserCliApiKey({ id: ins.insertId }).catch(() => { });
 
   return {
     isRenewal: false,
