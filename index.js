@@ -8590,7 +8590,7 @@ REGLAS:
             ];
 
             const { isCodeFailureReport, isEmailOtpScreenOrRequest } = require('./totpService');
-            const isNegatedCodeInBodyW = /\b(no\s+(envi[eé]|ped[ií]|solicit[eé]|quiero|necesito|mande|mand[eé]|estoy\s+pidiendo|me\s+pide)\s+(el\s+|un\s+|ning[uú]n\s+)?c[oó]digo|c[oó]digo\s+de\s+error|error[\s-]*code|error\s+\d+)\b/i.test(cleanBody);
+            const isNegatedCodeInBodyW = /\b(no\s+(?:(?:he|eh|hab[ií]a|estoy)\s+)?(?:enviado|pedido|solicitado|pidiendo|solicitando|envi[eé]|ped[ií]|solicit[eé]|quiero|necesito|mande|mand[eé]|me\s+pide)\s+(?:el\s+|un\s+|ning[uú]n\s+)?c[oó]digo|nunca\s+(?:ped[ií]|solicit[eé]|he\s+pedido|eh\s+pedido)\s+(?:el\s+|un\s+|ning[uú]n\s+)?c[oó]digo|c[oó]digo\s+de\s+error|error[\s-]*code|error\s+\d+)\b/i.test(cleanBody);
             let isCodeRequest = !isNegatedCodeInBodyW && (((wantsCodeKeywords.some(kw => cleanBody.toLowerCase().includes(kw)) || isCodeFailureReport(cleanBody)) && !cleanBody.toLowerCase().includes('qr') && !cleanBody.toLowerCase().includes('barras') && !cleanBody.toLowerCase().includes('pago')) || cleanBody === '?');
 
             const isProv = await isProviderSender(userId);
@@ -10162,11 +10162,12 @@ REGLAS:
         const isAccessLossOrSupportComplaint = isPasswordIssueReport || /\b(no\s+(tengo|tendr[eé]|voy\s+a\s+tener)\s+acceso|no\s+he\s+tenido\s+acceso|sin\s+acceso|no\s+funciona|ni\s+ayer|desactivad[oa]|suspendid[oa]|vencid[oa]|no\s+me\s+deja\s+entrar)\b/i.test(lowerBody);
         const isBankingOrNonStreamingContext = /\b(cuentas?\s+bancarias?|banco|nequi|bancolombia|daviplata|tarjeta|salir\s+del\s+pa[ií]s)\b/i.test(lowerBody);
         const hasAccessRequestKeyword = !isPurchaseOrPriceQuery && !isAccessLossOrSupportComplaint && !isBankingOrNonStreamingContext && (lowerBody.includes('necesito acceso') || lowerBody.includes('dame acceso') || lowerBody.includes('quiero acceso') || /\bacceso\s+a\s+(la\s+|mi\s+)?(cuenta|plataforma|netflix|disney|amazon|prime|claude|max|hbo|spotify|youtube|gpt|chatgpt)\b/i.test(lowerBody));
-        const hasExplicitCodeKeyword = wantsCodeKeywords.some(kw => lowerBody.includes(kw)) || hasAccessRequestKeyword || /\b(c[oó]dig[oó]+|code)\b/i.test(lowerBody) || /clau(de)?\s*code/i.test(lowerBody);
+        const isNegatedCodeInBody = /\b(no\s+(?:(?:he|eh|hab[ií]a|estoy)\s+)?(?:enviado|pedido|solicitado|pidiendo|solicitando|envi[eé]|ped[ií]|solicit[eé]|quiero|necesito|mande|mand[eé]|me\s+pide)\s+(?:el\s+|un\s+|ning[uú]n\s+)?c[oó]digo|nunca\s+(?:ped[ií]|solicit[eé]|he\s+pedido|eh\s+pedido)\s+(?:el\s+|un\s+|ning[uú]n\s+)?c[oó]digo|c[oó]digo\s+de\s+error|error[\s-]*code|error\s+\d+)\b/i.test(lowerBody);
+        const hasExplicitCodeKeyword = !isNegatedCodeInBody && (wantsCodeKeywords.some(kw => lowerBody.includes(kw)) || hasAccessRequestKeyword || /\b(c[oó]dig[oó]+|code)\b/i.test(lowerBody) || /clau(de)?\s*code/i.test(lowerBody));
         const isWaitingHumanWithMediaOnly = Boolean(currentStateData && currentStateData.state === 'waiting_human' && hasVisualMedia && !hasExplicitCodeKeyword);
         const allowImageCodeInHumanChat = !isWaitingHumanWithMediaOnly || (hasConfirmedCodeScreen && Boolean(codeScreenMeta && codeScreenMeta.inferredPlatform));
         const isPaymentOrReceipt = (isRecentPaymentState && (hasPaymentWord || (!hasExplicitCodeKeyword && !hasConfirmedCodeScreen))) || (hasVisualMedia && hasPaymentWord);
-        let hasCodeKeyword = (hasExplicitCodeKeyword || (hasConfirmedCodeScreen && allowImageCodeInHumanChat)) && !isPaymentOrReceipt && !(isAccessLossOrSupportComplaint && !hasExplicit2faWord);
+        let hasCodeKeyword = (hasExplicitCodeKeyword || (hasConfirmedCodeScreen && allowImageCodeInHumanChat)) && !isPaymentOrReceipt && !(isAccessLossOrSupportComplaint && !hasExplicit2faWord) && !isNegatedCodeInBody;
         const { isCodeFailureReport, isEmailOtpScreenOrRequest } = require('./totpService');
         const isGenericAckOnly = /^(ya|listo)[\s?!.]*$/i.test(lowerBody.trim());
         const isCodeFollowUpMsg = !isPasswordIssueReport && (isCodeFailureReport(lowerBody) || /^(ya\s*(lo\s*)?(envi[eé]|ped[ií]|solicit[eé]|mand[eé])|ya|listo|no\s*(me\s*)?llega|no\s+lo\s+tengo|a[uú]n\s+no|todav[ií]a\s+no)[\s?!.]*$/i.test(lowerBody.trim()) || (lowerBody.split(/\s+/).length <= 6 && (lowerBody.includes('ya lo envie') || lowerBody.includes('ya lo envié') || lowerBody.includes('ya lo pedi') || lowerBody.includes('ya lo pedí') || lowerBody.includes('no lo tengo') || lowerBody.includes('no me llega'))));
@@ -10183,7 +10184,7 @@ REGLAS:
             }
         }
         const hasPlatformKeyword = platformsSupported.some(p => lowerBody.includes(p));
-        const isQuestionOrCode = (lowerBody === '?' || wantsCodeKeywords.some(kw => lowerBody === kw) || /\b(c[oó]dig[oó]+|code)\b/i.test(lowerBody) || /clau(de)?\s*code/i.test(lowerBody)) && !isPaymentOrReceipt;
+        const isQuestionOrCode = (lowerBody === '?' || wantsCodeKeywords.some(kw => lowerBody === kw) || /\b(c[oó]dig[oó]+|code)\b/i.test(lowerBody) || /clau(de)?\s*code/i.test(lowerBody)) && !isPaymentOrReceipt && !isNegatedCodeInBody;
 
         if (!hasCodeKeyword && !(isQuestionOrCode && hasPlatformKeyword)) {
             return false;
@@ -11637,7 +11638,7 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
             'no disponible en tu país', 'no disponible en tu pais'
         ].some(kw => fullOcrContext.includes(kw));
 
-        const isNegatedCodeInBody = /\b(no\s+(envi[eé]|ped[ií]|solicit[eé]|quiero|necesito|mande|mand[eé]|estoy\s+pidiendo|me\s+pide)\s+(el\s+|un\s+|ning[uú]n\s+)?c[oó]digo|c[oó]digo\s+de\s+error)\b/i.test(bodyLower);
+        const isNegatedCodeInBody = /\b(no\s+(?:(?:he|eh|hab[ií]a|estoy)\s+)?(?:enviado|pedido|solicitado|pidiendo|solicitando|envi[eé]|ped[ií]|solicit[eé]|quiero|necesito|mande|mand[eé]|me\s+pide)\s+(?:el\s+|un\s+|ning[uú]n\s+)?c[oó]digo|nunca\s+(?:ped[ií]|solicit[eé]|he\s+pedido|eh\s+pedido)\s+(?:el\s+|un\s+|ning[uú]n\s+)?c[oó]digo|c[oó]digo\s+de\s+error|error[\s-]*code|error\s+\d+)\b/i.test(bodyLower);
 
         const isExplicitlyNot2fa = (
             (detection.metadata && detection.metadata.is2faScreen === false) ||
