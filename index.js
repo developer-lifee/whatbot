@@ -12438,13 +12438,39 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
 
                 let rowNumberToCancel = null;
                 if (userAccounts && userAccounts.length > 0) {
-                    let targetAccount = userAccounts[0];
+                    let targetAccount = null;
                     if (detection.detectedPlatform) {
                         const targetSearch = detection.detectedPlatform.toLowerCase().replace(/[^a-z0-9]/g, '');
-                        const match = userAccounts.find(a => (a.Streaming || "").toLowerCase().replace(/[^a-z0-9]/g, '').includes(targetSearch));
-                        if (match) targetAccount = match;
+                        targetAccount = userAccounts.find(a => (a.Streaming || "").toLowerCase().replace(/[^a-z0-9]/g, '').includes(targetSearch)) || null;
+                    } else if (userAccounts.length === 1) {
+                        targetAccount = userAccounts[0];
+                    } else {
+                        const parseExpMs = (acc) => {
+                            const raw = String(acc.vencimiento || acc.Columna4 || acc.deben || '').trim();
+                            if (!raw) return Infinity;
+                            const iso = raw.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+                            if (iso) return new Date(Number(iso[1]), Number(iso[2]) - 1, Number(iso[3])).getTime();
+                            const dmy = raw.match(/^(\d{1,2})[\/-](\d{1,2})[\/-](\d{2,4})/);
+                            if (dmy) {
+                                const yr = dmy[3].length === 2 ? 2000 + Number(dmy[3]) : Number(dmy[3]);
+                                return new Date(yr, Number(dmy[2]) - 1, Number(dmy[1])).getTime();
+                            }
+                            const parsed = Date.parse(raw);
+                            return Number.isNaN(parsed) ? Infinity : parsed;
+                        };
+                        const nowMs = Date.now();
+                        const threeDaysMs = 3 * 24 * 60 * 60 * 1000;
+                        const dueAccounts = userAccounts.filter(acc => (parseExpMs(acc) - nowMs) <= threeDaysMs);
+                        if (dueAccounts.length === 1) {
+                            targetAccount = dueAccounts[0];
+                        }
                     }
-                    rowNumberToCancel = targetAccount._rowNumber;
+                    if (!targetAccount && userAccounts.length > 1) {
+                        const platList = Array.from(new Set(userAccounts.map(a => a.Streaming || 'Servicio').filter(Boolean))).join(', ');
+                        await message.reply(`🤖 Veo que tienes varias cuentas registradas (*${platList}*). ¿Me confirmas por favor cuál de ellas es la que no deseas renovar o deseas cancelar? 😊`);
+                        return;
+                    }
+                    rowNumberToCancel = (targetAccount || userAccounts[0])._rowNumber;
                 }
 
                 if (rowNumberToCancel) {
