@@ -8282,8 +8282,8 @@ REGLAS:
                                     .map(t => t.trim())
                                     .filter(Boolean);
                                 const histLower = (hist || '').toLowerCase();
-                                const isNewPurchaseIntent = /\b(nueva|nuevo|comprar|compra|adquirir|que\s+vale|cu[aá]nto\s+(vale|cuesta)|precio)\b/i.test(histLower) && !/\b(renovar|renovaci[oó]n)\b/i.test(histLower);
-                                const activeAccounts = !isNewPurchaseIntent ? await getAccountsByPhone(lookupPhone) : [];
+                                const isExplicitAdditionalNew = /\b(otra\s+cuenta|cuenta\s+nueva|cuenta\s+adicional|nueva\s+cuenta|para\s+otra\s+persona)\b/i.test(histLower) && !/\b(renovar|renovaci[oó]n)\b/i.test(histLower);
+                                const activeAccounts = !isExplicitAdditionalNew ? await getAccountsByPhone(lookupPhone) : [];
                                 let matchedRenewalAccounts = [];
                                 if (Array.isArray(activeAccounts) && activeAccounts.length > 0) {
                                     matchedRenewalAccounts = activeAccounts.filter(acc => {
@@ -8303,6 +8303,18 @@ REGLAS:
                                     const { getPlatformPriceFromExcel } = require('./billingService');
                                     const { getPlatformKnowledge } = require('./apiService');
                                     const catalogPlatforms = await getPlatformKnowledge().catch(() => []);
+                                    const ocrAmt = Number(check.amount) || 0;
+                                    if (matchedRenewalAccounts.length > 1 && ocrAmt > 0) {
+                                        const sumAllMatched = matchedRenewalAccounts.reduce((sum, acc) => sum + (Number(getPlatformPriceFromExcel(acc, catalogPlatforms)) || 0), 0);
+                                        if (Math.abs(sumAllMatched - ocrAmt) > 1500) {
+                                            const exactAcc = matchedRenewalAccounts.find(acc => {
+                                                const p = Number(getPlatformPriceFromExcel(acc, catalogPlatforms)) || 0;
+                                                const rawIng = parseFloat(acc['Ingreso Mensual2'] || acc['ingreso mensual'] || acc.precio || 0) || 0;
+                                                return (p > 0 && Math.abs(p - ocrAmt) <= 2000) || (rawIng > 0 && Math.abs(rawIng - ocrAmt) <= 2000);
+                                            });
+                                            if (exactAcc) matchedRenewalAccounts = [exactAcc];
+                                        }
+                                    }
                                     const calculatedRenewalTotal = matchedRenewalAccounts.reduce((sum, acc) => sum + (Number(getPlatformPriceFromExcel(acc, catalogPlatforms)) || 0), 0);
                                     curState.isRenewal = true;
                                     curState.items = matchedRenewalAccounts;
@@ -8318,20 +8330,25 @@ REGLAS:
                                         return pName && (pName === inferredLower || pName.includes(inferredLower) || inferredLower.includes(pName));
                                     });
                                     let inferredPrice = 0;
+                                    let matchedPlan = null;
                                     if (matchedPlat) {
                                         if (Array.isArray(matchedPlat.plans) && matchedPlat.plans.length > 0) {
                                             const ocrAmt = Number(check.amount) || 0;
-                                            const matchingPlan = matchedPlat.plans.find(pl => Number(pl.price) === ocrAmt);
-                                            inferredPrice = matchingPlan ? Number(matchingPlan.price) : (Number(matchedPlat.plans[0].price) || Number(matchedPlat.price) || 0);
+                                            matchedPlan = matchedPlat.plans.find(pl => Number(pl.price) === ocrAmt) || null;
+                                            inferredPrice = matchedPlan ? Number(matchedPlan.price) : (Number(matchedPlat.plans[0].price) || Number(matchedPlat.price) || 0);
                                         } else {
                                             inferredPrice = Number(matchedPlat.price) || 0;
                                         }
                                     }
+                                    const itemName = matchedPlat
+                                        ? (matchedPlan && matchedPlan.name && !String(matchedPlat.name).toLowerCase().includes(String(matchedPlan.name).toLowerCase()) ? `${matchedPlat.name} - ${matchedPlan.name}` : matchedPlat.name)
+                                        : check.inferredPlatform;
                                     curState.isRenewal = false;
-                                    curState.items = [{ name: matchedPlat ? matchedPlat.name : check.inferredPlatform, platform: matchedPlat || { name: check.inferredPlatform }, price: inferredPrice, quantity: 1 }];
+                                    curState.fromOcrReconstruction = true;
+                                    curState.items = [{ name: itemName, platform: matchedPlat || { name: check.inferredPlatform }, chosenPlan: matchedPlan || undefined, price: inferredPrice, quantity: 1 }];
                                     curState.total = inferredPrice > 0 ? inferredPrice : (curState.total || 0);
                                     curState.realPhone = curState.realPhone || realPhone || String(lookupPhone).replace(/\D/g, '');
-                                    console.log(`[Payment Receipt Universal Bypass] 🛒 Contexto de compra nueva reconstruido desde OCR para @${userId}: ${check.inferredPlatform} (Total esperado: ${curState.total})`);
+                                    console.log(`[Payment Receipt Universal Bypass] 🛒 Contexto de compra nueva reconstruido desde OCR para @${userId}: ${itemName} (Total esperado: ${curState.total})`);
                                 }
                             } catch (accErr) {
                                 console.warn('[Payment Receipt Universal Bypass] Error reconstruyendo renovación desde Excel:', accErr.message);
@@ -11036,15 +11053,20 @@ REGLAS:
                                 const shouldAskNetflixOperator = (st, accs, explicitNew) => {
                                     if (!st || st.isRenewal) return false;
                                     const itemsList = Array.isArray(st.items) ? st.items : [];
-                                    const hasNetflixItem = itemsList.some(item => {
+                                    const isNetflixStandardItem = (item) => {
+                                        if (!item) return false;
                                         const name = (item.Streaming || (item.platform ? item.platform.name : "") || item.name || "").toLowerCase();
-                                        return name.includes('netflix') && !name.includes('extra');
-                                    });
+                                        if (!name.includes('netflix') || name.includes('extra')) return false;
+                                        const planName = ((item.chosenPlan && item.chosenPlan.name) || item.planName || "").toLowerCase();
+                                        if (planName.includes('extra')) return false;
+                                        if (item.chosenPlan && item.chosenPlan.isPersonalEmail === true) return false;
+                                        const itemPrice = Number((item.chosenPlan && item.chosenPlan.price) || item.price || 0);
+                                        if (itemPrice === 18000 || Number(st.total) === 18000 || Number(st.checkAmount) === 18000) return false;
+                                        return true;
+                                    };
+                                    const hasNetflixItem = itemsList.some(isNetflixStandardItem);
                                     if (!hasNetflixItem) return false;
-                                    const hasExistingNetflixRow = itemsList.some(item => {
-                                        const name = (item.Streaming || (item.platform ? item.platform.name : "") || item.name || "").toLowerCase();
-                                        return name.includes('netflix') && !name.includes('extra') && (item.rowNumber || item._rowNumber || item.correo);
-                                    });
+                                    const hasExistingNetflixRow = itemsList.some(item => isNetflixStandardItem(item) && (item.rowNumber || item._rowNumber || item.correo));
                                     if (hasExistingNetflixRow && !explicitNew) return false;
                                     const hasActiveNetflixAcc = Array.isArray(accs) && accs.some(acc => {
                                         const s = (acc.Streaming || acc.Plataforma || "").toLowerCase();
@@ -15104,8 +15126,15 @@ async function handleAwaitingPaymentConfirmation(message, userId, isMedia = fals
                             let hasNetflix = false;
                             if (stateData.items && Array.isArray(stateData.items)) {
                                 hasNetflix = stateData.items.some(item => {
+                                    if (!item) return false;
                                     const name = (item.Streaming || (item.platform ? item.platform.name : "") || item.name || "").toLowerCase();
-                                    return name.includes('netflix') && !name.includes('extra');
+                                    if (!name.includes('netflix') || name.includes('extra')) return false;
+                                    const planName = ((item.chosenPlan && item.chosenPlan.name) || item.planName || "").toLowerCase();
+                                    if (planName.includes('extra')) return false;
+                                    if (item.chosenPlan && item.chosenPlan.isPersonalEmail === true) return false;
+                                    const itemPrice = Number((item.chosenPlan && item.chosenPlan.price) || item.price || 0);
+                                    if (itemPrice === 18000 || Number(stateData.total) === 18000 || Number(totalPaidSoFar) === 18000) return false;
+                                    return true;
                                 });
                             }
 

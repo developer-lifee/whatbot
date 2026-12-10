@@ -1077,14 +1077,35 @@ async function adjustDurationToMatchAmount(stateData, paidAmount, userId) {
                         if (matchedM) break;
                     }
                 }
-                console.log(`[Duration Adjuster] 🎯 Respetando selección previa del contexto del chat: ${stateData.items.map(i => i.Streaming || i.name).join(', ')} ($${paidAmount}${stateData.durationMonths > 1 ? `, ${stateData.durationMonths} meses` : ''}).`);
-                stateData.total = paidAmount;
-                stateData.leftoverAmount = 0;
-                return;
+                let shouldSkipEarlyReturnForRenewal = false;
+                if (stateData.fromOcrReconstruction && !stateData.isRenewal) {
+                    try {
+                        const phoneCheck = await resolveRealPhoneFromJid(userId);
+                        const accsCheck = await getAccountsByPhone(phoneCheck);
+                        if (Array.isArray(accsCheck) && accsCheck.length > 0) {
+                            const itemNames = stateData.items.map(i => String(i.Streaming || (i.platform && i.platform.name) || i.name || '').toLowerCase());
+                            const hasMatchingActive = accsCheck.some(acc => {
+                                const st = String(acc.Streaming || '').toLowerCase().trim();
+                                const base = st.split(/[\s+(]/)[0].replace(/[^a-z0-9]/g, '');
+                                return base.length >= 3 && itemNames.some(n => n.includes(base) || st.includes(n));
+                            });
+                            if (hasMatchingActive) {
+                                shouldSkipEarlyReturnForRenewal = true;
+                                console.log(`[Duration Adjuster] 🔄 Reconstrucción OCR coincide con cuenta activa en Excel para @${userId}; evaluando renovación.`);
+                            }
+                        }
+                    } catch (_) { }
+                }
+                if (!shouldSkipEarlyReturnForRenewal) {
+                    console.log(`[Duration Adjuster] 🎯 Respetando selección previa del contexto del chat: ${stateData.items.map(i => i.Streaming || i.name).join(', ')} (${paidAmount}${stateData.durationMonths > 1 ? `, ${stateData.durationMonths} meses` : ''}).`);
+                    stateData.total = paidAmount;
+                    stateData.leftoverAmount = 0;
+                    return;
+                }
             }
 
             // Si es una COMPRA NUEVA (1 ítem) y el monto pagado coincide con otro plan válido de la misma plataforma (ej: $5.000 para Microsoft Compartida, $150.000 para Platzi Trimestral)
-            if (!stateData.isRenewal && stateData.items.length === 1) {
+            if (!stateData.isRenewal && !stateData.fromOcrReconstruction && stateData.items.length === 1) {
                 const singleItem = stateData.items[0];
                 const platformObj = singleItem.platform;
                 if (platformObj && Array.isArray(platformObj.plans)) {
