@@ -1287,6 +1287,61 @@ app.get('/api/admin/system-health', async (req, res) => {
     }
 });
 
+// Proxy ligero hacia worker Baileys de la línea 310 (127.0.0.1:3005)
+app.get('/api/admin/baileys-310/status', async (req, res) => {
+    try {
+        const r = await fetch('http://127.0.0.1:3005/status', { signal: AbortSignal.timeout(4000) });
+        const d = await r.json();
+        res.json(d);
+    } catch (e) {
+        res.status(503).json({ success: false, status: 'OFFLINE', error: e.message });
+    }
+});
+
+app.get('/api/admin/baileys-310/qr', async (req, res) => {
+    const pass = String(req.query.password || req.headers['x-admin-password'] || '').trim();
+    if (pass !== 'admin123') {
+        return res.status(401).send('Unauthorized');
+    }
+    try {
+        const r = await fetch('http://127.0.0.1:3005/qr', { signal: AbortSignal.timeout(4000) });
+        const html = await r.text();
+        res.setHeader('Content-Type', 'text/html; charset=utf-8');
+        res.send(html);
+    } catch (e) {
+        res.status(503).send(`<h3>Worker Baileys 310 no disponible: ${e.message}</h3>`);
+    }
+});
+
+app.post('/internal/baileys-310/mark-ticket', express.json(), (req, res) => {
+    try {
+        const { phone, jid, lastMessage, name, state } = req.body || {};
+        const key = String(jid || (phone ? `${String(phone).replace(/\D/g, '')}@c.us` : '')).trim();
+        if (!key) return res.status(400).json({ success: false, message: 'phone o jid requerido' });
+        const prev = userStates.get(key) || {};
+        const nextState = {
+            ...prev,
+            realPhone: phone ? String(phone).replace(/\D/g, '') : prev.realPhone,
+            nombre: name || prev.nombre,
+            sourceLine: '310',
+            lastMessage: lastMessage ? String(lastMessage).slice(0, 500) : prev.lastMessage,
+            lastMessageTime: Date.now()
+        };
+        if (state === 'waiting_human') {
+            nextState.state = 'waiting_human';
+            nextState.waiting_human_mode = prev.waiting_human_mode || 'bot';
+            if (!nextState.clientWaitingSince) nextState.clientWaitingSince = Date.now();
+        } else if (!nextState.state) {
+            nextState.state = 'bot_active';
+        }
+        userStates.set(key, nextState);
+        if (typeof saveUserStates === 'function') saveUserStates();
+        res.json({ success: true, key, sourceLine: '310' });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
 app.post('/api/admin/onedrive/renew', async (req, res) => {
     try {
         const { startOneDriveRenewal } = require('./oneDriveAuthService');
@@ -2778,6 +2833,7 @@ app.get('/api/admin/tickets', async (req, res) => {
                 isProbablyFinished,
                 summary,
                 waitingHumanMode: typeof state === 'object' ? (state.waiting_human_mode || 'bot') : 'bot',
+                sourceLine: (typeof state === 'object' && state.sourceLine === '310') ? '310' : '311',
                 queuePosition,
                 accounts: accounts.map(a => ({
                     streaming: a.Streaming || a.streaming || '',
@@ -4330,30 +4386,79 @@ app.post('/api/admin/chat-messages/sync', async (req, res) => {
 
 app.post('/api/admin/chat-messages/send', async (req, res) => {
     try {
-        const { phone, message, emoji, agentName, password } = req.body;
+        const { phone, message, emoji, agentName, password, fromLine } = req.body;
         if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
         if (!phone || !message) return res.status(400).json({ success: false, message: 'Faltan campos obligatorios' });
-
-        if (!client || !client.info) {
-            return res.status(503).json({ success: false, message: 'WhatsApp client is not ready' });
-        }
-
-        const targetChatId = await resolveJidForPhone(phone);
 
         // Concatenar el emoji del asesor si está presente
         const prefix = emoji ? `${emoji.trim()} ` : "";
         const finalMessage = prefix + message;
 
+        let targetChatId = String(phone).trim();
+        if (client && client.info) {
+            try {
+                targetChatId = await resolveJidForPhone(phone);
+            } catch (_) {}
+        }
+        const currentState = userStates.get(targetChatId) || userStates.get(phone) || {};
+        const effectiveLine = fromLine === '310'
+            ? '310'
+            : (fromLine === '311' ? '311' : (currentState.sourceLine === '310' ? '310' : '311'));
+
+        if (effectiveLine === '310') {
+            const targetPhoneOrJid = currentState.realPhone || targetChatId || phone;
+            const bRes = await fetch('http://127.0.0.1:3005/send', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ phone: targetPhoneOrJid, message: finalMessage }),
+                signal: AbortSignal.timeout(12000)
+            });
+            const bData = await bRes.json().catch(() => null);
+            if (!bRes.ok || !bData?.success) {
+                return res.status(bRes.status || 503).json({
+                    success: false,
+                    message: bData?.message || 'Error enviando mensaje por Línea 310 (Baileys).'
+                });
+            }
+
+            userStates.set(targetChatId, {
+                ...currentState,
+                state: 'waiting_human',
+                waitingCount: 0,
+                lastHumanInteraction: Date.now(),
+                waiting_human_mode: 'advisor',
+                sourceLine: '310',
+                agent: agentName || currentState.agent || null,
+                lastMessage: finalMessage,
+                lastMessageTime: Date.now()
+            });
+            if (typeof saveUserStates === 'function') saveUserStates();
+            if (global.supportQueue) {
+                const qIdx = global.supportQueue.indexOf(targetChatId);
+                if (qIdx !== -1) global.supportQueue.splice(qIdx, 1);
+            }
+            return res.json({
+                success: true,
+                message: 'Mensaje enviado por Línea 310 (Baileys)',
+                sentFromLine: '310',
+                sentFromPhone: bData.sentFromPhone || '573107946794'
+            });
+        }
+
+        if (!client || !client.info) {
+            return res.status(503).json({ success: false, message: 'WhatsApp client (311) is not ready' });
+        }
+
         await client.sendMessage(targetChatId, finalMessage);
 
         // Silenciar el bot para este usuario (modo advisor) ya que hay interacción manual
-        const currentState = userStates.get(targetChatId) || {};
         userStates.set(targetChatId, {
             ...currentState,
             state: 'waiting_human',
             waitingCount: 0,
             lastHumanInteraction: Date.now(),
             waiting_human_mode: 'advisor',
+            sourceLine: '311',
             agent: agentName || currentState.agent || null,
             lastMessage: finalMessage,
             lastMessageTime: Date.now()
@@ -4365,7 +4470,12 @@ app.post('/api/admin/chat-messages/send', async (req, res) => {
             if (qIdx !== -1) global.supportQueue.splice(qIdx, 1);
         }
 
-        res.json({ success: true, message: 'Mensaje enviado correctamente' });
+        res.json({
+            success: true,
+            message: 'Mensaje enviado correctamente',
+            sentFromLine: '311',
+            sentFromPhone: '573118587974'
+        });
     } catch (e) {
         res.status(500).json({ success: false, message: e.message });
     }

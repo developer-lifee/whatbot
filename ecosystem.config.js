@@ -57,6 +57,19 @@ module.exports = {
       max_memory_restart: '500M',
       restart_delay: 1500,
       kill_timeout: 8000
+    },
+    {
+      name: 'whatbot-310-baileys',
+      script: 'baileys310Worker.js',
+      cwd: '/root/whatbot',
+      env: {
+        NODE_ENV: 'production',
+        PORT: 3005,
+        WA_WORKER_URL: 'http://127.0.0.1:3001'
+      },
+      max_memory_restart: '350M',
+      restart_delay: 2500,
+      kill_timeout: 5000
     }
   ]
 };
