@@ -127,17 +127,17 @@ const DOCUMENT_ANTHROPIC_TOOLS = [
   {
     name: 'create_document',
     description:
-      'Genera un documento real descargable en el servidor (.docx Word, .xlsx Excel, .csv, .md, .txt o .html) a partir de contenido estructurado y devuelve un enlace directo de descarga para el usuario.',
+      'Genera un documento real descargable en el servidor (.docx Word, .pdf PDF, .xlsx Excel, .csv, .md, .txt o .html) a partir de contenido estructurado y devuelve un enlace directo de descarga para el usuario.',
     input_schema: {
       type: 'object',
       properties: {
         filename: {
           type: 'string',
-          description: 'Nombre del archivo con su extensión, ej: informe_ventas.docx o presupuesto.xlsx'
+          description: 'Nombre del archivo con su extensión, ej: informe_ventas.docx, contrato.pdf o presupuesto.xlsx'
         },
         format: {
           type: 'string',
-          enum: ['docx', 'xlsx', 'csv', 'md', 'txt', 'html'],
+          enum: ['docx', 'pdf', 'xlsx', 'csv', 'md', 'txt', 'html'],
           description: 'Formato de salida del documento.'
         },
         title: {
@@ -147,7 +147,7 @@ const DOCUMENT_ANTHROPIC_TOOLS = [
         content: {
           type: 'string',
           description:
-            'Contenido completo. Para docx/md/txt/html usar Markdown limpio (títulos #, ##, ###, listas - o 1., **negritas**, *cursivas* y tablas | a | b |). Para xlsx/csv enviar JSON {"sheets":[{"name":"Hoja1","rows":[["Col1","Col2"],["val1","val2"]]}]} o tabla Markdown o CSV.'
+            'Contenido completo. Para docx/pdf/md/txt/html usar Markdown limpio (títulos #, ##, ###, listas - o 1., **negritas**, *cursivas* y tablas | a | b |). Para xlsx/csv enviar JSON {"sheets":[{"name":"Hoja1","rows":[["Col1","Col2"],["val1","val2"]]}]} o tabla Markdown o CSV.'
         }
       },
       required: ['filename', 'format', 'content']
@@ -180,7 +180,7 @@ function parseMarkdownInlineRuns(text, TextRun) {
 }
 
 async function generateWorkspaceDocument({ userId, filename, format, title = '', content = '' }) {
-  const safeFormat = ['docx', 'xlsx', 'csv', 'md', 'txt', 'html'].includes(String(format || '').toLowerCase())
+  const safeFormat = ['docx', 'pdf', 'xlsx', 'csv', 'md', 'txt', 'html'].includes(String(format || '').toLowerCase())
     ? String(format).toLowerCase()
     : 'docx';
   let cleanFilename = String(filename || `documento.${safeFormat}`)
@@ -307,6 +307,135 @@ async function generateWorkspaceDocument({ userId, filename, format, title = '',
     });
     fileBuffer = await Packer.toBuffer(doc);
     mimeType = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+  } else if (safeFormat === 'pdf') {
+    const PDFDocument = require('pdfkit');
+    const cleanTitle = String(title || '').trim();
+    const lines = String(content || '').replace(/\r\n/g, '\n').split('\n');
+    const stripInlineMd = (s) => String(s || '').replace(/\*\*([^*]+)\*\*/g, '$1').replace(/\*([^*]+)\*/g, '$1').replace(/`([^`]+)`/g, '$1');
+
+    fileBuffer = await new Promise((resolve, reject) => {
+      const pdfDoc = new PDFDocument({ size: 'A4', margin: 50 });
+      const chunks = [];
+      pdfDoc.on('data', (c) => chunks.push(c));
+      pdfDoc.on('end', () => resolve(Buffer.concat(chunks)));
+      pdfDoc.on('error', reject);
+
+      const pageWidth = pdfDoc.page.width - pdfDoc.page.margins.left - pdfDoc.page.margins.right;
+      const writeMixedRuns = (rawLine, opts = {}) => {
+        const segments = String(rawLine || '').split(/(\*\*[^*]+\*\*)/g).filter(Boolean);
+        if (segments.length <= 1) {
+          const isBold = segments[0]?.startsWith('**') && segments[0]?.endsWith('**');
+          pdfDoc
+            .font(isBold ? 'Helvetica-Bold' : 'Helvetica')
+            .fontSize(opts.fontSize || 10.5)
+            .text(stripInlineMd(rawLine), { align: 'left', ...opts });
+          return;
+        }
+        segments.forEach((seg, idx) => {
+          const isBold = seg.startsWith('**') && seg.endsWith('**');
+          const txt = stripInlineMd(seg);
+          const isLast = idx === segments.length - 1;
+          pdfDoc
+            .font(isBold ? 'Helvetica-Bold' : 'Helvetica')
+            .fontSize(opts.fontSize || 10.5)
+            .text(txt, { continued: !isLast, align: 'left', ...opts });
+        });
+      };
+
+      const firstNonEmpty = lines.find((l) => l.trim().length > 0) || '';
+      if (cleanTitle && !firstNonEmpty.trim().startsWith('# ')) {
+        pdfDoc.font('Helvetica-Bold').fontSize(18).fillColor('#111827').text(stripInlineMd(cleanTitle));
+        pdfDoc.moveDown(0.5);
+      }
+
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        const trimmed = line.trim();
+        if (!trimmed) {
+          pdfDoc.moveDown(0.35);
+          continue;
+        }
+        if (/^[-*_]{3,}$/.test(trimmed)) {
+          const y = pdfDoc.y + 4;
+          pdfDoc.moveTo(50, y).lineTo(50 + pageWidth, y).strokeColor('#d1d5db').lineWidth(0.7).stroke();
+          pdfDoc.moveDown(0.5);
+          continue;
+        }
+
+        // Tabla Markdown
+        if (
+          trimmed.startsWith('|') &&
+          trimmed.endsWith('|') &&
+          i + 1 < lines.length &&
+          /^\|[\s:|-]+\|$/.test(lines[i + 1].trim())
+        ) {
+          const parseRow = (r) => r.trim().slice(1, -1).split('|').map((c) => stripInlineMd(c.trim()));
+          const headers = parseRow(lines[i]);
+          i += 2;
+          const bodyRows = [];
+          while (i < lines.length && lines[i].trim().startsWith('|') && lines[i].trim().endsWith('|')) {
+            bodyRows.push(parseRow(lines[i]));
+            i++;
+          }
+          i -= 1;
+
+          const colCount = Math.max(1, headers.length);
+          const colW = pageWidth / colCount;
+          const drawRow = (cells, isHeader = false) => {
+            if (pdfDoc.y > pdfDoc.page.height - 80) pdfDoc.addPage();
+            const startY = pdfDoc.y;
+            const heights = cells.map((c) =>
+              pdfDoc.font(isHeader ? 'Helvetica-Bold' : 'Helvetica').fontSize(9).heightOfString(String(c || ''), { width: colW - 8 })
+            );
+            const rowH = Math.max(20, Math.max(...heights) + 10);
+            if (isHeader) {
+              pdfDoc.rect(50, startY, pageWidth, rowH).fillAndStroke('#f3f4f6', '#d1d5db');
+            } else {
+              pdfDoc.rect(50, startY, pageWidth, rowH).strokeColor('#e5e7eb').stroke();
+            }
+            cells.forEach((cell, cIdx) => {
+              pdfDoc
+                .fillColor('#111827')
+                .font(isHeader ? 'Helvetica-Bold' : 'Helvetica')
+                .fontSize(9)
+                .text(String(cell || ''), 54 + cIdx * colW, startY + 5, { width: colW - 8 });
+            });
+            pdfDoc.y = startY + rowH;
+            pdfDoc.x = 50;
+          };
+          drawRow(headers, true);
+          bodyRows.forEach((r) => drawRow(headers.map((_, idx) => r[idx] || ''), false));
+          pdfDoc.moveDown(0.5);
+          continue;
+        }
+
+        pdfDoc.fillColor('#111827');
+        if (trimmed.startsWith('### ')) {
+          pdfDoc.moveDown(0.25);
+          pdfDoc.font('Helvetica-Bold').fontSize(12).text(stripInlineMd(trimmed.slice(4)));
+          pdfDoc.moveDown(0.2);
+        } else if (trimmed.startsWith('## ')) {
+          pdfDoc.moveDown(0.35);
+          pdfDoc.font('Helvetica-Bold').fontSize(14).text(stripInlineMd(trimmed.slice(3)));
+          pdfDoc.moveDown(0.25);
+        } else if (trimmed.startsWith('# ')) {
+          pdfDoc.moveDown(0.4);
+          pdfDoc.font('Helvetica-Bold').fontSize(17).text(stripInlineMd(trimmed.slice(2)));
+          pdfDoc.moveDown(0.3);
+        } else if (/^[-*•]\s+/.test(trimmed)) {
+          writeMixedRuns(`• ${trimmed.replace(/^[-*•]\s+/, '')}`, { indent: 12, fontSize: 10.5 });
+          pdfDoc.moveDown(0.15);
+        } else if (/^\d+\.\s+/.test(trimmed)) {
+          writeMixedRuns(trimmed, { indent: 12, fontSize: 10.5 });
+          pdfDoc.moveDown(0.15);
+        } else {
+          writeMixedRuns(line, { fontSize: 10.5 });
+          pdfDoc.moveDown(0.25);
+        }
+      }
+      pdfDoc.end();
+    });
+    mimeType = 'application/pdf';
   } else if (safeFormat === 'xlsx') {
     const XLSX = require('xlsx');
     const wb = XLSX.utils.book_new();
@@ -1144,7 +1273,7 @@ function buildClaudeSystemPrompt({
     'Tienes acceso nativo a internet en tiempo real mediante `web_search` (búsqueda web actualizada) y `web_fetch` (leer el contenido de cualquier URL pública o documentación), incluso cuando el usuario escribe desde el celular sin PC conectado. Úsalos siempre que necesites información actualizada, precios, noticias o revisar enlaces que comparta el usuario.',
     'Responde siempre en el idioma en el que te escriba el usuario (por defecto español claro y natural).',
     'Cuando entregues código fuente completo o componentes HTML/SVG, colócalos dentro de bloques Markdown con su lenguaje explícito (```html, ```svg, ```tsx, ```python, etc.) para que el usuario pueda previsualizarlos en Artifacts. Para texto normal, listas o tablas, respóndelos directamente en Markdown (usa tablas Markdown estándar con | y ---; NO encierres texto normal ni tablas dentro de bloques ```text o ```plaintext).',
-    'Cuando el usuario te pida generar, crear, redactar o exportar un documento descargable (Word .docx, Excel .xlsx, CSV, HTML, Markdown o TXT), llama SIEMPRE a la herramienta `create_document` para construir el archivo real e incluye en tu respuesta final el enlace Markdown exacto de descarga que te devuelva la herramienta (ej. [📥 Descargar documento.docx](/api/claude-workspace/files/...)).'
+    'Cuando el usuario te pida generar, crear, redactar o exportar un documento descargable (Word .docx, PDF .pdf, Excel .xlsx, CSV, HTML, Markdown o TXT), llama SIEMPRE a la herramienta `create_document` para construir el archivo real e incluye en tu respuesta final el enlace Markdown exacto de descarga que te devuelva la herramienta (ej. [📥 Descargar documento.pdf](/api/claude-workspace/files/...)).'
   ];
 
   if (verbosity === 'concise') {
@@ -1240,7 +1369,7 @@ async function buildAnthropicContentParts(text, attachments = []) {
       } else {
         const sizeMb = (pdfBuf.length / (1024 * 1024)).toFixed(1);
         try {
-          const pdfParse = require('pdf-parse');
+          const pdfParse = require('pdf-parse/lib/pdf-parse.js');
           const parsed = await pdfParse(pdfBuf);
           const extracted = String(parsed?.text || '').trim();
           const pages = parsed?.numpages || '?';
@@ -2667,10 +2796,10 @@ function registerClaudeWorkspaceRoutes(app) {
       // Garantizar margen suficiente para documentos largos / HTML / SVG incluso con Pensar: Profundo (output_tokens incluye thinking)
       const maxTokens =
         thinkingLevel === 'high'
-          ? 16384
+          ? 32768
           : thinkingLevel === 'medium' || thinkingLevel === 'low'
-            ? 12288
-            : 8192;
+            ? 16384
+            : 12288;
 
       const pcBridgeInfo = usePcBridge && Number(user.cli_enabled ?? 1) === 1 ? getPcBridgeInfo(user.id) : null;
       const pcToolsActive = Boolean(pcBridgeInfo && pcBridgeInfo.online);
