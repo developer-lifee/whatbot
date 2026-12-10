@@ -1,4 +1,7 @@
 require('dotenv').config();
+if (!globalThis.crypto) {
+  globalThis.crypto = require('crypto').webcrypto;
+}
 const fs = require('fs');
 const path = require('path');
 const express = require('express');
