@@ -1766,6 +1766,12 @@ function cleanWhatsAppFormatting(text) {
 }
 
 async function generateEmpatheticFallback(messageContent, isMedia, chatHistory = "", mediaData = null, userAccounts = [], userId = null, userStates = null, precomputedMediaDescription = null, extraContext = null) {
+  const quotedContextMatch = (messageContent || "").match(/\[Respondiendo a ([^\]]+)\]/i);
+  if (quotedContextMatch) {
+    const quotedRule = `\n[REGLA OBLIGATORIA DE CONTEXTO CITADO: El cliente está respondiendo directamente a (${quotedContextMatch[1]}). DEBES identificar la plataforma mencionada en ese estado/mensaje citado o en la imagen adjunta y responder EXCLUSIVAMENTE sobre esa plataforma, nunca asumas otra plataforma diferente como Claude.]`;
+    messageContent = `${messageContent}${quotedRule}`;
+    extraContext = extraContext ? `${extraContext}\n${quotedRule}` : quotedRule;
+  }
   const trimmedMsg = (messageContent || "").trim();
   const lowerMsg = (messageContent || "").toLowerCase();
   const hasVisualOrMedia = Boolean(

@@ -11465,6 +11465,37 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
     // Si no hay media, o no fue interceptado como pago, evaluamos el texto combinado
     const inputToUse = combinedBody || message.body || "";
 
+    // Extraer contexto de mensaje o Estado de WhatsApp citado (para identificar plataforma en respuestas a estados)
+    let quotedContextText = "";
+    let quotedMediaItem = null;
+    if (message && message.hasQuotedMsg) {
+        try {
+            const quotedMsg = await message.getQuotedMessage();
+            if (quotedMsg) {
+                const qFrom = String(quotedMsg.from || (quotedMsg.id && quotedMsg.id.remote) || "");
+                const isStatusReply = qFrom.includes("status@broadcast") || Boolean(quotedMsg.isStatus);
+                const qBody = String(quotedMsg.body || quotedMsg.caption || "").trim();
+                const qLabel = isStatusReply ? "Estado de WhatsApp" : (quotedMsg.fromMe ? "mensaje anterior del bot/asesor" : "mensaje citado");
+                if (qBody) {
+                    quotedContextText = `[Respondiendo a ${qLabel}: "${qBody.slice(0, 600)}"]`;
+                } else if (quotedMsg.hasMedia) {
+                    quotedContextText = `[Respondiendo a imagen/publicación de ${qLabel}]`;
+                }
+                if (quotedMsg.hasMedia && !(mediaData && mediaData.length > 0)) {
+                    const qMedia = await quotedMsg.downloadMedia().catch(() => null);
+                    if (qMedia && qMedia.data && qMedia.mimetype && qMedia.mimetype.startsWith("image/")) {
+                        quotedMediaItem = { data: qMedia.data, mimeType: qMedia.mimetype };
+                    }
+                }
+                if (quotedContextText) {
+                    console.log(`[Quoted Context] ${quotedContextText}`);
+                }
+            }
+        } catch (qErr) {
+            console.warn("[Quoted Context] Error leyendo mensaje/estado citado:", qErr.message);
+        }
+    }
+
     // --- CONTEXTO DE CLIENTE ---
     const phoneNumber = (realPhone || userId).replace('@c.us', '').replace('@lid', '').replace(/\D/g, '');
     try {
@@ -11575,8 +11606,10 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
     if (cleanDigits) lastResponseTimestamps.set(cleanDigits, entryData);
     if (originalChatJid) lastResponseTimestamps.set(originalChatJid, entryData);
 
-    const timedHist = `[ESTE MENSAJE LLEGÓ HACE ${messageAgeMinutes} MINUTOS]\n${hist}`;
-    const detection = await detectInitialIntent(inputToUse, timedHist, (mediaData && mediaData.length > 0) ? mediaData[0] : null, userAccounts);
+    const timedHist = `[ESTE MENSAJE LLEGÓ HACE ${messageAgeMinutes} MINUTOS]${quotedContextText ? `\n${quotedContextText}` : ''}\n${hist}`;
+    const inputWithQuotedContext = quotedContextText ? `${quotedContextText}\n${inputToUse}` : inputToUse;
+    const mediaForIntent = (mediaData && mediaData.length > 0) ? mediaData[0] : quotedMediaItem;
+    const detection = await detectInitialIntent(inputWithQuotedContext, timedHist, mediaForIntent, userAccounts);
 
     // CAPA 1 + CAPA 2: Contexto unificado (texto completo + media + historial + cuentas + perfiles hermanos) y Decisor abierto
     const turnContext = await buildTurnContext({
@@ -11936,7 +11969,10 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
     // --- NUEVO: INTERCEPTAR SUBINTENCIONES / FLUJOS DE PARÉNTESIS ---
     if (detection.intent === 'duda_contexto') {
         console.log(`[Sub-Intent / Parentesis] Duda de contexto detectada para @${userId.replace('@c.us', '')} en estado '${currentState || 'undefined'}'. Respondiendo con fallback sin alterar estado.`);
-        const fallbackResult = await generateEmpatheticFallback(inputToUse, isMedia, hist, (mediaData && mediaData.length > 0) ? mediaData[0] : null, userAccounts, userId, userStates);
+        const fallbackInput = quotedContextText ? `${quotedContextText}\n${inputToUse}` : inputToUse;
+        const fallbackHist = quotedContextText ? `${hist}\n${quotedContextText}` : hist;
+        const fallbackMedia = (mediaData && mediaData.length > 0) ? mediaData[0] : quotedMediaItem;
+        const fallbackResult = await generateEmpatheticFallback(fallbackInput, isMedia || Boolean(quotedMediaItem), fallbackHist, fallbackMedia, userAccounts, userId, userStates);
         if (typeof fallbackResult === 'string') {
             await safeReply(message, fallbackResult, userId);
         } else {
