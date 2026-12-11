@@ -1773,8 +1773,30 @@ async function ensureWWebJSInjected(clientInstance) {
     }
 }
 
+let webSalesRenewalColumnsEnsured = false;
+async function ensureWebSalesRenewalColumns(dbPool) {
+    if (webSalesRenewalColumnsEnsured || !dbPool) return;
+    const alterStatements = [
+        'ALTER TABLE web_sales_pending ADD COLUMN payment_link VARCHAR(255) NULL',
+        'ALTER TABLE web_sales_pending ADD COLUMN is_renewal TINYINT(1) DEFAULT 0',
+        'ALTER TABLE web_sales_pending ADD COLUMN target_row INT NULL',
+        'ALTER TABLE web_sales_pending ADD COLUMN duration_months INT DEFAULT 1'
+    ];
+    for (const sql of alterStatements) {
+        try {
+            await dbPool.query(sql);
+        } catch (err) {
+            if (err && err.code !== 'ER_DUP_FIELDNAME' && !String(err.message || '').includes('Duplicate column')) {
+                console.warn('[Migration] Error agregando columna a web_sales_pending:', err.message);
+            }
+        }
+    }
+    webSalesRenewalColumnsEnsured = true;
+}
+
 async function approveBoldOrder(orderId) {
     const { pool } = require('./database');
+    await ensureWebSalesRenewalColumns(pool);
     const [approvedRows] = await pool.query('SELECT * FROM web_sales_approved WHERE order_id = ?', [orderId]);
     if (approvedRows.length > 0) {
         return { status: 'APPROVED', sale: approvedRows[0] };
@@ -1800,22 +1822,41 @@ async function approveBoldOrder(orderId) {
     }
     const numericPhone = parseInt(formattedPhone) || 0;
 
+    const isRenewalOrder = Boolean(Number(customerData.is_renewal));
+    const parsedTargetRow = parseInt(customerData.target_row, 10);
+    const explicitMonths = parseInt(customerData.duration_months, 10);
+
     let durationMonths = 1;
     let subscriptionType = 'mensual';
-    const platLower = (customerData.platformName || '').toLowerCase();
-    if (platLower.includes('3 meses') || platLower.includes('3 mes') || platLower.includes('trimestral')) {
-        durationMonths = 3;
-        subscriptionType = 'trimestral';
-    } else if (platLower.includes('6 meses') || platLower.includes('6 mes') || platLower.includes('semestral')) {
-        durationMonths = 6;
-        subscriptionType = 'semestral';
-    } else if (platLower.includes('12 meses') || platLower.includes('1 año') || platLower.includes('anual') || platLower.includes('ano')) {
-        durationMonths = 12;
-        subscriptionType = 'anual';
+    if (!isNaN(explicitMonths) && explicitMonths >= 1) {
+        durationMonths = explicitMonths;
+        if (durationMonths === 12) subscriptionType = 'anual';
+        else if (durationMonths === 6) subscriptionType = 'semestral';
+        else if (durationMonths === 3) subscriptionType = 'trimestral';
+    } else {
+        const platLower = (customerData.platformName || '').toLowerCase();
+        if (platLower.includes('3 meses') || platLower.includes('3 mes') || platLower.includes('trimestral')) {
+            durationMonths = 3;
+            subscriptionType = 'trimestral';
+        } else if (platLower.includes('6 meses') || platLower.includes('6 mes') || platLower.includes('semestral')) {
+            durationMonths = 6;
+            subscriptionType = 'semestral';
+        } else if (platLower.includes('12 meses') || platLower.includes('1 año') || platLower.includes('anual') || platLower.includes('ano')) {
+            durationMonths = 12;
+            subscriptionType = 'anual';
+        }
     }
 
+    const baseOrderItem = {
+        platform: { name: customerData.platformName },
+        months: durationMonths,
+        ...(!isNaN(parsedTargetRow) && parsedTargetRow > 0 ? { rowNumber: parsedTargetRow, _rowNumber: parsedTargetRow } : {})
+    };
+
     const userState = {
-        items: [{ platform: { name: customerData.platformName } }],
+        items: [baseOrderItem],
+        isRenewal: isRenewalOrder,
+        total: Number(customerData.amount) || 0,
         subscriptionType: subscriptionType,
         durationMonths: durationMonths,
         nombre: `${customerData.firstName} ${customerData.lastName}`,
@@ -1869,13 +1910,15 @@ async function approveBoldOrder(orderId) {
         return parts.join('\n\n');
     };
 
+    const isAllRenewals = isRenewalOrder || (results.length > 0 && results.every(r => r.type === 'renewal'));
+
     // Intentar entrega por WhatsApp de forma segura sin abortar la aprobación en BD si falla el socket
     try {
         if (client && client.pupPage) {
             await ensureWWebJSInjected(client);
         }
 
-        if (hasAnyCredentials) {
+        if (hasAnyCredentials && !(isAllRenewals && manualItems.length === 0)) {
             const deliveredSuccess = results.filter(res => res.status === 'success' && res.correo);
             const hasClaudeWorkspace = deliveredSuccess.some(res => res.isClaudeWorkspace);
             const onlyClaudeWorkspace = deliveredSuccess.length > 0 && deliveredSuccess.every(res => res.isClaudeWorkspace);
@@ -2013,7 +2056,10 @@ async function approveBoldOrder(orderId) {
                 await applyLabelToChat(phoneId, client, ['pago', 'revisión', 'manual']).catch(() => { });
             } else if (renewalItems.length > 0) {
                 const targetPhoneId = (renewalItems[0].targetPhoneId && renewalItems[0].targetPhoneId.includes('@')) ? renewalItems[0].targetPhoneId : phoneId;
-                const renewalPlats = renewalItems.map(item => item.name.toUpperCase()).join(', ');
+                const renewalPlats = renewalItems.map(item => {
+                    const pName = (item.name || customerData.platformName || '').toUpperCase();
+                    return item.correo ? `${pName} (${item.correo})` : pName;
+                }).join(', ');
                 const venc = renewalItems[0].vencimiento || "";
                 const vencLine = venc ? `\n📅 *Nueva fecha de vencimiento:* ${venc}` : "";
                 const successMsg = `🤖 ¡Tu pago ha sido verificado con éxito! 🎉\n\nTu suscripción de *${renewalPlats}* ha sido renovada exitosamente.${vencLine}\n\n¡Gracias por renovar con Sheerit! 😊`;
@@ -2139,6 +2185,7 @@ const routeContext = {
     setGlobalBotSleep: (val) => setGlobalBotSleepState(val, 'admin_panel'),
     getCurrentWhatsappStatus: () => (typeof currentWhatsappStatus !== 'undefined' ? currentWhatsappStatus : 'INITIALIZING'),
     processAccountVerificationCode: (...args) => processAccountVerificationCode(...args),
+    ensureWebSalesRenewalColumns: (dbPool) => ensureWebSalesRenewalColumns(dbPool || require('./database').pool),
     userStates,
     pendingConfirmations,
     GROUP_ID,
@@ -5044,9 +5091,14 @@ app.post('/api/whatsapp/reset-session', express.json(), async (req, res) => {
                 platformName VARCHAR(100) NOT NULL,
                 amount INT NOT NULL,
                 numbersStr TEXT NOT NULL,
+                payment_link VARCHAR(255) NULL,
+                is_renewal TINYINT(1) DEFAULT 0,
+                target_row INT NULL,
+                duration_months INT DEFAULT 1,
                 createdAt TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         `);
+        await ensureWebSalesRenewalColumns(pool);
         await pool.query(`
             CREATE TABLE IF NOT EXISTS web_sales_approved (
                 order_id VARCHAR(50) PRIMARY KEY,

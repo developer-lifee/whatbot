@@ -62,6 +62,10 @@ async function loadFormattedClientAccounts(cleanPhone, isDemo) {
             const deviceStatus = isAi ? getDeviceUsage('57000', a.email, 3, a.Nombre || a.profile) : null;
             return {
                 ...a,
+                rowIndex: a.id || null,
+                renewalPrice: 14000,
+                canRenew: false,
+                isDemo: true,
                 isLimitedPlatform: isAi,
                 devicesUsed: isAi && deviceStatus ? deviceStatus.devicesUsed : null,
                 devicesRemaining: isAi && deviceStatus ? deviceStatus.devicesRemaining : null,
@@ -71,11 +75,13 @@ async function loadFormattedClientAccounts(cleanPhone, isDemo) {
         });
     }
 
-    const { getAccountsByPhone: fetchAccs, getJsDateFromExcel } = require('../apiService');
+    const { getAccountsByPhone: fetchAccs, getJsDateFromExcel, getPlatformKnowledge } = require('../apiService');
+    const { getPlatformPriceFromExcel } = require('../billingService');
     const { getGuestsForOwner } = require('../guestPhoneService');
-    const [userAccounts, ownerGuests] = await Promise.all([
+    const [userAccounts, ownerGuests, platforms] = await Promise.all([
         fetchAccs(cleanPhone, null, true),
-        getGuestsForOwner(cleanPhone).catch(() => [])
+        getGuestsForOwner(cleanPhone).catch(() => []),
+        getPlatformKnowledge().catch(() => [])
     ]);
 
     const formattedAccounts = await Promise.all(userAccounts.map(async (acc) => {
@@ -115,9 +121,13 @@ async function loadFormattedClientAccounts(cleanPhone, isDemo) {
 
         const { extractIptvAccessUrl } = require('../aiService');
         const accessUrl = extractIptvAccessUrl(acc, acc.Streaming || "");
+        const rowIndex = acc._rowNumber || acc.rowNumber || acc.id || null;
+        const unitPrice = Number(getPlatformPriceFromExcel(acc, platforms)) || 0;
+        const renewalPrice = unitPrice > 0 ? Math.round(unitPrice) : 0;
 
         return {
             id: acc.id || acc._rowNumber,
+            rowIndex,
             platform: (acc.Streaming || "").toUpperCase(),
             email: acc.correo || "",
             password: acc["contraseña"] || acc.contraseña || acc.clave || acc.Password || acc.password || "",
@@ -125,6 +135,8 @@ async function loadFormattedClientAccounts(cleanPhone, isDemo) {
             profile: pin ? `${perfil} (PIN: ${pin})` : perfil,
             rawProfile: rawPerfil,
             vencimiento: vencFormatted,
+            renewalPrice,
+            canRenew: !isGuestAccess && !acc.isPendingDelivery && renewalPrice >= 4000,
             isAutomated: autoStatus.isAutomated,
             automationType: autoStatus.type,
             automationLabel: autoStatus.label,
@@ -720,6 +732,138 @@ app.delete('/api/client/guest-phone', express.json(), async (req, res) => {
         return res.json({ success: true, guestPhone: null, message: 'Número invitado eliminado.' });
     } catch (e) {
         return res.status(500).json({ success: false, message: e.message || 'Error al eliminar número invitado.' });
+    }
+});
+
+// POST /api/client/renew-bold - Generar link de pago Bold para renovar exactamente la fila/cuenta del titular
+app.post('/api/client/renew-bold', express.json(), async (req, res) => {
+    try {
+        const authHeader = req.headers.authorization || '';
+        const headerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+        const token = headerToken || (req.body && req.body.sessionToken) || '';
+        const payload = verifySessionToken(token);
+
+        if (!payload || payload.role !== 'client' || !payload.phone) {
+            return res.status(401).json({ success: false, message: 'Tu sesión expiró. Vuelve a iniciar sesión para renovar tu cuenta.' });
+        }
+
+        const ownerPhone = normalizeClientPhoneKey(payload.phone);
+        if (isDemoClientPhone(ownerPhone)) {
+            return res.status(400).json({ success: false, message: 'Las cuentas demo no permiten pagos ni renovaciones reales.' });
+        }
+
+        const { accountId, platform, email, months: rawMonths } = req.body || {};
+        const months = [1, 3, 6].includes(Number(rawMonths)) ? Number(rawMonths) : 1;
+
+        const { getPlatformKnowledge } = require('../apiService');
+        const { getPlatformPriceFromExcel } = require('../billingService');
+        const [ownerAccounts, platforms] = await Promise.all([
+            getAccountsByPhone(ownerPhone, null, false),
+            getPlatformKnowledge().catch(() => [])
+        ]);
+
+        const ownedAcc = (ownerAccounts || []).find(a => {
+            if (a._isGuestAccess) return false;
+            const rowId = a.id || a._rowNumber || a.rowNumber;
+            if (accountId && rowId && String(rowId) === String(accountId)) return true;
+            const samePlat = platform && (a.Streaming || '').trim().toUpperCase() === String(platform).trim().toUpperCase();
+            const sameEmail = !email || (a.correo || '').trim().toLowerCase() === String(email).trim().toLowerCase();
+            return samePlat && sameEmail;
+        });
+
+        if (!ownedAcc) {
+            return res.status(403).json({ success: false, message: 'Solo el titular de la cuenta puede renovarla desde aquí.' });
+        }
+
+        const baseMonthly = Math.round(Number(getPlatformPriceFromExcel(ownedAcc, platforms)) || 0);
+        if (baseMonthly < 4000) {
+            return res.status(400).json({ success: false, message: 'Esta cuenta requiere renovación personalizada con un asesor por WhatsApp.' });
+        }
+
+        const baseTotal = baseMonthly * months;
+        const boldFee = Math.round(((baseTotal + 900) / (1 - (0.0349 + 0.00414))) - baseTotal);
+        const grossTotal = baseTotal + boldFee;
+
+        const apiKey = process.env.BOLD_IDENTITY_KEY;
+        if (!apiKey) {
+            return res.status(500).json({ success: false, message: 'Pasarela Bold no configurada en el servidor.' });
+        }
+
+        const tsPart = Date.now().toString(36).toUpperCase();
+        const random4 = Math.floor(1000 + Math.random() * 9000);
+        const orderId = `ren${tsPart}${random4}`;
+        const targetRow = ownedAcc._rowNumber || ownedAcc.rowNumber || ownedAcc.id || null;
+        const platformName = (ownedAcc.Streaming || platform || 'SERVICIO').toString().trim();
+        const clientFirstName = (ownedAcc.Nombre || ownedAcc.nombre || 'Cliente').toString().trim();
+        const clientEmail = (ownedAcc['customer mail'] || ownedAcc['Customer Mail'] || ownedAcc.correo || `${ownerPhone}@sheerit.co`).toString().trim();
+
+        if (ctx && typeof ctx.ensureWebSalesRenewalColumns === 'function') {
+            await ctx.ensureWebSalesRenewalColumns(pool);
+        }
+
+        await pool.query(
+            `INSERT INTO web_sales_pending (order_id, firstName, lastName, email, whatsapp, platformName, amount, numbersStr, is_renewal, target_row, duration_months)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            [
+                orderId,
+                clientFirstName,
+                '(Renovación)',
+                clientEmail,
+                ownerPhone,
+                platformName,
+                grossTotal,
+                ownerPhone,
+                1,
+                targetRow ? Number(targetRow) : null,
+                months
+            ]
+        );
+
+        const cleanDescription = `Renovacion ${platformName} ${months}m`.replace(/[^\w\s-]/gi, '').substring(0, 50);
+        const boldRes = await fetch('https://integrations.api.bold.co/online/link/v1', {
+            method: 'POST',
+            headers: {
+                'Authorization': `x-api-key ${apiKey}`,
+                'Content-Type': 'application/json'
+            },
+            body: JSON.stringify({
+                amount_type: 'CLOSE',
+                reference_id: orderId,
+                amount: {
+                    total_amount: grossTotal,
+                    currency: 'COP'
+                },
+                description: cleanDescription,
+                callback_url: `https://sheerit.co/?orderId=${orderId}&payment=success`
+            })
+        });
+
+        const boldData = await boldRes.json();
+        const paymentUrl = boldData?.payload?.url || null;
+        const paymentLink = boldData?.payload?.payment_link || null;
+
+        if (!paymentUrl) {
+            console.error('[Client Renew Bold] Error en respuesta de Bold:', boldData);
+            await pool.query('DELETE FROM web_sales_pending WHERE order_id = ?', [orderId]).catch(() => {});
+            return res.status(502).json({ success: false, message: 'No fue posible generar el enlace de pago en Bold. Intenta nuevamente.' });
+        }
+
+        if (paymentLink) {
+            await pool.query('UPDATE web_sales_pending SET payment_link = ? WHERE order_id = ?', [paymentLink, orderId]).catch(() => {});
+        }
+
+        return res.json({
+            success: true,
+            orderId,
+            paymentUrl,
+            baseTotal,
+            boldFee,
+            totalAmount: grossTotal,
+            months
+        });
+    } catch (e) {
+        console.error('[Client Renew Bold Error]:', e);
+        return res.status(500).json({ success: false, message: e.message || 'Error al iniciar la renovación con Bold.' });
     }
 });
 
