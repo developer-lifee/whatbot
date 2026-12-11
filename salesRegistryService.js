@@ -195,6 +195,66 @@ function parseExcelDate(dateStr) {
     }
 }
 
+const KNOWN_NETFLIX_ISPS = ['claro', 'movistar', 'tigo', 'etb', 'wom', 'somos', 'starlink', 'une', 'directv', 'hv'];
+
+function normalizeIspText(text) {
+    return String(text || '')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, ' ')
+        .trim();
+}
+
+function parseNetflixIspTokens(rawText) {
+    const normalized = normalizeIspText(rawText);
+    if (!normalized || /^ip\b/.test(normalized)) {
+        return { isps: [], locations: [] };
+    }
+    const words = normalized.split(/\s+/).filter(Boolean);
+    const isps = [];
+    const locations = [];
+    const ignored = new Set(['ip', 'de', 'del', 'la', 'el', 'en', 'con', 'por', 'internet', 'fibra', 'hogar']);
+    for (const w of words) {
+        if (KNOWN_NETFLIX_ISPS.includes(w)) {
+            if (!isps.includes(w)) isps.push(w);
+        } else if (w.length >= 3 && !/^\d+$/.test(w) && !ignored.has(w)) {
+            if (!locations.includes(w)) locations.push(w);
+        }
+    }
+    return { isps, locations };
+}
+
+function scoreNetflixAccountByIsp(accountRows, targetTokens) {
+    if (!targetTokens || (targetTokens.isps.length === 0 && targetTokens.locations.length === 0)) return 0;
+    let score = 0;
+    for (const r of accountRows) {
+        const rWhatsapp = (r.whatsapp || '').toString().trim();
+        const rNombre = (r.Nombre || r.nombre || '').toString().trim();
+        const isOccupied = rWhatsapp !== '' || (rNombre !== '' && rNombre.toLowerCase() !== 'libre');
+        if (!isOccupied) continue;
+
+        const rawOp = (r['operador '] || r.operador || r.Operador || '').toString().trim();
+        if (!rawOp) continue;
+        const rowTokens = parseNetflixIspTokens(rawOp);
+        if (rowTokens.isps.length === 0 && rowTokens.locations.length === 0) continue;
+
+        const hasIspMatch = targetTokens.isps.some(isp => rowTokens.isps.includes(isp));
+        const hasLocMatch = targetTokens.locations.some(loc => rowTokens.locations.includes(loc));
+
+        if (hasIspMatch && hasLocMatch) {
+            score += 10;
+        } else if (hasIspMatch) {
+            score += 5;
+        } else if (hasLocMatch) {
+            score += 3;
+        } else if (targetTokens.isps.length > 0 && rowTokens.isps.length > 0) {
+            score -= 2;
+        }
+    }
+    return score;
+}
+
 /**
  * Busca un cupo disponible para una plataforma específica.
  * Un cupo es "disponible" si la plataforma coincide y el campo 'whatsapp' o 'Nombre' está vacío.
@@ -203,6 +263,9 @@ function findAvailableSlot(platformName, allRows, targetEmail = null, options = 
     const config = getAvailabilityConfig();
     const cleanTargetEmail = targetEmail ? targetEmail.toString().toLowerCase().trim() : null;
     const allowManualImmediate = Boolean(options && options.allowManualImmediate);
+    const targetIspRaw = (options && options.netflixIsp) ? String(options.netflixIsp).trim() : '';
+    const useNetflixIspScoring = Boolean(!cleanTargetEmail && normalizeStreamingName(platformName) === 'netflix' && targetIspRaw);
+    const targetIspTokens = useNetflixIspScoring ? parseNetflixIspTokens(targetIspRaw) : { isps: [], locations: [] };
     const { getJsDateFromExcel } = require('./apiService');
     const bogotaToday = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Bogota' }).format(new Date());
 
@@ -232,6 +295,7 @@ function findAvailableSlot(platformName, allRows, targetEmail = null, options = 
             if (!whatsapp && (!nombre || nombre.toLowerCase() === 'libre')) {
                 // VERIFICACIÓN ESTRICTA CONTRA SOBREVENTA:
                 // Si la fila tiene correo, verificar que esa cuenta NO haya alcanzado el número máximo de perfiles ocupados
+                let ispScore = 0;
                 if (email) {
                     const accountRows = allRows.filter(r => {
                         const rEmail = (r.correo || r.Correo || "").toString().toLowerCase().trim();
@@ -255,6 +319,9 @@ function findAvailableSlot(platformName, allRows, targetEmail = null, options = 
                         console.warn(`[Sales Registry Anti-Sobreventa] ⚠️ Cuenta ${email} (${rowStreaming}) ya tiene ${occupiedInAccount}/${effectiveMax} cupos ocupados. Omitiendo fila vacía para evitar sobreventa.`);
                         continue;
                     }
+                    if (useNetflixIspScoring) {
+                        ispScore = scoreNetflixAccountByIsp(accountRows, targetIspTokens);
+                    }
                 }
 
                 // Evaluar vigencia para priorizar cuentas vigentes sobre sin fecha o vencidas
@@ -273,8 +340,8 @@ function findAvailableSlot(platformName, allRows, targetEmail = null, options = 
                     }
                 }
 
-                const candidate = { rowData: row, index: i + 2, expRank };
-                if (expRank === 0) {
+                const candidate = { rowData: row, index: i + 2, expRank, ispScore };
+                if (expRank === 0 && !useNetflixIspScoring) {
                     return { rowData: candidate.rowData, index: candidate.index };
                 }
                 candidates.push(candidate);
@@ -283,7 +350,11 @@ function findAvailableSlot(platformName, allRows, targetEmail = null, options = 
     }
 
     if (candidates.length === 0) return null;
-    candidates.sort((a, b) => a.expRank - b.expRank);
+    candidates.sort((a, b) => (a.expRank - b.expRank) || (b.ispScore - a.ispScore) || (a.index - b.index));
+    if (useNetflixIspScoring) {
+        const best = candidates[0];
+        console.log(`[Sales Registry Netflix ISP] 🎯 Asignando fila ${best.index} (${best.rowData.correo || 'sin correo'}) para "${targetIspRaw}" (expRank=${best.expRank}, ispScore=${best.ispScore}).`);
+    }
     return { rowData: candidates[0].rowData, index: candidates[0].index };
 }
 
@@ -1185,7 +1256,10 @@ async function recordNewSale(userId, userState, paymentMethod, overrideMonths = 
             const isManualDelivery = isFamilyPlan || (!availability.immediate && availability.available !== false);
 
             const preferredEmail = item.preferredEmail || item.correo || null;
-            const slot = findAvailableSlot(platformName, allRows, preferredEmail, { allowManualImmediate: isManualDelivery || isAdminPanelSale });
+            const slot = findAvailableSlot(platformName, allRows, preferredEmail, {
+                allowManualImmediate: isManualDelivery || isAdminPanelSale,
+                netflixIsp: userState.netflixIsp || null
+            });
 
             if (slot) {
                 let fixedDayNew = null;
@@ -1270,6 +1344,10 @@ async function recordNewSale(userId, userState, paymentMethod, overrideMonths = 
                     allRows[slot.index - 2].Nombre = firstName || name;
                     allRows[slot.index - 2].deben = nextPaymentDate;
                     allRows[slot.index - 2].Columna4 = nextPaymentDate;
+                    if ((lowerName.includes('netflix') || lowerName.includes('disney')) && userState.netflixIsp) {
+                        allRows[slot.index - 2]['operador '] = userState.netflixIsp;
+                        allRows[slot.index - 2].operador = userState.netflixIsp;
+                    }
                 }
 
                 if (isManualDelivery && !userState.isAdminDirectSale && !userState.isAdminPanelSale) {
