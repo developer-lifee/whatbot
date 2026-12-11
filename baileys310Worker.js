@@ -49,6 +49,84 @@ let isShuttingDown = false;
 const lastMigrationNoticeAt = new Map();
 const processedMsgIds = new Set();
 const phoneToLidMap = new Map();
+const lidToPhoneMap = new Map();
+
+function normalizePersonName(raw) {
+  return String(raw || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function registerContactLidMapping(contacts) {
+  if (!Array.isArray(contacts)) return;
+  for (const c of contacts) {
+    if (!c || typeof c !== 'object') continue;
+    const idStr = String(c.id || '').trim();
+    const lidStr = String(c.lid || (idStr.endsWith('@lid') ? idStr : '')).trim();
+    if (!lidStr || !lidStr.endsWith('@lid')) continue;
+    const pnCandidate = c.phoneNumber || c.pn || c.jid || (!idStr.endsWith('@lid') ? idStr : '');
+    const phone = normalizeColombianPhone(pnCandidate);
+    if (phone && phone.length >= 10) {
+      lidToPhoneMap.set(lidStr, phone);
+      phoneToLidMap.set(phone, lidStr);
+    }
+  }
+}
+
+async function resolvePhoneForLid(remoteJid, senderName = '') {
+  if (!remoteJid || !remoteJid.endsWith('@lid')) return '';
+  if (lidToPhoneMap.has(remoteJid)) {
+    return lidToPhoneMap.get(remoteJid);
+  }
+  try {
+    const [rows] = await pool.query(
+      "SELECT customer_phone FROM chats WHERE chat_id = ? AND customer_phone IS NOT NULL AND customer_phone != '' LIMIT 1",
+      [remoteJid]
+    );
+    const rawDbPhone = String(rows?.[0]?.customer_phone || '');
+    const dbPhone = !rawDbPhone.includes('@lid') ? normalizeColombianPhone(rawDbPhone) : '';
+    if (dbPhone && dbPhone.length >= 10) {
+      lidToPhoneMap.set(remoteJid, dbPhone);
+      phoneToLidMap.set(dbPhone, remoteJid);
+      return dbPhone;
+    }
+  } catch (_) {}
+
+  const cleanSender = normalizePersonName(senderName);
+  if (cleanSender.length >= 4 && typeof apiService.fetchRawData === 'function') {
+    try {
+      const allRows = (await apiService.fetchRawData()) || [];
+      const matchedPhones = new Set();
+      for (const r of allRows) {
+        const rowPhone = normalizeColombianPhone(r.numero || r.Numero || '');
+        if (!rowPhone || rowPhone.length < 10) continue;
+        const rowWa = normalizePersonName(r.whatsapp || '');
+        const rowFullName = normalizePersonName(`${r.Nombre || r.nombre || ''} ${r.apellido || r.Apellido || ''}`);
+        if ((rowWa && rowWa === cleanSender) || (rowFullName && rowFullName === cleanSender)) {
+          matchedPhones.add(rowPhone);
+        }
+      }
+      if (matchedPhones.size === 1) {
+        const resolved = [...matchedPhones][0];
+        lidToPhoneMap.set(remoteJid, resolved);
+        phoneToLidMap.set(resolved, remoteJid);
+        try {
+          await pool.query(
+            "UPDATE chats SET customer_phone = ? WHERE chat_id = ? AND (customer_phone IS NULL OR customer_phone = '')",
+            [resolved, remoteJid]
+          );
+        } catch (_) {}
+        return resolved;
+      }
+    } catch (_) {}
+  }
+
+  return '';
+}
 
 async function resolveFallbackLidForPhone(rawPhone) {
   const clean = normalizeColombianPhone(rawPhone);
@@ -409,13 +487,17 @@ async function handleIncomingBaileysMessage(msg) {
       }
     }
 
+    const senderName = String(msg.pushName || '').trim() || null;
     const altPhoneRaw = msg.key.remoteJidAlt || msg.key.senderPn || (!remoteJid.endsWith('@lid') ? remoteJid : '');
-    const cleanPhone = normalizeColombianPhone(altPhoneRaw);
+    let cleanPhone = normalizeColombianPhone(altPhoneRaw);
+    if (!cleanPhone && remoteJid.endsWith('@lid')) {
+      cleanPhone = await resolvePhoneForLid(remoteJid, senderName);
+    }
     if (cleanPhone && remoteJid.endsWith('@lid')) {
+      lidToPhoneMap.set(remoteJid, cleanPhone);
       phoneToLidMap.set(cleanPhone, remoteJid);
     }
     const storageChatId = cleanPhone ? `${cleanPhone}@c.us` : remoteJid;
-    const senderName = String(msg.pushName || '').trim() || null;
 
     const { text: rawText, mediaKind } = extractMessageText(msg);
     const displayBody = rawText || (mediaKind === 'audio' ? '[Nota de voz recibida en línea 310]' : mediaKind === 'image' ? '[Imagen/Comprobante recibido en línea 310]' : mediaKind ? `[Archivo ${mediaKind} recibido]` : '');
@@ -583,6 +665,11 @@ async function startBaileysSocket() {
     });
 
     sock.ev.on('creds.update', saveCreds);
+    sock.ev.on('contacts.upsert', (contacts) => registerContactLidMapping(contacts));
+    sock.ev.on('contacts.update', (contacts) => registerContactLidMapping(contacts));
+    sock.ev.on('messaging-history.set', ({ contacts }) => {
+      if (Array.isArray(contacts)) registerContactLidMapping(contacts);
+    });
 
     sock.ev.on('connection.update', async (update) => {
       const { connection, lastDisconnect, qr } = update;
