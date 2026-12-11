@@ -13455,9 +13455,9 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
             // Si tenemos un matchId de Gmail precargado o auto-validación por llave/OCR, autovalidar y entregar credenciales inmediatamente!
             const retryAmount = st.checkAmount || st.total || null;
             const retryReceiptMeta = {
-                reference: st.transactionReference || null,
-                receiptDateISO: st.receiptDate || null,
-                bank: st.paymentMethod || null,
+                reference: st.transactionReference || st.ocrReference || null,
+                receiptDateISO: st.receiptDate || st.ocrReceiptDate || null,
+                bank: st.ocrBank || st.paymentMethod || null,
                 payerName: st.payerName || st.nombre || null
             };
             const retryToleranceMinutes = st.timestamp
@@ -13467,7 +13467,12 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
             if (!activeMatchId && retryAmount) {
                 try {
                     const { findMatchingPayment } = require('./gmailService');
-                    const lateMatch = await findMatchingPayment(retryAmount, retryToleranceMinutes, userId, retryReceiptMeta);
+                    let lateMatch = await findMatchingPayment(retryAmount, retryToleranceMinutes, userId, retryReceiptMeta);
+                    if ((!lateMatch || !lateMatch.id) && (st.ocrDestinationKey || retryReceiptMeta.reference)) {
+                        console.log(`[PAYMENT AUTO-RETRY NETFLIX] ⏳ Primer intento sin match para ${userId}. Esperando 8s antes de escalar...`);
+                        await new Promise(resolve => setTimeout(resolve, 8000));
+                        lateMatch = await findMatchingPayment(retryAmount, retryToleranceMinutes, userId, retryReceiptMeta);
+                    }
                     if (lateMatch && lateMatch.id) activeMatchId = lateMatch.id;
                 } catch (e) { }
             }
@@ -15382,8 +15387,16 @@ async function handleAwaitingPaymentConfirmation(message, userId, isMedia = fals
             const nextFallbackNetflixState = {
                 ...stateData,
                 state: 'awaiting_netflix_operator_post_payment',
-                paymentMethod: stateData.paymentMethod || (typeof check !== 'undefined' && check && check.bank) || 'Transferencia',
-                checkAmount: stateData.checkAmount || stateData.total || null,
+                paymentMethod: (typeof check !== 'undefined' && check && check.bank) || stateData.paymentMethod || 'Transferencia',
+                checkAmount: (typeof check !== 'undefined' && check && check.amount) || stateData.checkAmount || stateData.total || null,
+                transactionReference: (typeof receiptCheck !== 'undefined' && receiptCheck && receiptCheck.ref) || (typeof check !== 'undefined' && check && check.transactionReference) || stateData.transactionReference || null,
+                receiptDate: (typeof receiptCheck !== 'undefined' && receiptCheck && receiptCheck.receiptDateISO) || (typeof check !== 'undefined' && check && check.receiptDate) || stateData.receiptDate || null,
+                payerName: (typeof check !== 'undefined' && check && check.payerName) || stateData.payerName || null,
+                ocrBank: (typeof check !== 'undefined' && check && check.bank) || stateData.ocrBank || null,
+                ocrDestinationKey: (typeof check !== 'undefined' && check && check.destinationKey) || stateData.ocrDestinationKey || null,
+                ocrDestinationName: (typeof check !== 'undefined' && check && check.destinationName) || stateData.ocrDestinationName || null,
+                ocrReference: (typeof receiptCheck !== 'undefined' && receiptCheck && receiptCheck.ref) || (typeof check !== 'undefined' && check && check.transactionReference) || stateData.ocrReference || null,
+                ocrReceiptDate: (typeof receiptCheck !== 'undefined' && receiptCheck && receiptCheck.receiptDateISO) || (typeof check !== 'undefined' && check && check.receiptDate) || stateData.ocrReceiptDate || null,
                 isRenewal: stateData.isRenewal === true,
                 timestamp: Date.now()
             };
