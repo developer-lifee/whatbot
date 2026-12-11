@@ -7172,13 +7172,21 @@ async function processAccountVerificationCode(message, userId, targetAccount, re
                     };
                 } else {
                     const isHboMaxService = (nameLower.includes('hbo') || nameLower.includes('max')) && !isClaude;
+                    const isNetflixService = nameLower.includes('netflix');
+                    const isDisneyService = nameLower.includes('disney') || nameLower.includes('star');
+                    const netflixPhoneDigits = (typeof realPhone !== 'undefined' && realPhone ? String(realPhone) : String(userId || '').split('@')[0]).replace(/\D/g, '');
+                    const netflixPortalLink = netflixPhoneDigits ? `https://sheerit.co/actualizar?tel=${netflixPhoneDigits}` : 'https://sheerit.co/actualizar';
                     const notFoundText = (isChatGpt && isEmailCodeRequest)
                         ? `No encontré un código reciente de OpenAI en nuestra bandeja (${accountEmail}).\n\n🔐 *Forma recomendada (por seguridad):* Regresa al inicio de sesión, ingresa el correo, elige *"Continuar con contraseña"* e ingresa la clave; así te pedirá el código *2FA* y te lo entrego al instante escribiendo *"código gpt"*.\n\nSi prefieres usar el código al correo, presiona *"Reenviar correo electrónico"* en tu pantalla y escríbeme aquí en 15 segundos.`
                         : (isFailureReport
                             ? `Vi que el código anterior no te funcionó y aún no aparece un código nuevo en el correo de *${streamingName}* (${accountEmail}).\n\nPor favor selecciona en tu pantalla *'Enviar código al correo'* o *'Reenviar código'* y vuelve a escribirme aquí en unos segundos. También he notificado a un asesor por si requieres asistencia directa.`
-                            : (isHboMaxService
-                                ? `No encontré códigos recientes en ${accountEmail} para ${streamingName}. Si te aparece la pantalla de verificación, primero selecciona *"Estoy en casa"* o *"Estoy de viaje"* para que te pida el código, y vuelve a escribirme apenas te aparezca la casilla del código.`
-                                : `No encontré códigos recientes en ${accountEmail} para ${streamingName}. Por favor, asegúrate de presionar 'Enviar código' en tu pantalla y vuelve a intentarlo.`));
+                            : (isNetflixService
+                                ? `No encontré códigos o enlaces recientes de *${streamingName}* en ${accountEmail}. Si estás actualizando el hogar o viendo temporalmente en tu TV:\n1️⃣ Selecciona *"Ver temporalmente"* o *"Actualizar Hogar"* (*"Esta es mi cuenta"*).\n2️⃣ Presiona *"Enviar email"* o *"Enviar código"*.\n3️⃣ Apenas lo envíes, entra aquí para obtener tu enlace o código al instante: ${netflixPortalLink} (o escríbeme *"ya lo envié"*).`
+                                : (isDisneyService
+                                    ? `No encontré códigos recientes en ${accountEmail} para ${streamingName}. Si te aparece la pantalla de hogar, selecciona *"Estoy fuera de casa"* o *"Actualizar Hogar"*, presiona *"Enviar código"* al correo y vuelve a escribirme apenas te pida el código.`
+                                    : (isHboMaxService
+                                        ? `No encontré códigos recientes en ${accountEmail} para ${streamingName}. Si te aparece la pantalla de verificación, primero selecciona *"Estoy en casa"* o *"Estoy de viaje"* para que te pida el código, y vuelve a escribirme apenas te aparezca la casilla del código.`
+                                        : `No encontré códigos recientes en ${accountEmail} para ${streamingName}. Por favor, asegúrate de presionar 'Enviar código' en tu pantalla y vuelve a intentarlo.`))));
                     
                     // Si la solicitud provino de la web, no spamear por WhatsApp (la interfaz web ya recibe el resultado estructurado)
                     if (!message.isWebRequest) {

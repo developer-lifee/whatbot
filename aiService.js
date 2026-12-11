@@ -1012,7 +1012,7 @@ async function describeImageWithGemini(mediaData, chatHistory = "", accountSumma
     contextBlock = `\n\nCONTEXTO PREVIO DEL CHAT Y PLATAFORMAS REGISTRADAS DEL CLIENTE:\n` +
       (accountSummary ? `${accountSummary}\n` : "") +
       (chatHistory ? `Historial reciente del chat:\n${chatHistory}\n` : "") +
-      `\n⚠️ REGLA DE INTERPRETACIÓN COHERENTE: Utiliza el contexto previo para guiarte. Si el cliente tiene contratada o estuvo discutiendo YouTube Premium, NUNCA identifiques la pantalla como Netflix o Spotify a menos que el logo de Netflix o Spotify sea 100% explícito y visible en la imagen.`;
+      `\n⚠️ REGLA DE INTERPRETACIÓN COHERENTE: El contexto previo es SOLO una guía secundaria. NUNCA fuerces una plataforma del historial antiguo (ej. HBO/Max o YouTube) si la imagen muestra textos, colores o flujos propios de otra plataforma (ej. Netflix con "por email", "Enviar email", "Ver temporalmente", "Actualizar Hogar" o "Tu TV no forma parte"). Si la foto es parcial y no tiene logo visible de HBO/Max, NO la asumas como HBO/Max por mensajes anteriores.`;
   }
 
   const prompt = `Analiza detalladamente esta imagen. Puede ser un comprobante de pago, una captura de pantalla de un inicio de sesión/2FA, un mensaje de error o una consulta.${contextBlock}
@@ -1027,9 +1027,10 @@ Realiza una extracción precisa (OCR) y describe detalladamente lo que se ve en 
    - NOTA NEQUI/BRE-V: Si la imagen muestra un encabezado "Pago realizado" y un código QR arriba con el texto "¡Escanea este QR con Nequi para verificar tu envio al instante!", es el comprobante oficial de transferencia exitosa de Nequi / Bre-V. Extrae todos sus datos como comprobante de pago exitoso.
 
 2. Si es una pantalla de INICIO DE SESIÓN, CÓDIGO DE ACCESO o 2FA:
-   - Identifica claramente la plataforma (Claude / Anthropic, Netflix, Disney+, Max/HBO, Prime Video, Spotify, ChatGPT / OpenAI, Google, etc.).
+   - Identifica claramente la plataforma (Claude / Anthropic, Netflix, Disney+, Max/HBO, Prime Video, Spotify, ChatGPT / OpenAI, Google, etc.) basándote PRIMERO en lo visible en la imagen.
+   - DIFERENCIACIÓN NETFLIX vs HBO MAX EN TV: Pantallas oscuras/moradas/negras de TV con opciones o textos como "Ver temporalmente", "Actualizar Hogar", "Tu TV no forma parte del hogar", "Esta es mi cuenta", "por email" o "Enviar email" corresponden a **Netflix** (a menos que aparezca explícitamente el logo de Max/HBO). Pantallas con "Estoy en casa", "Estoy de viaje" o "Desde dónde estás intentando" con marca Max/HBO corresponden a **Max / HBO**.
    - Extrae el correo o usuario mostrado en pantalla al que se envió el código (ej: "Hurkjua6554@outlook.com", correo de Claude/Anthropic o ChatGPT/OpenAI).
-   - Especifica qué solicita la pantalla (ej: "Código de 6 dígitos que vencerá en 15 minutos", "Código de Claude / Anthropic", "Código de hogar", etc.).
+   - Especifica qué solicita la pantalla (ej: "Código de 6 dígitos que vencerá en 15 minutos", "Código de Claude / Anthropic", "Código de hogar / actualización por email", etc.).
    - IMPORTANTE PARA CHATGPT / OPENAI: Si la captura indica que OpenAI/ChatGPT envió el código temporal al correo electrónico (ej. "Revisa tu bandeja de entrada", "Busca en tu bandeja de entrada", "Check your inbox", "Check your email", "We sent a code to...", "Reenviar correo electrónico"), escribe literalmente en la descripción: "PANTALLA DE CÓDIGO ENVIADO AL CORREO (EMAIL OTP)". Si en cambio pide el código de una aplicación autenticadora (Authenticator app / Google Authenticator / código 2FA), escribe literalmente: "PANTALLA DE APP AUTENTICADORA (2FA TOTP)".
    - Aclara enfáticamente que es una pantalla de acceso / 2FA y NO un comprobante de pago bancario.
 
@@ -1520,6 +1521,7 @@ async function isPaymentReceipt(mediaData, chatHistory = "") {
       'código de 6 dígitos', 'codigo de 6 digitos', 'código de 4 dígitos', 'codigo de 4 digitos',
       'login code', 'verification code', 'enter the code', 'enter code', 'ingresa el código', 'ingresa el codigo',
       'enviamos un código', 'enviamos un codigo', 'enviamos a tu email', 'enviamos a tu correo',
+      'por email', 'enviar email', 'ver temporalmente', 'estoy en casa', 'estoy de viaje',
       'claude', 'anthropic', 'hogar con netflix', 'actualizar hogar', 'tu tv no forma parte', 'no forma parte del hogar',
       'iniciar sesión', 'inicio de sesión', 'two-factor', '2fa', 'authenticator'
     ].some(term => descLower.includes(term));
@@ -1527,7 +1529,9 @@ async function isPaymentReceipt(mediaData, chatHistory = "") {
     const hasExplicitBankPayment = ['pago realizado', 'transferencia exitosa', 'comprobante de transferencia', 'bold', 'nequi', 'daviplata', 'bancolombia'].some(term => descLower.includes(term));
     if (isLoginOrCodeScreen && !hasExplicitBankPayment) {
       let inferredCodePlatform = null;
-      if (descLower.includes('netflix') || descLower.includes('hogar con netflix') || descLower.includes('ver temporalmente') || descLower.includes('tu tv no forma parte')) {
+      const hasExplicitHboBrand = descLower.includes('hbo') || descLower.includes('hbo max') || (/\bmax\b/.test(descLower) && !descLower.includes('claude'));
+      const hasNetflixHouseholdCue = descLower.includes('netflix') || descLower.includes('hogar con netflix') || descLower.includes('ver temporalmente') || descLower.includes('tu tv no forma parte') || descLower.includes('no forma parte del hogar') || (descLower.includes('actualizar hogar') && !hasExplicitHboBrand) || ((descLower.includes('por email') || descLower.includes('enviar email')) && !hasExplicitHboBrand);
+      if (hasNetflixHouseholdCue) {
         inferredCodePlatform = 'netflix';
       } else if (descLower.includes('disney') || descLower.includes('star+') || descLower.includes('estoy fuera de casa')) {
         inferredCodePlatform = 'disney';
@@ -1561,7 +1565,7 @@ async function isPaymentReceipt(mediaData, chatHistory = "") {
         'ver temporalmente', 'estoy de viaje', 'fuera de casa', 'actualizar hogar',
         'tu tv no forma parte', 'no forma parte del hogar', 'esta es mi cuenta',
         'puedes obtener un código', 'puedes obtener un codigo', 'obtener código', 'obtener codigo',
-        'enviar código', 'enviar codigo', 'enviar correo', 'enviar email', 'send email', 'send code'
+        'enviar código', 'enviar codigo', 'enviar correo', 'enviar email', 'por email', 'send email', 'send code'
       ].some(t => descLower.includes(t));
       const hasAwaitingCodeInput = [
         'ingresa el código', 'ingresa el codigo', 'introduce el código', 'introduce el codigo',
