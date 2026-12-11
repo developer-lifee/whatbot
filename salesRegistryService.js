@@ -529,7 +529,7 @@ async function recordNewSale(userId, userState, paymentMethod, overrideMonths = 
             const isExplicitSharedHighClaude = lowerName.includes('max') || lowerName.includes('x5') || lowerName.includes('5x') || lowerName.includes('ultra') || lowerName.includes('20x') || lowerName.includes('25x');
             const isClaudePersonalByPrice = !isExplicitSharedHighClaude && (
                 (effectiveClaudePrice >= 58000 && effectiveClaudePrice <= 62000) ||
-                (effectiveClaudePrice >= 3500 && effectiveClaudePrice <= 4500 && (lowerName.includes('prueba') || planName.toLowerCase().includes('prueba')))
+                (effectiveClaudePrice >= 3500 && effectiveClaudePrice <= 4500 && (lowerName.includes('prueba') || lowerName.includes('demo') || planName.toLowerCase().includes('prueba') || planName.toLowerCase().includes('demo')))
             );
             const isClaudePersonalItem = lowerName.includes('claude') && (
                 lowerName.includes('personal') ||
@@ -550,14 +550,16 @@ async function recordNewSale(userId, userState, paymentMethod, overrideMonths = 
                     ? itemPriceNum
                     : (Number(userState.total) > 0 ? Math.round(Number(userState.total) / totalItemsCount) : 60000 * claudeMonths);
                 const claudeMonthlyUnit = Math.max(0, Math.round(claudeTotalPrice / claudeMonths));
+                const isClaudeDemoOrder = (claudeTotalPrice >= 3000 && claudeTotalPrice <= 5000) || /demo|prueba/i.test(`${lowerName} ${planName}`);
 
                 const provisioned = await provisionClaudeWorkspaceAccount({
                     phone,
                     displayName: name || userState.nombre || 'Cliente Sheerit',
                     months: claudeMonths,
                     monthlyPrice: claudeMonthlyUnit || 60000,
+                    isDemo: isClaudeDemoOrder,
                     paymentMethod,
-                    notes: `Auto (${paymentMethod}): ${name}`,
+                    notes: `Auto ${isClaudeDemoOrder ? 'Demo 48h ' : ''}(${paymentMethod}): ${name}`,
                     createdBy: userState.isAdminPanelSale ? 'Admin Panel' : 'Bot Auto'
                 });
 

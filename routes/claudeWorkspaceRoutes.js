@@ -78,7 +78,7 @@ const CLAUDE_MODELS = [
 const MODEL_MAP = new Map(CLAUDE_MODELS.map((m) => [m.id, m]));
 const DEFAULT_CLAUDE_MODEL = 'claude-sonnet-5-5';
 const USD_TO_COP = 4200;
-const DEFAULT_MONTHLY_BUDGET_USD = 24;
+const DEFAULT_MONTHLY_BUDGET_USD = 28.58; // Promoción vigente: $60.000 COP recibe $120.000 COP en créditos reales (~$28.58 USD)
 const DEFAULT_MONTHLY_CREDIT_COP = Math.round(DEFAULT_MONTHLY_BUDGET_USD * USD_TO_COP);
 const DEFAULT_WINDOW_5H_USD = 3.0;
 const DEFAULT_WINDOW_7D_USD = 7.5;
@@ -810,7 +810,7 @@ async function ensureClaudeWorkspaceTables() {
 
     try {
       await pool.query(
-        'UPDATE claude_workspace_users SET daily_message_limit = 2000 WHERE monthly_price > 0 AND daily_message_limit < 2000'
+        "UPDATE claude_workspace_users SET daily_message_limit = 2000 WHERE monthly_price > 0 AND daily_message_limit < 2000 AND COALESCE(plan_name, '') NOT LIKE '%Demo%'"
       );
       await pool.query(
         'UPDATE claude_workspace_users SET monthly_budget_usd = 24.00 WHERE monthly_price = 60000 AND (monthly_budget_usd IS NULL OR monthly_budget_usd IN (16.67, 23.81))'
@@ -3485,13 +3485,14 @@ function registerClaudeWorkspaceRoutes(app) {
 
 /**
  * Crea o renueva automáticamente un usuario privado en Claude Workspace
- * al aprobarse un pago de Claude Personal (Espacio Privado).
+ * al aprobarse un pago de Claude Personal (Espacio Privado) o Demo 48h ($4.000).
  */
 async function provisionClaudeWorkspaceAccount({
   phone = '',
   displayName = '',
   months = 1,
   monthlyPrice = 60000,
+  isDemo = false,
   paymentMethod = 'Auto',
   notes = '',
   createdBy = 'Bot Auto'
@@ -3500,6 +3501,7 @@ async function provisionClaudeWorkspaceAccount({
 
   const safeMonths = Math.max(1, Math.min(36, parseInt(months, 10) || 1));
   const safePrice = Math.max(0, parseInt(monthlyPrice, 10) || 60000);
+  const isDemoPlan = Boolean(isDemo) || (safePrice >= 3000 && safePrice <= 5000);
   const cleanDigits = String(phone || '').replace(/\D/g, '');
   const last10 = cleanDigits.length >= 10 ? cleanDigits.slice(-10) : cleanDigits;
   const normalizedPhone = last10.length === 10 && !cleanDigits.startsWith('57')
@@ -3513,24 +3515,51 @@ async function provisionClaudeWorkspaceAccount({
     );
     if (existingRows && existingRows.length > 0) {
       const existing = existingRows[0];
-      const baseMs = existing.expires_at && new Date(existing.expires_at).getTime() > Date.now()
-        ? new Date(existing.expires_at).getTime()
-        : Date.now();
-      const newExpiresAt = new Date(baseMs + safeMonths * 30 * 86400000);
+      const wasDemo = String(existing.plan_name || '').toLowerCase().includes('demo');
+      const durationMs = isDemoPlan ? (48 * 3600 * 1000) : (safeMonths * 30 * 86400000);
+      const existingExpMs = existing.expires_at ? new Date(existing.expires_at).getTime() : 0;
+      const baseMs = (!wasDemo && !isDemoPlan && existingExpMs > Date.now()) ? existingExpMs : Date.now();
+      const newExpiresAt = new Date(baseMs + durationMs);
       const stamp = new Date().toISOString().slice(0, 10);
-      const appendNote = `Renovado auto (${paymentMethod}) ${stamp}`;
+      const appendNote = `${isDemoPlan ? 'Demo 48h' : 'Renovado auto'} (${paymentMethod}) ${stamp}`;
       const mergedNotes = [existing.notes, notes || appendNote].filter(Boolean).join(' | ').slice(0, 1000);
+
+      if (wasDemo && !isDemoPlan) {
+        const promoModels = JSON.stringify(['claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-opus-5-5']);
+        const upgradePrice = safePrice >= 50000 ? safePrice : 60000;
+        const upgradeBudget = upgradePrice <= 60000 ? DEFAULT_MONTHLY_BUDGET_USD : Number((upgradePrice / USD_TO_COP).toFixed(2));
+        await pool.query(
+          `UPDATE claude_workspace_users
+           SET plan_name = 'Claude Personal 60K', monthly_price = ?, monthly_budget_usd = ?, allowed_models = ?,
+               daily_message_limit = 2000, expires_at = ?, status = 'active', notes = ?, updated_at = NOW()
+           WHERE id = ?`,
+          [upgradePrice, upgradeBudget, promoModels, newExpiresAt, mergedNotes, existing.id]
+        );
+        return {
+          isRenewal: true,
+          isDemo: false,
+          userId: existing.id,
+          username: existing.username,
+          password: null,
+          displayName: existing.display_name,
+          url: 'https://sheerit.co/claude',
+          expiresAt: newExpiresAt.toISOString(),
+          expiresIso: newExpiresAt.toISOString().slice(0, 10),
+          monthlyBudgetUsd: upgradeBudget
+        };
+      }
 
       await pool.query(
         `UPDATE claude_workspace_users
-         SET expires_at = ?, status = 'active', daily_message_limit = GREATEST(daily_message_limit, 2000),
+         SET expires_at = ?, status = 'active', daily_message_limit = GREATEST(daily_message_limit, ?),
              notes = ?, updated_at = NOW()
          WHERE id = ?`,
-        [newExpiresAt, mergedNotes, existing.id]
+        [newExpiresAt, isDemoPlan ? 150 : 2000, mergedNotes, existing.id]
       );
 
       return {
         isRenewal: true,
+        isDemo: isDemoPlan,
         userId: existing.id,
         username: existing.username,
         password: null,
@@ -3581,25 +3610,33 @@ async function provisionClaudeWorkspaceAccount({
 
   const plainPassword = generateStrongPassword(12);
   const passwordHash = await hashPassword(plainPassword);
-  const expiresAt = new Date(Date.now() + safeMonths * 30 * 86400000);
-  const resolvedBudgetUsd = safePrice <= 60000
-    ? DEFAULT_MONTHLY_BUDGET_USD
-    : Number((safePrice / USD_TO_COP).toFixed(2));
-  const defaultModels = JSON.stringify(['claude-sonnet-5-5', 'claude-haiku-5-5']);
-  const finalNotes = (notes || `Auto (${paymentMethod}) - ${new Date().toISOString().slice(0, 10)}`).slice(0, 1000);
+  const expiresAt = isDemoPlan
+    ? new Date(Date.now() + 48 * 3600 * 1000)
+    : new Date(Date.now() + safeMonths * 30 * 86400000);
+  const resolvedBudgetUsd = isDemoPlan
+    ? 1.20
+    : (safePrice <= 60000 ? DEFAULT_MONTHLY_BUDGET_USD : Number((safePrice / USD_TO_COP).toFixed(2)));
+  const finalPlanName = isDemoPlan ? 'Claude Demo 48h' : 'Claude Personal 60K';
+  const finalDailyLimit = isDemoPlan ? 150 : 2000;
+  const defaultModels = isDemoPlan
+    ? JSON.stringify(['claude-sonnet-5-5', 'claude-haiku-5-5'])
+    : JSON.stringify(['claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-opus-5-5']);
+  const finalNotes = (notes || `Auto ${isDemoPlan ? 'Demo 48h ' : ''}(${paymentMethod}) - ${new Date().toISOString().slice(0, 10)}`).slice(0, 1000);
 
   const [ins] = await pool.query(
     `INSERT INTO claude_workspace_users
      (username, display_name, phone, password_hash, plan_name, monthly_price, status, expires_at,
       daily_message_limit, monthly_token_budget, monthly_budget_usd, allowed_models, max_concurrent_sessions, cli_enabled, notes, created_by)
-     VALUES (?, ?, ?, ?, 'Claude Personal 60K', ?, 'active', ?, 2000, 2000000, ?, ?, 3, 1, ?, ?)`,
+     VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, 2000000, ?, ?, 3, 1, ?, ?)`,
     [
       finalUsername,
       cleanDisplay,
       normalizedPhone ? normalizedPhone.slice(0, 32) : null,
       passwordHash,
-      safePrice,
+      finalPlanName,
+      isDemoPlan ? (safePrice || 4000) : safePrice,
       expiresAt,
+      finalDailyLimit,
       resolvedBudgetUsd,
       defaultModels,
       finalNotes,
@@ -3611,6 +3648,7 @@ async function provisionClaudeWorkspaceAccount({
 
   return {
     isRenewal: false,
+    isDemo: isDemoPlan,
     userId: ins.insertId,
     username: finalUsername,
     password: plainPassword,
