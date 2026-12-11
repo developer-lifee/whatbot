@@ -832,13 +832,21 @@ app.post('/api/public/bot-demo/transcribe-audio', express.json({ limit: '10mb' }
 
 app.post('/api/public/bot-demo/save-lead', express.json(), async (req, res) => {
     try {
-        const { phone, name, type, instructions, remaining = 20 } = req.body;
+        const { phone, countryCode, name, type, instructions, remaining = 20 } = req.body;
         const cleanPhone = String(phone || '').replace(/\D/g, '');
         if (!cleanPhone || cleanPhone.length < 7) {
             return res.json({ success: false, error: 'Número de teléfono inválido' });
         }
 
-        const normalizedPhone = (cleanPhone.length === 10 && cleanPhone.startsWith('3')) ? `57${cleanPhone}` : cleanPhone;
+        const cleanCountryCode = String(countryCode || '').replace(/\D/g, '');
+        let normalizedPhone = cleanPhone;
+        if (cleanCountryCode) {
+            if (!cleanPhone.startsWith(cleanCountryCode) || cleanPhone.length <= 10) {
+                normalizedPhone = `${cleanCountryCode}${cleanPhone}`;
+            }
+        } else if (cleanPhone.length === 10 && cleanPhone.startsWith('3')) {
+            normalizedPhone = `57${cleanPhone}`;
+        }
         const leadsFile = path.join(ROOT_DIR, 'demo_leads.json');
         let leads = [];
         if (fs.existsSync(leadsFile)) {
