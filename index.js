@@ -7819,7 +7819,15 @@ async function baseProcessIncomingMessage(messages) {
     if (foundName && foundName.trim().split(/\s+/).length >= 2 && (userId.includes('@lid') || (realPhone && realPhone.length > 12))) {
         try {
             const { getAccountsByPhone } = require('./apiService');
-            const userAccounts = await getAccountsByPhone(realPhone, foundName);
+            let userAccounts = await getAccountsByPhone(realPhone, foundName);
+            const requestedPlatCheck = platformsSupported.find(p => lowerBody.includes(p)) || (typeof recentHist === 'string' ? platformsSupported.find(p => recentHist.toLowerCase().includes(p)) : null);
+            if (requestedPlatCheck) {
+                const normalizedPlatCheck = (requestedPlatCheck === 'claucode' || requestedPlatCheck === 'claudecode' || requestedPlatCheck === 'cloud') ? 'claude' : ((requestedPlatCheck === 'openai' || requestedPlatCheck === 'chatgpt') ? 'gpt' : requestedPlatCheck);
+                const hasPlatInCache = userAccounts.some(a => (a.Streaming || '').toLowerCase().includes(normalizedPlatCheck));
+                if (!hasPlatInCache) {
+                    userAccounts = await getAccountsByPhone(realPhone, foundName, true);
+                }
+            }
             if (userAccounts && userAccounts.length > 0) {
                 const candidateTails = new Set();
                 let candidateFullPhone = '';

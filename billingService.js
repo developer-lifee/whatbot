@@ -783,7 +783,7 @@ const credentialsCooldown = new Map();
 /**
  * Procesa la solicitud de credenciales de un usuario.
  */
-async function processCheckCredentials(userId, client, triggerMessage = "", history = "", userStates = null, preloadedAccounts = null) {
+async function processCheckCredentials(userId, client, triggerMessage = "", history = "", userStates = null, preloadedAccounts = null, detectedPlatform = null) {
     try {
         if (!userId || userId.endsWith('@newsletter')) return;
 
@@ -841,7 +841,11 @@ async function processCheckCredentials(userId, client, triggerMessage = "", hist
             ? preloadedAccounts
             : await getAccountsByPhone(phoneNumber, contactName);
 
-        const requestedPlatform = extractPlatformFromText(triggerMessage) || extractPlatformFromText(history);
+        const detectedPlatClean = detectedPlatform ? (extractPlatformFromText(detectedPlatform) || String(detectedPlatform).trim()) : null;
+        const requestedPlatform = extractPlatformFromText(triggerMessage) || detectedPlatClean || extractPlatformFromText(history);
+        if (requestedPlatform && (!userAccounts || !userAccounts.some(acc => isStreamingMatch(acc.Streaming || acc.streaming || "", requestedPlatform)))) {
+            userAccounts = await getAccountsByPhone(phoneNumber, contactName, true);
+        }
         const isCodeRequestMsg = /\b(codigo|código|code|pin|2fa|otp|verificacion|verificación|abrirlo)\b/i.test(triggerMessage || '');
         const hasActiveRequestedPlatform = Boolean(
             userAccounts && userAccounts.length > 0 && (
