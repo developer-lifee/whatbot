@@ -498,7 +498,7 @@ async function generateCliPlanAndCommit(extractedInfo, diagnosticNotes = [], use
     };
 
     const buildEngineErrorResponse = (extraReason = '') => {
-        const cliErr = getLastCliErrorDetails() || extraReason || '⏱️ Lectura desbordada / Timeout (>95s) o cuota de modelo agotada';
+        const cliErr = getLastCliErrorDetails() || extraReason || '⚠️ No se obtuvo respuesta JSON válida del motor Antigravity CLI (revisar timeout dinámico 120s-300s, formato JSON o cuota de modelo)';
         return {
             resumenEquipo: `No alcancé a terminar la revisión automática en este intento. Reporte detectado: ${fallbackCausa}`,
             solucionEquipo: `Escribe *@continuar* para volver a revisar este caso en detalle.`,
@@ -634,14 +634,20 @@ INSTRUCCIONES DE INGENIERÍA OBLIGATORIAS:
                 console.log('[ErrorDiagnostic] ✅ JSON parseado exitosamente de Antigravity CLI:', JSON.stringify({ platform: parsed.platform, clientName: parsed.clientName, summary: parsed.summary }));
                 return parsed;
             }
+            if (rawOutput) {
+                const preview = String(rawOutput).replace(/\s+/g, ' ').slice(0, 220);
+                console.warn('[ErrorDiagnostic] ⚠️ CLI respondió pero extractJsonFromAgyOutput no pudo extraer JSON válido. Extracto:', preview);
+                return buildEngineErrorResponse('⚠️ El CLI respondió, pero su salida no tuvo el formato JSON esperado (causaRaiz/planCodigo)');
+            }
         } catch (agyErr) {
             console.warn('[ErrorDiagnostic] Error invocando Antigravity CLI:', agyErr.message);
+            return buildEngineErrorResponse(`❌ Error invocando Antigravity CLI: ${agyErr.message}`);
         }
 
         return buildEngineErrorResponse();
     };
 
-    const timeoutPromise = new Promise((resolve) => setTimeout(() => resolve(buildEngineErrorResponse('⏱️ Timeout global alcanzado (330s): lectura desbordada de archivos/logs sin cerrar respuesta JSON')), 330000));
+    const timeoutPromise = new Promise((resolve) => setTimeout(() => resolve(buildEngineErrorResponse('⏱️ Timeout global alcanzado (480s): lectura desbordada de archivos/logs o rotación de modelos sin cerrar respuesta JSON')), 480000));
     try {
         return await Promise.race([generatePromise(), timeoutPromise]);
     } catch (e) {
