@@ -8390,9 +8390,20 @@ REGLAS:
                                     const { getPlatformKnowledge } = require('./apiService');
                                     const catalogPlatforms = await getPlatformKnowledge().catch(() => []);
                                     const ocrAmt = Number(check.amount) || 0;
+                                    const matchedSum = matchedRenewalAccounts.reduce((sum, acc) => sum + (Number(getPlatformPriceFromExcel(acc, catalogPlatforms)) || 0), 0);
+                                    if (Array.isArray(activeAccounts) && activeAccounts.length > matchedRenewalAccounts.length && ocrAmt > matchedSum + 2500) {
+                                        const allSum = activeAccounts.reduce((sum, acc) => sum + (Number(getPlatformPriceFromExcel(acc, catalogPlatforms)) || 0), 0);
+                                        const allSumDisc = Math.max(0, allSum - ((activeAccounts.length - 1) * 1000));
+                                        const negotiatedMatchesOcr = Number(curState.total) > 0 && Math.abs(Number(curState.total) - ocrAmt) <= 2000;
+                                        if (Math.abs(allSum - ocrAmt) <= 2500 || Math.abs(allSumDisc - ocrAmt) <= 2500 || negotiatedMatchesOcr) {
+                                            matchedRenewalAccounts = activeAccounts;
+                                        }
+                                    }
                                     if (matchedRenewalAccounts.length > 1 && ocrAmt > 0) {
                                         const sumAllMatched = matchedRenewalAccounts.reduce((sum, acc) => sum + (Number(getPlatformPriceFromExcel(acc, catalogPlatforms)) || 0), 0);
-                                        if (Math.abs(sumAllMatched - ocrAmt) > 1500) {
+                                        const sumAllMatchedDisc = Math.max(0, sumAllMatched - ((matchedRenewalAccounts.length - 1) * 1000));
+                                        const negotiatedMatches = Number(curState.total) > 0 && Math.abs(Number(curState.total) - ocrAmt) <= 2000;
+                                        if (Math.abs(sumAllMatched - ocrAmt) > 1500 && Math.abs(sumAllMatchedDisc - ocrAmt) > 2500 && !negotiatedMatches) {
                                             const exactAcc = matchedRenewalAccounts.find(acc => {
                                                 const p = Number(getPlatformPriceFromExcel(acc, catalogPlatforms)) || 0;
                                                 const rawIng = parseFloat(acc['Ingreso Mensual2'] || acc['ingreso mensual'] || acc.precio || 0) || 0;
@@ -8402,9 +8413,10 @@ REGLAS:
                                         }
                                     }
                                     const calculatedRenewalTotal = matchedRenewalAccounts.reduce((sum, acc) => sum + (Number(getPlatformPriceFromExcel(acc, catalogPlatforms)) || 0), 0);
+                                    const preservedTotal = (Number(curState.total) > 0 && ocrAmt > 0 && Math.abs(Number(curState.total) - ocrAmt) <= 2000) ? Number(curState.total) : 0;
                                     curState.isRenewal = true;
                                     curState.items = matchedRenewalAccounts;
-                                    curState.total = calculatedRenewalTotal > 0 ? calculatedRenewalTotal : (curState.total || 0);
+                                    curState.total = preservedTotal || (calculatedRenewalTotal > 0 ? calculatedRenewalTotal : (curState.total || 0));
                                     curState.realPhone = curState.realPhone || realPhone || String(lookupPhone).replace(/\D/g, '');
                                     console.log(`[Payment Receipt Universal Bypass] 🔄 Contexto de renovación reconstruido desde Excel para @${userId}: ${matchedRenewalAccounts.map(a => a.Streaming).join(', ')} (Total esperado: ${curState.total})`);
                                 } else if (check.inferredPlatform && (!curState.items || curState.items.length === 0)) {
@@ -14791,18 +14803,20 @@ async function handleAwaitingPaymentConfirmation(message, userId, isMedia = fals
         body === 'ya' || body.startsWith('ya ') ||
         body === 'hecho' || body === 'ok listo';
 
+    const hasReceiptMedia = Boolean(message.hasMedia || (isMedia && singleMediaData) || (precomputedCheck && precomputedCheck.isReceipt));
+
     // Si el cliente afirma haber pagado pero NO envió imagen/comprobante, solicitar el comprobante de inmediato
-    if (!message.hasMedia && isExplicitPaymentText) {
+    if (!hasReceiptMedia && isExplicitPaymentText) {
         console.log(`[Awaiting Payment Confirmation] Cliente @${userId} afirma haber pagado por texto sin comprobante: "${message.body}". Solicitando comprobante.`);
         await message.reply("🤖 ¡Hola! Para poder verificar tu pago y proceder con la entrega/renovación de inmediato, por favor envíanos la *captura de pantalla o foto del comprobante de transferencia* 📸. ¡Quedo muy atento! 😊");
         userStates.set(userId, { ...stateData, state: 'awaiting_payment_confirmation' });
         return;
     }
 
-    if (message.hasMedia) {
+    if (hasReceiptMedia) {
 
         // --- INTENTO DE VALIDACIÓN AUTOMÁTICA POR IMAGEN ---
-        if (message.hasMedia && singleMediaData) {
+        if (hasReceiptMedia && singleMediaData) {
             console.log(`[AUTO-VALIDATE] Imagen recibida en awaiting_payment_confirmation para ${userId}. Intentando OCR automático...`);
             try {
                 const { isPaymentReceipt } = require('./aiService');
