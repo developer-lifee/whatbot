@@ -434,6 +434,24 @@ async function getOfflineReplyMessage(userId, userStates) {
   return offlineMsg;
 }
 
+const SCHEDULE_DAY_NAMES = ['domingo', 'lunes', 'martes', 'miércoles', 'jueves', 'viernes', 'sábado'];
+
+function findNextOpeningFromActiveSlots(activeSlots, currentDay) {
+  if (!Array.isArray(activeSlots) || activeSlots.length === 0) return '';
+  for (let offset = 1; offset <= 7; offset++) {
+    const nextDay = (currentDay + offset) % 7;
+    const daySlots = activeSlots.filter(s => s.day_of_week === nextDay);
+    if (daySlots.length > 0) {
+      const starts = daySlots.map(s => s.start_time).sort();
+      const dayLabel = SCHEDULE_DAY_NAMES[nextDay];
+      return offset === 1
+        ? `mañana ${dayLabel} a partir de las ${formatTime12h(starts[0])}`
+        : `el ${dayLabel} a partir de las ${formatTime12h(starts[0])}`;
+    }
+  }
+  return '';
+}
+
 function formatTime12h(t) {
   if (!t) return "";
   const [h, m] = t.split(':').map(Number);
@@ -509,10 +527,14 @@ async function getDynamicSupportSchedule() {
           } else {
             weekendText = `Sábados de ${formatTime12h(satStarts[0])} a ${formatTime12h(satEnds[0])}, y Domingos de ${formatTime12h(sunStarts[0])} a ${formatTime12h(sunEnds[0])}`;
           }
+        } else if (satSlots.length > 0) {
+          const satStarts = satSlots.map(s => s.start_time).sort();
+          const satEnds = satSlots.map(s => s.end_time).sort().reverse();
+          weekendText = `Sábados de ${formatTime12h(satStarts[0])} a ${formatTime12h(satEnds[0])} (Domingos sin turno programado)`;
         } else {
-          const weStarts = weekendSlots.map(s => s.start_time).sort();
-          const weEnds = weekendSlots.map(s => s.end_time).sort().reverse();
-          weekendText = `Fines de semana de ${formatTime12h(weStarts[0])} a ${formatTime12h(weEnds[0])}`;
+          const sunStarts = sunSlots.map(s => s.start_time).sort();
+          const sunEnds = sunSlots.map(s => s.end_time).sort().reverse();
+          weekendText = `Domingos de ${formatTime12h(sunStarts[0])} a ${formatTime12h(sunEnds[0])} (Sábados sin turno programado)`;
         }
       }
 
@@ -563,17 +585,13 @@ async function getDynamicSupportSchedule() {
         if (currentMinutes < firstMin) {
           nextOpeningText = `hoy a partir de las ${formatTime12h(tStarts[0])}`;
         } else if (currentMinutes > lastMin) {
-          const tomorrowDay = (day + 1) % 7;
-          const tomorrowSlots = activeSlots.filter(s => s.day_of_week === tomorrowDay);
-          if (tomorrowSlots.length > 0) {
-            const tomStarts = tomorrowSlots.map(s => s.start_time).sort();
-            nextOpeningText = `mañana a partir de las ${formatTime12h(tomStarts[0])}`;
-          } else {
-            nextOpeningText = "en el próximo turno de atención";
-          }
+          nextOpeningText = findNextOpeningFromActiveSlots(activeSlots, day) || "en el próximo turno de atención";
         } else {
           nextOpeningText = "en unos minutos (un asesor está en turno)";
         }
+      } else {
+        todaySchedule = `Hoy (${SCHEDULE_DAY_NAMES[day]}) no hay turno de asesores programado`;
+        nextOpeningText = findNextOpeningFromActiveSlots(activeSlots, day) || "en el próximo turno de atención";
       }
     }
   } catch (err) {
