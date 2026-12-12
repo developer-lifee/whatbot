@@ -27,7 +27,8 @@
   },
   "support_protocol": {
     "first_step": "Si el usuario reporta un error o caída sin dar detalles, pídele una foto o pantallazo del error. SIN EMBARGO, si el usuario especifica claramente que es un problema de 'contraseña incorrecta', 'credenciales' o se niega a enviar la foto, NO insistas con la foto y procede a revisar o actualizar sus credenciales.",
-    "rationale": "La foto nos permite ver si es un problema de conexión local o de credenciales, pero si el usuario ya sabe que la contraseña falló, exigir la foto solo genera frustración."
+    "rationale": "La foto nos permite ver si es un problema de conexión local o de credenciales, pero si el usuario ya sabe que la contraseña falló, exigir la foto solo genera frustración.",
+    "unlinked_phone_guest_auth": "Cuando un cliente escriba pidiendo código o soporte desde un número de WhatsApp que NO tiene la cuenta vinculada (o diga que la cuenta es de otra persona / otro número / pasó otro número): pregunta SIEMPRE si el titular del otro número ya lo autorizó como número invitado. Explícale que el titular puede vincularlo en segundos entrando con su número en https://sheerit.co/actualizar/ (botón 'Agregar número invitado') o autorizándolo desde el WhatsApp del titular. Si el cliente entrega el otro número o confirma que falta autorización, nunca digas que 'el portal no sirve': aclara que solo falta autorizar su número como invitado."
   },
   "software_automation": {
     "pricing_saas": "Suscripción Mensual desde $20.000 COP/mes (según volumen de datos o usuarios). Incluye hosting y soporte técnico.",

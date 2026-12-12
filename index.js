@@ -10404,7 +10404,12 @@ REGLAS:
                     if (matchedPlatform && !targetAccount) {
                         const activePlats = Array.from(new Set(userAccounts.map(a => (a.Streaming || "").toUpperCase()).filter(Boolean))).join(', ');
                         const platDisplayName = (matchedPlatform === 'claucode' || matchedPlatform === 'claudecode' || matchedPlatform === 'cloud') ? 'CLAUDE' : matchedPlatform.toUpperCase();
-                        await message.reply(`🤖 Veo que solicitas un código para *${platDisplayName}*, pero no tienes una cuenta activa de esa plataforma vinculada a tu número de WhatsApp. ${activePlats ? `Actualmente solo tienes activo: *${activePlats}*` : 'No tienes servicios activos con nosotros'}.\n\nSi deseas renovar o adquirir tu cuenta de *${platDisplayName}*, por favor indícalo para ayudarte. 😊`);
+                        await message.reply(
+                            `🤖 Veo que solicitas un código para *${platDisplayName}*, pero no tienes una cuenta activa de esa plataforma vinculada a tu número de WhatsApp. ${activePlats ? `Actualmente solo tienes activo: *${activePlats}*` : 'No tienes servicios activos con nosotros'}.\n\n` +
+                            `Si esa cuenta está registrada a nombre de *otro número o persona*, ¿el titular de ese otro número *ya te autorizó como número invitado*? 🤔\n` +
+                            `• Si aún no te ha autorizado, el titular puede agregarte en segundos entrando con su número en https://sheerit.co/actualizar/ (botón *"Agregar número invitado"*) o escribiéndonos desde su WhatsApp.\n` +
+                            `• Si ya te autorizó o deseas adquirir/renovar *${platDisplayName}*, indícamelo por aquí para ayudarte. 😊`
+                        );
                         return true;
                     }
                 }
