@@ -131,37 +131,7 @@ function initDailyAutomation(client, userStates, pendingConfirmations, groupId, 
         }
     });
 
-    // 3. REENVÍO DE CÓDIGOS GMAIL (Cada 2 minutos)
-    const sentGroupCodeIds = new Set();
-    schedule.scheduleJob('*/2 * * * *', async () => {
-        try {
-            const { findRecentCodes } = require('./gmailService');
-            const codes = await findRecentCodes('jordimemesmomazosdick@gmail.com', 3); // Buscar de los últimos 3 min
-            
-            if (codes.length > 0) {
-                const chat = await client.getChatById(groupId);
-                for (const c of codes) {
-                    const uniqueKey = c.id || `${c.subject}_${c.code || ''}_${c.link || ''}`;
-                    if (sentGroupCodeIds.has(uniqueKey)) continue;
-                    sentGroupCodeIds.add(uniqueKey);
-                    if (sentGroupCodeIds.size > 200) {
-                        const first = sentGroupCodeIds.values().next().value;
-                        sentGroupCodeIds.delete(first);
-                    }
-
-                    let message = `📧 *CÓDIGO DETECTADO EN GMAIL*\n\n*Asunto:* ${c.subject}\n*Código:* ${c.code || (c.link ? 'No requerido (Acceso por Enlace)' : 'No detectado en snippet')}`;
-                    if (c.link) {
-                        const shortLink = await shortenUrl(c.link);
-                        message += `\n*Enlace de acceso:* ${shortLink}`;
-                    }
-                    message += `\n*Detalle:* ${c.snippet}...\n*Recibido hace:* ${c.time} min`;
-                    await chat.sendMessage(message);
-                }
-            }
-        } catch (err) {
-            console.error('❌ Error en tarea de reenvío de códigos:', err);
-        }
-    });
+    // 3. REENVÍO DE CÓDIGOS GMAIL AL GRUPO: Desactivado para evitar ruido en el grupo general (la consulta bajo demanda para clientes sigue activa).
 
     // 4. VERIFICACIÓN DE COBERTURA DE HORARIOS (6:00 PM)
     schedule.scheduleJob('0 18 * * *', async () => {
