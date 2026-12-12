@@ -50,6 +50,29 @@ const lastMigrationNoticeAt = new Map();
 const processedMsgIds = new Set();
 const phoneToLidMap = new Map();
 const lidToPhoneMap = new Map();
+const pendingBaileysBatches = new Map();
+const BAILEYS_BATCH_DEBOUNCE_MS = 6000;
+
+async function getRecentChatHistory(storageChatId, remoteJid, limit = 8) {
+  const keys = [...new Set([storageChatId, remoteJid].filter(Boolean))];
+  if (keys.length === 0) return '';
+  try {
+    const placeholders = keys.map(() => '?').join(', ');
+    const [rows] = await pool.query(
+      `SELECT is_from_me, body FROM messages WHERE chat_id IN (${placeholders}) AND body IS NOT NULL AND body != '' ORDER BY id DESC LIMIT ?`,
+      [...keys, limit]
+    );
+    if (!rows || rows.length === 0) return '';
+    return rows
+      .slice()
+      .reverse()
+      .map(r => `${r.is_from_me ? 'Bot' : 'Cliente'}: ${String(r.body || '').trim()}`)
+      .join('\n');
+  } catch (err) {
+    console.warn('[Baileys-310] Error leyendo historial reciente:', err.message);
+    return '';
+  }
+}
 
 function normalizePersonName(raw) {
   return String(raw || '')
@@ -471,14 +494,14 @@ async function handleBaileysCodeRequest({ rawText, remoteJid, cleanPhone, storag
   return true;
 }
 
-async function handleIncomingBaileysMessage(msg) {
+async function handleIncomingBaileysMessage(msg, batchOverride = null) {
   try {
     if (!msg || !msg.key) return;
     const remoteJid = String(msg.key.remoteJid || '');
     if (!remoteJid || remoteJid === 'status@broadcast' || remoteJid.endsWith('@g.us')) return;
 
     const rawId = String(msg.key.id || '');
-    if (rawId) {
+    if (!batchOverride && rawId) {
       if (processedMsgIds.has(rawId)) return;
       processedMsgIds.add(rawId);
       if (processedMsgIds.size > 2000) {
@@ -499,9 +522,13 @@ async function handleIncomingBaileysMessage(msg) {
     }
     const storageChatId = cleanPhone ? `${cleanPhone}@c.us` : remoteJid;
 
-    const { text: rawText, mediaKind } = extractMessageText(msg);
-    const displayBody = rawText || (mediaKind === 'audio' ? '[Nota de voz recibida en línea 310]' : mediaKind === 'image' ? '[Imagen/Comprobante recibido en línea 310]' : mediaKind ? `[Archivo ${mediaKind} recibido]` : '');
-    if (!displayBody.trim()) return;
+    const extracted = extractMessageText(msg);
+    const rawText = batchOverride ? batchOverride.rawText : extracted.text;
+    const mediaKind = batchOverride ? batchOverride.mediaKind : extracted.mediaKind;
+    const displayBody = batchOverride
+      ? batchOverride.displayBody
+      : (rawText || (mediaKind === 'audio' ? '[Nota de voz recibida en línea 310]' : mediaKind === 'image' ? '[Imagen/Comprobante recibido en línea 310]' : mediaKind ? `[Archivo ${mediaKind} recibido]` : ''));
+    if (!String(displayBody || '').trim()) return;
 
     if (msg.key.fromMe) {
       await logToMariaDb({
@@ -513,6 +540,8 @@ async function handleIncomingBaileysMessage(msg) {
       });
       return;
     }
+
+    const recentChatHistory = await getRecentChatHistory(storageChatId, remoteJid, 8);
 
     console.log(`📩 [Baileys-310] Mensaje de ${senderName || cleanPhone || remoteJid}: ${displayBody.slice(0, 120)}`);
     await logToMariaDb({
@@ -598,7 +627,7 @@ async function handleIncomingBaileysMessage(msg) {
       const fb = await aiService.generateEmpatheticFallback(
         rawText || displayBody,
         isMedia,
-        '',
+        recentChatHistory,
         mediaData,
         userAccounts,
         storageChatId,
@@ -641,6 +670,64 @@ async function handleIncomingBaileysMessage(msg) {
   } catch (err) {
     console.error('[Baileys-310] Error procesando mensaje entrante:', err.message);
   }
+}
+
+async function flushBaileysBatch(remoteJid) {
+  const batch = pendingBaileysBatches.get(remoteJid);
+  if (!batch) return;
+  pendingBaileysBatches.delete(remoteJid);
+  clearTimeout(batch.timer);
+  const items = batch.items || [];
+  if (items.length === 0) return;
+
+  const mediaItem = items.find(i => i.mediaKind === 'image' || i.mediaKind === 'audio');
+  const primaryItem = mediaItem || items[items.length - 1];
+  const combinedRawText = items.map(i => String(i.text || '').trim()).filter(Boolean).join('\n');
+  const combinedDisplayBody = items.map(i => String(i.displayBody || '').trim()).filter(Boolean).join('\n');
+
+  await handleIncomingBaileysMessage(primaryItem.msg, {
+    rawText: combinedRawText,
+    displayBody: combinedDisplayBody,
+    mediaKind: primaryItem.mediaKind
+  });
+}
+
+function enqueueBaileysIncomingMessage(msg) {
+  if (!msg || !msg.key) return;
+  const remoteJid = String(msg.key.remoteJid || '');
+  if (!remoteJid || remoteJid === 'status@broadcast' || remoteJid.endsWith('@g.us')) return;
+
+  const rawId = String(msg.key.id || '');
+  if (rawId) {
+    if (processedMsgIds.has(rawId)) return;
+    processedMsgIds.add(rawId);
+    if (processedMsgIds.size > 2000) {
+      const first = processedMsgIds.values().next().value;
+      processedMsgIds.delete(first);
+    }
+  }
+
+  if (msg.key.fromMe) {
+    handleIncomingBaileysMessage(msg, null).catch(() => {});
+    return;
+  }
+
+  const { text, mediaKind } = extractMessageText(msg);
+  const displayBody = text || (mediaKind === 'audio' ? '[Nota de voz recibida en línea 310]' : mediaKind === 'image' ? '[Imagen/Comprobante recibido en línea 310]' : mediaKind ? `[Archivo ${mediaKind} recibido]` : '');
+  if (!String(displayBody || '').trim()) return;
+
+  let entry = pendingBaileysBatches.get(remoteJid);
+  if (!entry) {
+    entry = { items: [], timer: null };
+    pendingBaileysBatches.set(remoteJid, entry);
+  }
+  entry.items.push({ msg, text, mediaKind, displayBody });
+  clearTimeout(entry.timer);
+  entry.timer = setTimeout(() => {
+    flushBaileysBatch(remoteJid).catch(err => {
+      console.error('[Baileys-310] Error en flushBaileysBatch:', err.message);
+    });
+  }, BAILEYS_BATCH_DEBOUNCE_MS);
 }
 
 async function startBaileysSocket() {
@@ -710,7 +797,7 @@ async function startBaileysSocket() {
     sock.ev.on('messages.upsert', async ({ messages, type }) => {
       if (type !== 'notify' || !Array.isArray(messages)) return;
       for (const m of messages) {
-        await handleIncomingBaileysMessage(m);
+        enqueueBaileysIncomingMessage(m);
       }
     });
   } catch (err) {
