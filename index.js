@@ -1951,7 +1951,10 @@ async function approveBoldOrder(orderId) {
             await client.sendMessage(phoneId, credentialsMsg);
 
             if (manualItems.length > 0) {
-                const hasAppleOne = manualItems.some(item => (item.name || "").toLowerCase().includes('apple'));
+                const hasAppleOne = manualItems.some(item => {
+                    const n = (item.name || "").toLowerCase();
+                    return n.includes('apple one') || n.includes('appleone');
+                });
                 if (hasAppleOne) {
                     const appleMsg = `🤖 ¡Tu pago de *Apple One* ha sido verificado con éxito! 🎉\n\n` +
                         `Para poder enviarte la invitación familiar, por favor envíame el *correo electrónico de tu Apple ID* (el que usas en tu iPhone/iPad/iCloud).\n\n` +
@@ -1970,7 +1973,10 @@ async function approveBoldOrder(orderId) {
             const renewalItems = results.filter(item => item.type === 'renewal' || item.status === 'success');
 
             if (newManualItems.length > 0) {
-                const hasAppleOne = newManualItems.some(item => (item.name || "").toLowerCase().includes('apple'));
+                const hasAppleOne = newManualItems.some(item => {
+                    const n = (item.name || "").toLowerCase();
+                    return n.includes('apple one') || n.includes('appleone');
+                });
                 if (hasAppleOne) {
                     const appleMsg = `🤖 ¡Tu pago de *Apple One* ha sido verificado con éxito! 🎉\n\n` +
                         `Para poder enviarte la invitación familiar, por favor envíame el *correo electrónico de tu Apple ID* (el que usas en tu iPhone/iPad/iCloud).\n\n` +
@@ -12387,14 +12393,31 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
                 }
             }
 
+            const recentPaymentValidatedTs = (currentStateData && currentStateData.lastPaymentValidated) ||
+                (cachedState && cachedState.lastPaymentValidated) || 0;
+            const hasRecentPaymentValidation = Boolean(recentPaymentValidatedTs && (Date.now() - recentPaymentValidatedTs < 1000 * 60 * 20));
+            const isReplyingLocationOrIspQuestion = Boolean(
+                quotedContextText &&
+                /localidad\s+o\s+municipio|operador\s+de\s+internet|suba-movistar/i.test(quotedContextText)
+            );
+
+            if (isReplyingLocationOrIspQuestion || (hasRecentPaymentValidation && (detection.intent === 'pagar' || detection.recoveredState === 'awaiting_payment_confirmation'))) {
+                console.log(`[Flow Recovery Guard] 🛡️ Respuesta de localidad/operador o pago recién validado para @${userId.replace('@c.us', '')}. Evitando reenviar resumen de cobro.`);
+                detection.recoveredState = 'waiting_human';
+                detection.intent = 'soporte';
+            }
+
             if (detection.recoveredState) {
                 console.log(`[Flow Recovery] Recuperando estado: ${detection.recoveredState} para @${userId.replace('@c.us', '')}`);
                 const metadata = detection.metadata || {};
                 const prevAdvisorMeta = (currentStateData && typeof currentStateData === 'object') ? {
                     ...(currentStateData.waiting_human_mode ? { waiting_human_mode: currentStateData.waiting_human_mode } : {}),
                     ...(currentStateData.lastHumanInteraction ? { lastHumanInteraction: currentStateData.lastHumanInteraction } : {}),
-                    ...(currentStateData.agent ? { agent: currentStateData.agent } : {})
-                } : {};
+                    ...(currentStateData.agent ? { agent: currentStateData.agent } : {}),
+                    ...(recentPaymentValidatedTs ? { lastPaymentValidated: recentPaymentValidatedTs } : {})
+                } : {
+                    ...(recentPaymentValidatedTs ? { lastPaymentValidated: recentPaymentValidatedTs } : {})
+                };
                 const recoveredName = foundName || (preservedCartData && preservedCartData.nombre) || (currentStateData && currentStateData.nombre) || null;
                 userStates.set(userId, { ...preservedCartData, ...prevAdvisorMeta, state: detection.recoveredState, nombre: recoveredName, ...metadata });
 

@@ -41,7 +41,7 @@ function getLevenshteinDistance(a, b) {
     return matrix[b.length][a.length];
 }
 
-const FAMILY_KEYWORDS = ['youtube', 'apple', 'microsoft', 'google', 'spotify individual', 'spotify personal', 'spotify familiar', 'familiar', 'family', 'xbox', 'netflix extra', 'extra', 'individual', 'personal', 'correo propio', 'tu correo'];
+const FAMILY_KEYWORDS = ['youtube', 'apple one', 'appleone', 'microsoft', 'google', 'spotify individual', 'spotify personal', 'spotify familiar', 'familiar', 'family', 'xbox', 'netflix extra', 'extra', 'individual', 'personal', 'correo propio', 'tu correo'];
 
 function isSamePlatformFamily(name1, name2) {
     if (!name1 || !name2) return false;
