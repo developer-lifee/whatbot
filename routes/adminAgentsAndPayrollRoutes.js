@@ -555,7 +555,7 @@ app.get('/api/admin/verify-session', async (req, res) => {
     try {
         const authHeader = req.headers.authorization || '';
         const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : String(req.query.token || '').trim();
-        const { verifySessionToken } = require('../authService');
+        const { verifySessionToken, signSessionToken } = require('../authService');
         const payload = verifySessionToken(token);
         if (!payload) {
             return res.status(401).json({ success: false, message: 'Sesión inválida o expirada.' });
@@ -571,7 +571,14 @@ app.get('/api/admin/verify-session', async (req, res) => {
             return res.status(403).json({ success: false, message: 'Usuario inactivo o no encontrado.' });
         }
 
-        res.json({ success: true, agent });
+        const refreshedToken = signSessionToken({
+            id: agent.id,
+            email: agent.email,
+            fullname: agent.fullname,
+            role: agent.role
+        });
+
+        res.json({ success: true, agent, token: refreshedToken });
     } catch (e) {
         res.status(500).json({ success: false, message: e.message });
     }

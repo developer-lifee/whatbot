@@ -2,7 +2,7 @@ const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
 
 const SESSION_SECRET = process.env.ADMIN_SESSION_SECRET || 'sheerit-admin-session-secret-2026';
-const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 días
+const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 días (con auto-renovación deslizante en uso)
 const RESET_CODE_TTL_MINUTES = 15;
 const ADMIN_FALLBACK_WA = '573118587974@c.us';
 

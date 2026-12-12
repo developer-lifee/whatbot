@@ -1701,7 +1701,22 @@ app.post('/api/admin/ai-assistant/query', express.json({ limit: '15mb' }), async
             images: sanitizedImages,
             waClient: typeof getClient === 'function' ? getClient() : null
         });
-        res.json(response);
+        let refreshedToken = null;
+        if (teamSession && teamSession.id && teamSession.email) {
+            try {
+                const { signSessionToken } = require('../authService');
+                refreshedToken = signSessionToken({
+                    id: teamSession.id,
+                    email: teamSession.email,
+                    fullname: teamSession.fullname || agentName,
+                    role: teamSession.role || ''
+                });
+            } catch (_) {}
+        }
+        res.json({
+            ...response,
+            ...(refreshedToken ? { refreshedToken } : {})
+        });
     } catch (e) {
         console.error('[AI Assistant API Error]:', e.message);
         res.status(500).json({ success: false, message: e.message });
