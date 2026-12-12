@@ -14004,20 +14004,34 @@ let isProcessingGlobalQueue = false;
 async function addToGlobalProcessingQueue(userId, batch) {
     // Descartar lotes vacíos de sincronización/sistema antes de encolarlos para no trabar la cola con delays al cambiar de número
     const msgsArr = Array.isArray(batch) ? batch : (batch ? [batch] : []);
-    const hasActionableMsg = msgsArr.some(m => m && ((m.body && String(m.body).trim() !== '') || m.hasMedia));
+    const getMsgText = (m) => String((m && (m.body || (m._data && (m._data.body || m._data.caption)) || m.caption)) || '').trim();
+    const actionableTypes = ['chat', 'image', 'video', 'ptt', 'audio', 'document', 'sticker', 'location', 'vcard'];
+    for (const m of msgsArr) {
+        if (m && !m.body && getMsgText(m)) m.body = getMsgText(m);
+    }
+    const hasActionableMsg = msgsArr.some(m => m && (getMsgText(m) !== '' || m.hasMedia || actionableTypes.includes(m.type)));
     if (!hasActionableMsg) {
+        console.warn(`[Global Queue] ⚠️ Lote descartado sin contenido accionable para @${String(userId).replace('@c.us', '')} (tipos: ${msgsArr.map(m => m && m.type).join(',') || 'n/a'}).`);
         return;
     }
     globalMessageQueue.push({ userId, batch });
     triggerGlobalQueueProcessing();
 }
 
+let globalQueueLastTick = 0;
 async function triggerGlobalQueueProcessing() {
+    // Watchdog: si la bandera quedó trabada más de 3 minutos sin avanzar, liberarla para no dejar clientes sin respuesta
+    if (isProcessingGlobalQueue && globalQueueLastTick && (Date.now() - globalQueueLastTick > 3 * 60 * 1000)) {
+        console.warn('[Global Queue] ⚠️ Cola trabada >3 min. Liberando bandera isProcessingGlobalQueue.');
+        isProcessingGlobalQueue = false;
+    }
     if (isProcessingGlobalQueue) return;
     isProcessingGlobalQueue = true;
+    globalQueueLastTick = Date.now();
 
     while (globalMessageQueue.length > 0) {
         const item = globalMessageQueue.shift();
+        globalQueueLastTick = Date.now();
         try {
             console.log(`[Global Queue] Procesando lote para @${item.userId.replace('@c.us', '')}. Quedan en cola: ${globalMessageQueue.length}`);
             
@@ -14226,7 +14240,11 @@ client.on('message', async (message) => {
         const batch = [...queue.messages];
         messageQueues.delete(userId);
         console.log(`[Batch Processor] Encolando lote de ${batch.length} mensajes (media: ${hasAnyMedia}, wait: ${dynamicBatchInterval}ms) para @${userId.replace('@c.us', '')}`);
-        await addToGlobalProcessingQueue(userId, batch);
+        try {
+            await addToGlobalProcessingQueue(userId, batch);
+        } catch (enqueueErr) {
+            console.error(`[Batch Processor] ❌ Error encolando lote para @${userId}:`, enqueueErr.message);
+        }
     }, dynamicBatchInterval);
 });
 
