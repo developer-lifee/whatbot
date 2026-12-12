@@ -12700,6 +12700,29 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
                 return;
             } else if (detection.intent === 'renovar') {
                 const stateData = userStates.get(userId) || {};
+                const rawRenText = String(inputToUse || message.body || '').trim();
+                const wantsToPayNow = rawRenText === '3' || /\b(quiero\s+renovar|voy\s+a\s+renovar|quiero\s+pagar|ya\s+pagu[eé]|cu[aá]nto\s+(es|vale|cuesta|debo|ser[ií]a)|dame\s+(el\s+)?total|medios?\s+de\s+pago)\b/i.test(rawRenText);
+                const isExpiryTimeOrNonRenewalQuery = !message.hasMedia && !wantsToPayNow && (
+                    /\b(a\s+qu[eé]\s+horas?|qu[eé]\s+hora|hasta\s+qu[eé]\s+hora)\b.*\b(vence|caduca|termina|corta|corte|acaba|sirve|funciona)\b/i.test(rawRenText) ||
+                    /\b(vence|caduca|corta|corte)\b.*\b(hora|horas)\b/i.test(rawRenText) ||
+                    /\b(no\s+(lo\s+|la\s+)?voy\s+a\s+(necesitar|renovar|usar)|no\s+renovar|solo\s+(lo\s+|la\s+)?necesito\s+(para|hasta)|sino\s+hasta\s+(enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|octubre|noviembre|diciembre|el\s+otro\s+mes|la\s+pr[oó]xima)|hasta\s+en\s+(enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|octubre|noviembre|diciembre))\b/i.test(rawRenText)
+                );
+                if (isExpiryTimeOrNonRenewalQuery) {
+                    console.log(`[Intent Renovar Guard] 💬 Consulta sobre hora de vencimiento o pausa temporal detectada para @${userId}. Respondiendo conversacionalmente sin TU RESUMEN DE PAGO.`);
+                    const fallbackInput = quotedContextText ? `${quotedContextText}\n${inputToUse}` : inputToUse;
+                    const fallbackHist = quotedContextText ? `${hist}\n${quotedContextText}` : hist;
+                    const fallbackMedia = (mediaData && mediaData.length > 0) ? mediaData[0] : quotedMediaItem;
+                    const fallbackResult = await generateEmpatheticFallback(fallbackInput, isMedia || Boolean(quotedMediaItem), fallbackHist, fallbackMedia, userAccounts, userId, userStates);
+                    if (typeof fallbackResult === 'string') {
+                        await safeReply(message, fallbackResult, userId);
+                    } else {
+                        await safeReply(message, fallbackResult.replyMessage, userId);
+                        if (fallbackResult.needsEscalation) {
+                            userStates.set(userId, { ...stateData, state: 'waiting_human', waitingCount: 0, waiting_human_mode: 'bot' });
+                        }
+                    }
+                    return;
+                }
                 const lastValidated = stateData.lastPaymentValidated || 
                                       (userStates.get(userId) && userStates.get(userId).lastPaymentValidated) ||
                                       (cleanPhoneJid && userStates.get(cleanPhoneJid) && userStates.get(cleanPhoneJid).lastPaymentValidated) ||
