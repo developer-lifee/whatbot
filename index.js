@@ -11414,13 +11414,8 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
                                     );
                                     if (valRes && valRes.success) {
                                         await safeSend(null, `🤖 ¡Excelente noticia! 🎉 Tu pago de *$${check.amount.toLocaleString('es-CO')}* COP acaba de ser verificado con éxito por el banco. Procedo a renovar tu cuenta. ¡Muchas gracias por tu compra! 😊`, originalChatJid || userId, client);
-                                        try {
-                                            const groupChat = await client.getChatById(GROUP_ID);
-                                            if (groupChat) {
-                                                const displayTarget = realPhone || userId.replace('@c.us', '').replace('@lid', '');
-                                                await groupChat.sendMessage(`✅ *PAGO AUTO-VALIDADO TRAS REINTENTO* (@${displayTarget})\nMonto: $${check.amount}\nBanco: ${check.bank || 'Bre-B'}\nGmail ID: ${match.id}\nServicio entregado/renovado automáticamente.`);
-                                            }
-                                        } catch (e) {}
+                                        const displayTarget = realPhone || userId.replace('@c.us', '').replace('@lid', '');
+                                        console.log(`[PAYMENT AUTO-RETRY] ✅ Pago auto-validado para ${displayTarget} ($${check.amount} · ${check.bank || 'Bre-B'} · Gmail ID: ${match.id}).`);
                                     }
                                 }
                             } catch (rErr) {
@@ -15355,14 +15350,7 @@ async function handleAwaitingPaymentConfirmation(message, userId, isMedia = fals
                             );
 
                             if (validationResult.success) {
-                                try {
-                                    const groupChat = await client.getChatById(GROUP_ID);
-                                    if (groupChat) {
-                                        const { getClientDisplayInfo } = require('./billingService');
-                                        const clientInfo = await getClientDisplayInfo(userId, client, message, stateData);
-                                        await groupChat.sendMessage(`✅ *PAGO AUTO-VALIDADO (Gmail Match)* (${clientInfo.userTag})\nMonto: $${check.amount}\nBanco: ${check.bank || 'Desconocido'}\nLlave destino: ${check.destinationKey}\nID Gmail: ${gmailMatch.id}\n\nEl bot ya entregó el servicio automáticamente.`);
-                                    }
-                                } catch (e) { }
+                                console.log(`[AUTO-VALIDATE] ✅ Pago auto-validado (Gmail Match) para ${userId} ($${check.amount} · ${check.bank || 'Desconocido'} · Llave: ${check.destinationKey} · Gmail ID: ${gmailMatch.id}).`);
                                 return;
                             }
                         }
