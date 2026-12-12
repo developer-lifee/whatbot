@@ -3,6 +3,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const https = require('https');
+const { EventEmitter } = require('events');
 const { execFile } = require('child_process');
 const router = express.Router();
 const QRCode = require('qrcode');
@@ -14,6 +15,36 @@ const PAYMENT_EMAIL = 'jordimemesmomazosdick@gmail.com';
 let pollerStarted = false;
 const lastSeenGmailIdByEmail = new Map();
 const lastTelemetryLogByImei = new Map();
+const soundboxEvents = new EventEmitter();
+soundboxEvents.setMaxListeners(200);
+
+function emitTerminalEvent(imei, reason = 'update') {
+    const clean = String(imei || '').trim();
+    if (!clean) return;
+    soundboxEvents.emit(`terminal:${clean}`, { reason, ts: Date.now() });
+}
+
+function parseVerTuple(v) {
+    return String(v || '')
+        .split('.')
+        .slice(0, 3)
+        .map(p => {
+            const m = String(p).match(/^(\d+)/);
+            return m ? parseInt(m[1], 10) : 0;
+        })
+        .concat([0, 0, 0])
+        .slice(0, 3);
+}
+
+function isNewerVersion(remoteVer, localVer) {
+    if (!remoteVer) return false;
+    const r = parseVerTuple(remoteVer);
+    const l = parseVerTuple(localVer);
+    for (let i = 0; i < 3; i++) {
+        if (r[i] !== l[i]) return r[i] > l[i];
+    }
+    return false;
+}
 
 function computeConfigHash(isConfigured, businessName, phoneKey, qrStr) {
     const raw = [
@@ -190,6 +221,13 @@ async function notifySoundboxesForEmail(email, amount, paymentId) {
                  WHERE configured = TRUE AND gmail_email = ?`,
                 [String(paymentId), amt, cleanEmail]
             );
+        }
+        const [affected] = await pool.query(
+            'SELECT imei FROM soundbox_terminals WHERE last_payment_id = ?',
+            [String(paymentId)]
+        );
+        for (const r of affected) {
+            emitTerminalEvent(r.imei, 'payment');
         }
         console.log(`[Soundbox Gmail] Notificado pago $${amt} (${cleanEmail}, ID ${paymentId}) a terminales activos.`);
     } catch (err) {
@@ -391,7 +429,7 @@ router.get('/fleet', async (req, res) => {
                 last_payment_amount: Number(r.last_payment_amount || 0),
                 last_payment_at: r.last_payment_at,
                 last_seen: r.last_seen,
-                online: lastSeenMs > 0 && (nowMs - lastSeenMs) < 60000
+                online: lastSeenMs > 0 && (nowMs - lastSeenMs) < 90000
             };
         });
 
@@ -430,6 +468,7 @@ router.post('/:imei/force-ota', async (req, res) => {
     if (!imei) return res.status(400).json({ error: 'IMEI requerido' });
     try {
         await pool.query('UPDATE soundbox_terminals SET force_ota = 1 WHERE imei = ?', [imei]);
+        emitTerminalEvent(imei, 'ota');
         return res.json({ success: true, message: 'OTA forzado programado' });
     } catch (err) {
         return res.status(500).json({ error: err.message });
@@ -442,78 +481,76 @@ router.post('/:imei/reboot', async (req, res) => {
     if (!imei) return res.status(400).json({ error: 'IMEI requerido' });
     try {
         await pool.query('UPDATE soundbox_terminals SET force_reboot = 1 WHERE imei = ?', [imei]);
+        emitTerminalEvent(imei, 'reboot');
         return res.json({ success: true, message: 'Reinicio programado' });
     } catch (err) {
         return res.status(500).json({ error: err.message });
     }
 });
 
-// GET /api/soundbox/:imei/status
-router.get('/:imei/status', async (req, res) => {
-    const imei = String(req.params.imei || '').trim();
-    if (!imei) {
-        return res.status(400).json({ error: 'IMEI requerido' });
+async function buildStatusPayload(imei, query, opts = {}) {
+    const touchLastSeen = opts.touchLastSeen !== false;
+    const clearFlags = opts.clearFlags !== false;
+
+    const reqFw = String(query.fw || '').trim().slice(0, 32);
+    const parsedBatt = query.batt !== undefined ? parseInt(query.batt, 10) : -1;
+    const reqBatt = Number.isNaN(parsedBatt) ? -1 : parsedBatt;
+    const parsedCsq = query.csq !== undefined ? parseInt(query.csq, 10) : -1;
+    const reqCsq = Number.isNaN(parsedCsq) ? -1 : parsedCsq;
+    const parsedVbatt = query.vbatt !== undefined ? parseInt(query.vbatt, 10) : -1;
+    const reqVbatt = Number.isNaN(parsedVbatt) ? -1 : parsedVbatt;
+    const parsedMem = query.mem !== undefined ? parseInt(query.mem, 10) : -1;
+    const reqMem = Number.isNaN(parsedMem) ? -1 : parsedMem;
+    const reqReason = String(query.reason || '').trim().slice(0, 32);
+    const reqBoot = query.boot === '1';
+    const reqHash = String(query.hash || '').trim();
+
+    const [rows] = await pool.query(
+        `SELECT imei, serial_number, business_name, phone_key, qr_data, gmail_email,
+                configured, last_payment_id, last_payment_amount, fw_version, battery_pct,
+                signal_csq, vbatt_mv, mem_free, boot_reason, force_ota, force_reboot, last_seen
+         FROM soundbox_terminals WHERE imei = ?`,
+        [imei]
+    );
+
+    const fwInfo = getLatestFirmwareInfo();
+
+    if (rows.length === 0) {
+        await pool.query(
+            `INSERT INTO soundbox_terminals (imei, configured, fw_version, battery_pct, signal_csq, vbatt_mv, mem_free, boot_reason)
+             VALUES (?, FALSE, ?, ?, ?, ?, ?, ?)
+             ON DUPLICATE KEY UPDATE last_seen=NOW()`,
+            [imei, reqFw, reqBatt, reqCsq, reqVbatt, reqMem, reqReason]
+        );
+        const actQr = encodeQrToHexRows('https://sheerit.co/activar/?imei=' + encodeURIComponent(imei));
+        const configHash = computeConfigHash(false, 'SIN VINCULAR', '', '');
+        const hashUnchanged = Boolean(reqHash && reqHash === configHash);
+        return {
+            imei,
+            configured: false,
+            business_name: 'SIN VINCULAR',
+            phone_key: '',
+            qr_data: '',
+            qr_size: 0,
+            qr_rows_hex: [],
+            activation_qr_size: hashUnchanged ? 0 : actQr.size,
+            activation_qr_rows_hex: hashUnchanged ? [] : actQr.rows,
+            qr_unchanged: hashUnchanged,
+            config_hash: configHash,
+            gmail_email: '',
+            gmail_connected: false,
+            last_payment_id: '',
+            last_payment_amount: 0,
+            fw_version: fwInfo.fw_version,
+            fw_size: fwInfo.fw_size,
+            fw_url: fwInfo.fw_url,
+            force_ota: false,
+            force_reboot: false
+        };
     }
 
-    const reqFw = String(req.query.fw || '').trim().slice(0, 32);
-    const parsedBatt = req.query.batt !== undefined ? parseInt(req.query.batt, 10) : -1;
-    const reqBatt = Number.isNaN(parsedBatt) ? -1 : parsedBatt;
-    const parsedCsq = req.query.csq !== undefined ? parseInt(req.query.csq, 10) : -1;
-    const reqCsq = Number.isNaN(parsedCsq) ? -1 : parsedCsq;
-    const parsedVbatt = req.query.vbatt !== undefined ? parseInt(req.query.vbatt, 10) : -1;
-    const reqVbatt = Number.isNaN(parsedVbatt) ? -1 : parsedVbatt;
-    const parsedMem = req.query.mem !== undefined ? parseInt(req.query.mem, 10) : -1;
-    const reqMem = Number.isNaN(parsedMem) ? -1 : parsedMem;
-    const reqReason = String(req.query.reason || '').trim().slice(0, 32);
-    const reqBoot = req.query.boot === '1';
-    const reqHash = String(req.query.hash || '').trim();
-
-    try {
-        const [rows] = await pool.query(
-            `SELECT imei, serial_number, business_name, phone_key, qr_data, gmail_email,
-                    configured, last_payment_id, last_payment_amount, fw_version, battery_pct,
-                    signal_csq, vbatt_mv, mem_free, boot_reason, force_ota, force_reboot, last_seen
-             FROM soundbox_terminals WHERE imei = ?`,
-            [imei]
-        );
-
-        const fwInfo = getLatestFirmwareInfo();
-
-        if (rows.length === 0) {
-            await pool.query(
-                `INSERT INTO soundbox_terminals (imei, configured, fw_version, battery_pct, signal_csq, vbatt_mv, mem_free, boot_reason)
-                 VALUES (?, FALSE, ?, ?, ?, ?, ?, ?)
-                 ON DUPLICATE KEY UPDATE last_seen=NOW()`,
-                [imei, reqFw, reqBatt, reqCsq, reqVbatt, reqMem, reqReason]
-            );
-            const actQr = encodeQrToHexRows('https://sheerit.co/activar/?imei=' + encodeURIComponent(imei));
-            const configHash = computeConfigHash(false, 'SIN VINCULAR', '', '');
-            const hashUnchanged = Boolean(reqHash && reqHash === configHash);
-            return res.json({
-                imei,
-                configured: false,
-                business_name: 'SIN VINCULAR',
-                phone_key: '',
-                qr_data: '',
-                qr_size: 0,
-                qr_rows_hex: [],
-                activation_qr_size: hashUnchanged ? 0 : actQr.size,
-                activation_qr_rows_hex: hashUnchanged ? [] : actQr.rows,
-                qr_unchanged: hashUnchanged,
-                config_hash: configHash,
-                gmail_email: '',
-                gmail_connected: false,
-                last_payment_id: '',
-                last_payment_amount: 0,
-                fw_version: fwInfo.fw_version,
-                fw_size: fwInfo.fw_size,
-                fw_url: fwInfo.fw_url,
-                force_ota: false,
-                force_reboot: false
-            });
-        }
-
-        const terminal = rows[0];
+    const terminal = rows[0];
+    if (touchLastSeen) {
         const setParts = ['last_seen = NOW()'];
         const setVals = [];
         if (reqFw) {
@@ -524,7 +561,7 @@ router.get('/:imei/status', async (req, res) => {
             setParts.push('battery_pct = ?');
             setVals.push(reqBatt);
         }
-        if (reqCsq >= -1 && req.query.csq !== undefined) {
+        if (reqCsq >= -1 && query.csq !== undefined) {
             setParts.push('signal_csq = ?');
             setVals.push(reqCsq);
         }
@@ -540,13 +577,12 @@ router.get('/:imei/status', async (req, res) => {
             setParts.push('boot_reason = ?');
             setVals.push(reqReason);
         }
-        if (terminal.force_ota) setParts.push('force_ota = 0');
-        if (terminal.force_reboot) setParts.push('force_reboot = 0');
+        if (clearFlags && terminal.force_ota) setParts.push('force_ota = 0');
+        if (clearFlags && terminal.force_reboot) setParts.push('force_reboot = 0');
         setVals.push(imei);
 
         await pool.query(`UPDATE soundbox_terminals SET ${setParts.join(', ')} WHERE imei = ?`, setVals);
 
-        // Guardar log de energía/telemetría si es arranque, caída de voltaje >= 40mV, o cada 60s
         if (reqFw || reqBatt >= 0 || reqVbatt >= 0 || reqMem >= 0 || reqBoot) {
             const nowMs = Date.now();
             const prevLog = lastTelemetryLogByImei.get(imei);
@@ -567,47 +603,164 @@ router.get('/:imei/status', async (req, res) => {
                 }
             }
         }
+    }
 
-        const isConfigured = Boolean(terminal.configured);
-        const qrStr = String(terminal.qr_data || '');
-        const configHash = computeConfigHash(isConfigured, terminal.business_name, terminal.phone_key, qrStr);
-        const hashUnchanged = Boolean(reqHash && reqHash === configHash);
+    const isConfigured = Boolean(terminal.configured);
+    const qrStr = String(terminal.qr_data || '');
+    const configHash = computeConfigHash(isConfigured, terminal.business_name, terminal.phone_key, qrStr);
+    const hashUnchanged = Boolean(reqHash && reqHash === configHash);
 
-        const qrMatrix = (!hashUnchanged && qrStr) ? encodeQrToHexRows(qrStr) : { size: 0, rows: [] };
-        const actQr = (!hashUnchanged && !isConfigured)
-            ? encodeQrToHexRows('https://sheerit.co/activar/?imei=' + encodeURIComponent(imei))
-            : { size: 0, rows: [] };
-        const gmailEmail = String(terminal.gmail_email || '').toLowerCase().trim();
-        const tokenExists = Boolean(
-            gmailEmail && fs.existsSync(path.join(__dirname, 'tokens', `token_${gmailEmail}.json`))
-        );
+    const qrMatrix = (!hashUnchanged && qrStr) ? encodeQrToHexRows(qrStr) : { size: 0, rows: [] };
+    const actQr = (!hashUnchanged && !isConfigured)
+        ? encodeQrToHexRows('https://sheerit.co/activar/?imei=' + encodeURIComponent(imei))
+        : { size: 0, rows: [] };
+    const gmailEmail = String(terminal.gmail_email || '').toLowerCase().trim();
+    const tokenExists = Boolean(
+        gmailEmail && fs.existsSync(path.join(__dirname, 'tokens', `token_${gmailEmail}.json`))
+    );
 
-        return res.json({
-            imei: terminal.imei,
-            serial_number: terminal.serial_number,
-            configured: isConfigured,
-            business_name: terminal.business_name || 'SIN VINCULAR',
-            phone_key: terminal.phone_key || '',
-            qr_data: hashUnchanged ? '' : qrStr,
-            qr_size: qrMatrix.size,
-            qr_rows_hex: qrMatrix.rows,
-            activation_qr_size: actQr.size,
-            activation_qr_rows_hex: actQr.rows,
-            qr_unchanged: hashUnchanged,
-            config_hash: configHash,
-            gmail_email: gmailEmail,
-            gmail_connected: tokenExists,
-            last_payment_id: terminal.last_payment_id || '',
-            last_payment_amount: Number(terminal.last_payment_amount || 0),
-            fw_version: fwInfo.fw_version,
-            fw_size: fwInfo.fw_size,
-            fw_url: fwInfo.fw_url,
-            force_ota: Boolean(terminal.force_ota),
-            force_reboot: Boolean(terminal.force_reboot)
-        });
+    return {
+        imei: terminal.imei,
+        serial_number: terminal.serial_number,
+        configured: isConfigured,
+        business_name: terminal.business_name || 'SIN VINCULAR',
+        phone_key: terminal.phone_key || '',
+        qr_data: hashUnchanged ? '' : qrStr,
+        qr_size: qrMatrix.size,
+        qr_rows_hex: qrMatrix.rows,
+        activation_qr_size: actQr.size,
+        activation_qr_rows_hex: actQr.rows,
+        qr_unchanged: hashUnchanged,
+        config_hash: configHash,
+        gmail_email: gmailEmail,
+        gmail_connected: tokenExists,
+        last_payment_id: terminal.last_payment_id || '',
+        last_payment_amount: Number(terminal.last_payment_amount || 0),
+        fw_version: fwInfo.fw_version,
+        fw_size: fwInfo.fw_size,
+        fw_url: fwInfo.fw_url,
+        force_ota: Boolean(terminal.force_ota),
+        force_reboot: Boolean(terminal.force_reboot)
+    };
+}
+
+// GET /api/soundbox/:imei/status
+router.get('/:imei/status', async (req, res) => {
+    const imei = String(req.params.imei || '').trim();
+    if (!imei) {
+        return res.status(400).json({ error: 'IMEI requerido' });
+    }
+    try {
+        const payload = await buildStatusPayload(imei, req.query, { touchLastSeen: true, clearFlags: true });
+        return res.json(payload);
     } catch (err) {
         console.error('[Soundbox API Error]:', err);
         return res.status(500).json({ error: 'Error interno del servidor', details: err.message });
+    }
+});
+
+// GET /api/soundbox/:imei/wait (Event-driven long-poll push for instant alerts)
+router.get('/:imei/wait', async (req, res) => {
+    const imei = String(req.params.imei || '').trim();
+    if (!imei) {
+        return res.status(400).json({ error: 'IMEI requerido' });
+    }
+
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+    res.setHeader('X-Accel-Buffering', 'no');
+
+    const reqFw = String(req.query.fw || '').trim().slice(0, 32);
+    const reqHash = String(req.query.hash || '').trim();
+    const since = String(req.query.since || '').trim();
+    const parsedWait = parseInt(req.query.wait || '45', 10);
+    const waitSec = Math.min(45, Math.max(5, Number.isNaN(parsedWait) ? 45 : parsedWait));
+    const eventName = `terminal:${imei}`;
+
+    let earlyTriggered = false;
+    const earlyListener = () => { earlyTriggered = true; };
+    soundboxEvents.once(eventName, earlyListener);
+
+    try {
+        const payload = await buildStatusPayload(imei, req.query, { touchLastSeen: true, clearFlags: false });
+        soundboxEvents.removeListener(eventName, earlyListener);
+
+        const hasNewPayment = Boolean(payload.last_payment_id && payload.last_payment_id !== since && payload.last_payment_amount > 0);
+        const hasOta = Boolean(payload.force_ota || (reqFw && isNewerVersion(payload.fw_version, reqFw)));
+        const hasConfig = Boolean(reqHash && !payload.qr_unchanged && payload.config_hash !== reqHash);
+        const immediate = earlyTriggered || payload.force_reboot || hasOta || hasConfig || hasNewPayment;
+
+        if (immediate) {
+            if (earlyTriggered) {
+                const fresh = await buildStatusPayload(imei, req.query, { touchLastSeen: true, clearFlags: true });
+                return res.json(fresh);
+            }
+            if (payload.force_ota || payload.force_reboot) {
+                await pool.query('UPDATE soundbox_terminals SET force_ota = 0, force_reboot = 0 WHERE imei = ?', [imei]);
+            }
+            return res.json(payload);
+        }
+
+        let settled = false;
+        let timer = null;
+
+        const cleanup = () => {
+            if (timer) {
+                clearTimeout(timer);
+                timer = null;
+            }
+            soundboxEvents.removeListener(eventName, onEvent);
+            req.removeListener('close', onClose);
+        };
+
+        const onEvent = async () => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            try {
+                const fresh = await buildStatusPayload(imei, req.query, { touchLastSeen: true, clearFlags: true });
+                if (!res.headersSent) res.json(fresh);
+            } catch (err) {
+                console.error('[Soundbox Wait Event Error]:', err.message);
+                if (!res.headersSent) res.status(500).json({ error: err.message });
+            }
+        };
+
+        const onTimeout = async () => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            try {
+                await pool.query('UPDATE soundbox_terminals SET last_seen = NOW() WHERE imei = ?', [imei]);
+            } catch (_) {}
+            if (!res.headersSent) {
+                res.json({
+                    idle: true,
+                    imei,
+                    fw_version: payload.fw_version,
+                    fw_size: payload.fw_size,
+                    fw_url: payload.fw_url,
+                    config_hash: payload.config_hash,
+                    last_payment_id: payload.last_payment_id,
+                    last_payment_amount: payload.last_payment_amount
+                });
+            }
+        };
+
+        const onClose = () => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+        };
+
+        soundboxEvents.once(eventName, onEvent);
+        req.once('close', onClose);
+        timer = setTimeout(onTimeout, waitSec * 1000);
+    } catch (err) {
+        soundboxEvents.removeListener(eventName, earlyListener);
+        console.error('[Soundbox Wait Error]:', err);
+        if (!res.headersSent) {
+            return res.status(500).json({ error: 'Error interno del servidor', details: err.message });
+        }
     }
 });
 
@@ -652,6 +805,7 @@ router.post('/:imei/activate', express.json(), async (req, res) => {
                 last_seen = NOW()`,
             [imei, finalBusinessName, finalKey, finalQrData]
         );
+        emitTerminalEvent(imei, 'config');
 
         return res.json({
             success: true,
@@ -677,6 +831,7 @@ router.post('/:imei/test-payment', express.json(), async (req, res) => {
             'UPDATE soundbox_terminals SET last_payment_id = ?, last_payment_amount = ?, last_payment_at = NOW() WHERE imei = ?',
             [paymentId, amount, imei]
         );
+        emitTerminalEvent(imei, 'payment');
         return res.json({ success: true, payment_id: paymentId, amount });
     } catch (err) {
         return res.status(500).json({ error: err.message });
@@ -691,6 +846,7 @@ router.post('/:imei/reset', async (req, res) => {
             'UPDATE soundbox_terminals SET business_name="SIN VINCULAR", phone_key="", qr_data="", configured=FALSE WHERE imei = ?',
             [imei]
         );
+        emitTerminalEvent(imei, 'config');
         return res.json({ success: true, message: 'Terminal reseteado a modo fabrica' });
     } catch (err) {
         return res.status(500).json({ error: err.message });
