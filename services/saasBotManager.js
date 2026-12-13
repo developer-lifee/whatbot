@@ -3565,7 +3565,7 @@ async function proposeLearningFromManualReply(tenantId, { customerJid, manualTex
      (tenant_id, message_log_id, customer_jid, incoming_text, bot_reply, client_question,
       explanation_plain, scope, practical_proposal, proposed_prompt_addition,
       quoted_price_cop, billing_status, status)
-     VALUES (?, NULL, ?, ?, ?, '[Aprendizaje automático desde respuesta manual]', ?, 'prompt_config', ?, ?, 0, 'free', 'proposed')`,
+     VALUES (?, NULL, ?, ?, ?, '[Aprendizaje automático desde respuesta manual]', ?, 'tenant_config', ?, ?, 0, 'free', 'proposed')`,
     [tenant.id, cleanJid || null, lastInbound || null, cleanManual, explanation, proposal, addition]
   );
 
