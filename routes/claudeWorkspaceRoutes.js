@@ -974,6 +974,182 @@ async function resolveAnthropicApiKey() {
   return { key: null, source: 'none' };
 }
 
+const BACKUP_KEYS_CFG_KEY = 'claude_workspace_backup_api_keys_enc';
+const ANTHROPIC_ALERT_GROUP_JID = '120363427163636523@g.us';
+const anthropicAlertCooldowns = new Map();
+let anthropicRotationLock = null;
+
+async function getBackupAnthropicKeys() {
+  try {
+    const enc = await getSystemConfigValue(BACKUP_KEYS_CFG_KEY);
+    if (!enc) return [];
+    const dec = decryptSecret(enc);
+    if (!dec) return [];
+    const parsed = JSON.parse(dec);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .map((k) => String(k || '').trim())
+      .filter((k) => k.startsWith('sk-ant-') && k.length >= 20);
+  } catch {
+    return [];
+  }
+}
+
+async function setBackupAnthropicKeys(keys) {
+  const unique = [];
+  const seen = new Set();
+  for (const raw of Array.isArray(keys) ? keys : []) {
+    const k = String(raw || '').trim();
+    if (!k.startsWith('sk-ant-') || k.length < 20 || seen.has(k)) continue;
+    seen.add(k);
+    unique.push(k);
+  }
+  await setSystemConfigValue(BACKUP_KEYS_CFG_KEY, encryptSecret(JSON.stringify(unique)));
+  return unique;
+}
+
+async function probeAnthropicKey(apiKey) {
+  const cleanKey = String(apiKey || '').trim();
+  if (!cleanKey) return { ok: false, status: 0, detail: 'empty_key' };
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 8000);
+  try {
+    const res = await fetch('https://api.anthropic.com/v1/models', {
+      method: 'GET',
+      headers: {
+        'x-api-key': cleanKey,
+        'anthropic-version': '2023-06-01'
+      },
+      signal: ctrl.signal
+    });
+    const txt = await res.text().catch(() => '');
+    return { ok: res.status === 200, status: res.status, detail: txt.slice(0, 180) };
+  } catch (err) {
+    return { ok: false, status: 0, detail: err.message };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function notifyAnthropicKeyAlert(alertKeyId, messageText) {
+  const now = Date.now();
+  const lastAt = anthropicAlertCooldowns.get(alertKeyId) || 0;
+  if (now - lastAt < 30 * 60 * 1000) return false;
+  anthropicAlertCooldowns.set(alertKeyId, now);
+  try {
+    const payload = {
+      phone: ANTHROPIC_ALERT_GROUP_JID,
+      fromLine: '311',
+      password: 'admin123',
+      agentName: 'Monitor Claude',
+      message: messageText
+    };
+    const res = await fetch('http://127.0.0.1:3001/api/admin/chat-messages/send', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    return res.ok;
+  } catch (err) {
+    console.warn('[Claude Key Monitor] Error enviando alerta WhatsApp:', err.message);
+    return false;
+  }
+}
+
+async function rotateAnthropicKeyOnFailure(failedKey, reason) {
+  if (anthropicRotationLock) {
+    return anthropicRotationLock;
+  }
+  anthropicRotationLock = (async () => {
+    try {
+      const currentResolved = await resolveAnthropicApiKey();
+      if (currentResolved.key && failedKey && currentResolved.key !== failedKey) {
+        const currentCheck = await probeAnthropicKey(currentResolved.key);
+        if (currentCheck.ok) {
+          return { rotated: true, newKey: currentResolved.key };
+        }
+      }
+
+      const backups = await getBackupAnthropicKeys();
+      let chosenKey = null;
+      const remaining = [];
+      for (const candidate of backups) {
+        if (!chosenKey && candidate !== failedKey) {
+          const check = await probeAnthropicKey(candidate);
+          if (check.ok) {
+            chosenKey = candidate;
+            continue;
+          }
+        }
+        if (candidate !== failedKey) {
+          remaining.push(candidate);
+        }
+      }
+
+      const maskedFailed = failedKey ? maskApiKey(failedKey) : 'N/A';
+      if (chosenKey) {
+        await setSystemConfigValue('claude_workspace_api_key_enc', encryptSecret(chosenKey));
+        await setBackupAnthropicKeys(remaining);
+        const maskedNew = maskApiKey(chosenKey);
+        console.warn(`[Claude Key Failover] 🔄 Llave ${maskedFailed} falló (${reason}). Promovida llave de respaldo ${maskedNew} (quedan ${remaining.length} respaldo(s)).`);
+        await notifyAnthropicKeyAlert(
+          `rotated:${maskedFailed}`,
+          `🔄 *FAILOVER AUTOMÁTICO DE API KEY (CLAUDE WORKSPACE)*\n\n` +
+          `• *Llave caída:* \`${maskedFailed}\`\n` +
+          `• *Motivo:* ${reason}\n` +
+          `• *Nueva llave activa:* \`${maskedNew}\` ✅\n` +
+          `• *Respaldos restantes:* ${remaining.length}\n\n` +
+          `_Los usuarios siguen operando sin interrupción. Agrega otro respaldo cuando puedas._`
+        );
+        return { rotated: true, newKey: chosenKey };
+      }
+
+      console.error(`[Claude Key Failover] 🚨 Llave ${maskedFailed} falló (${reason}) y NO hay llaves de respaldo válidas.`);
+      await notifyAnthropicKeyAlert(
+        `down:${maskedFailed}`,
+        `🚨 *ALERTA CRÍTICA: API KEY DE CLAUDE CAÍDA SIN RESPALDO*\n\n` +
+        `• *Llave caída:* \`${maskedFailed}\`\n` +
+        `• *Motivo:* ${reason}\n` +
+        `• *Respaldos disponibles:* 0 válidos\n\n` +
+        `⚠️ Pega una nueva llave de Anthropic en el panel admin (o envíamela por aquí) para restaurar *sheerit.co/claude* de inmediato.`
+      );
+      return { rotated: false, newKey: null };
+    } catch (err) {
+      console.error('[Claude Key Failover] Error ejecutando rotación:', err.message);
+      return { rotated: false, newKey: null };
+    } finally {
+      anthropicRotationLock = null;
+    }
+  })();
+  return anthropicRotationLock;
+}
+
+function startAnthropicKeyMonitor() {
+  const isClaudeWorker =
+    process.env.name === 'sheerit-claude' ||
+    (require.main && String(require.main.filename || '').includes('claudeWorker'));
+  if (!isClaudeWorker || global.__claudeAnthropicKeyMonitorStarted) return;
+  global.__claudeAnthropicKeyMonitorStarted = true;
+
+  const runCheck = async () => {
+    try {
+      const { key } = await resolveAnthropicApiKey();
+      if (!key) return;
+      const probe = await probeAnthropicKey(key);
+      if (probe.status === 401 || probe.status === 403) {
+        console.warn(`[Claude Key Monitor] ⚠️ La llave activa ${maskApiKey(key)} devolvió HTTP ${probe.status}. Iniciando failover/alerta...`);
+        await rotateAnthropicKeyOnFailure(key, `Monitor preventivo HTTP ${probe.status}`);
+      }
+    } catch (err) {
+      console.warn('[Claude Key Monitor] Error en verificación periódica:', err.message);
+    }
+  };
+
+  setTimeout(runCheck, 15000).unref();
+  setInterval(runCheck, 5 * 60 * 1000).unref();
+  console.log('🛡️ [Claude Key Monitor] Vigilancia preventiva de API Key Anthropic activa (cada 5 min).');
+}
+
 async function getDefaultClaudeModel() {
   try {
     const val = await getSystemConfigValue('claude_workspace_default_model');
@@ -1454,6 +1630,7 @@ function registerClaudeWorkspaceRoutes(app) {
   ensureClaudeWorkspaceTables().catch((err) => {
     console.warn('[Claude Workspace] Error inicializando tablas:', err.message);
   });
+  startAnthropicKeyMonitor();
 
   // ==========================================
   // 1. RUTAS ADMIN (/api/admin/claude-workspace/*)
@@ -1464,12 +1641,15 @@ function registerClaudeWorkspaceRoutes(app) {
       await ensureClaudeWorkspaceTables();
       const { key, source } = await resolveAnthropicApiKey();
       const defaultModel = await getDefaultClaudeModel();
+      const backups = await getBackupAnthropicKeys();
       res.json({
         success: true,
         configured: Boolean(key),
         maskedKey: key ? maskApiKey(key) : null,
         source,
         defaultModel,
+        backupKeysCount: backups.length,
+        backupMaskedKeys: backups.map(maskApiKey),
         models: CLAUDE_MODELS
       });
     } catch (err) {
@@ -1492,7 +1672,7 @@ function registerClaudeWorkspaceRoutes(app) {
           message: 'Solo el administrador principal puede modificar la API Key maestra de Anthropic.'
         });
       }
-      const { apiKey, defaultModel, clearDbKey } = req.body || {};
+      const { apiKey, defaultModel, clearDbKey, backupKeys } = req.body || {};
 
       if (clearDbKey) {
         await pool.query("DELETE FROM system_configs WHERE cfg_key = 'claude_workspace_api_key_enc'");
@@ -1507,18 +1687,25 @@ function registerClaudeWorkspaceRoutes(app) {
         await setSystemConfigValue('claude_workspace_api_key_enc', encryptSecret(cleanKey));
       }
 
+      if (Array.isArray(backupKeys)) {
+        await setBackupAnthropicKeys(backupKeys);
+      }
+
       if (defaultModel && MODEL_MAP.has(String(defaultModel).trim())) {
         await setSystemConfigValue('claude_workspace_default_model', String(defaultModel).trim());
       }
 
       const resolved = await resolveAnthropicApiKey();
       const activeDefault = await getDefaultClaudeModel();
+      const savedBackups = await getBackupAnthropicKeys();
       res.json({
         success: true,
         configured: Boolean(resolved.key),
         maskedKey: resolved.key ? maskApiKey(resolved.key) : null,
         source: resolved.source,
-        defaultModel: activeDefault
+        defaultModel: activeDefault,
+        backupKeysCount: savedBackups.length,
+        backupMaskedKeys: savedBackups.map(maskApiKey)
       });
     } catch (err) {
       res.status(500).json({ success: false, message: err.message });
@@ -2979,6 +3166,20 @@ function registerClaudeWorkspaceRoutes(app) {
           signal: abortController.signal
         });
 
+        if (upstream.status === 401 || upstream.status === 403) {
+          const rot = await rotateAnthropicKeyOnFailure(apiCfg.key, `HTTP ${upstream.status} en /v1/messages`);
+          if (rot.rotated && rot.newKey) {
+            apiCfg.key = rot.newKey;
+            anthropicHeaders['x-api-key'] = rot.newKey;
+            upstream = await fetch('https://api.anthropic.com/v1/messages', {
+              method: 'POST',
+              headers: anthropicHeaders,
+              body: JSON.stringify(anthropicPayload),
+              signal: abortController.signal
+            });
+          }
+        }
+
         if (!upstream.ok && upstream.status === 400) {
           const errProbe = await upstream.text();
           // Fallback 1: solo en step 0, si el modelo no soporta web_fetch/web_search
@@ -3018,6 +3219,28 @@ function registerClaudeWorkspaceRoutes(app) {
               body: JSON.stringify(anthropicPayload),
               signal: abortController.signal
             });
+          } else if (/credit balance is too low|invalid x-api-key|authentication_error/i.test(errProbe)) {
+            const rot = await rotateAnthropicKeyOnFailure(apiCfg.key, 'HTTP 400 (saldo/clave)');
+            if (rot.rotated && rot.newKey) {
+              apiCfg.key = rot.newKey;
+              anthropicHeaders['x-api-key'] = rot.newKey;
+              upstream = await fetch('https://api.anthropic.com/v1/messages', {
+                method: 'POST',
+                headers: anthropicHeaders,
+                body: JSON.stringify(anthropicPayload),
+                signal: abortController.signal
+              });
+            } else {
+              let friendlyErr = `Anthropic respondió HTTP ${upstream.status}`;
+              try {
+                const parsedErr = JSON.parse(errProbe);
+                friendlyErr = parsedErr?.error?.message || friendlyErr;
+              } catch {
+                // keep default
+              }
+              sendSse({ type: 'error', error: friendlyErr });
+              return res.end();
+            }
           } else {
             let friendlyErr = `Anthropic respondió HTTP ${upstream.status}`;
             try {
