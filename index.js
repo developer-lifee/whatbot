@@ -13070,7 +13070,10 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
                     }).catch(err => console.error('[ProviderEscalation support_media] Error:', err.message));
 
                     const prevSt = userStates.get(userId) || {};
-                    const captionReason = (message.body || '').trim() || 'Captura de pantalla de error enviada por el cliente';
+                    const rawCaption = String((message._data && message._data.caption) || message.body || '').trim();
+                    const looksLikeBase64 = /^(\/9j\/|iVBOR|R0lGOD|UklGR|data:image\/)/i.test(rawCaption) || (rawCaption.length > 120 && !/\s/.test(rawCaption.slice(0, 120)));
+                    const cleanCaption = looksLikeBase64 ? '' : rawCaption;
+                    const captionReason = cleanCaption || 'Captura de pantalla de error enviada por el cliente';
                     userStates.set(userId, {
                         ...prevSt,
                         state: 'waiting_human',
@@ -13093,7 +13096,56 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
                             if (groupChat) {
                                 const { getClientDisplayInfo } = require('./billingService');
                                 const cInfo = await getClientDisplayInfo(userId, client, message, userStates.get(userId));
-                                await groupChat.sendMessage(`🚨 *Captura de Error / Soporte Técnico* (${cInfo.userTag})\n\nEl cliente envió una imagen de falla${message.body ? `: "${message.body.trim()}"` : '.'}`);
+                                const accountsList = (turnContext && (turnContext.accounts || turnContext.userAccounts)) || userAccounts || [];
+                                const detectedPlatLower = String((detection && detection.detectedPlatform) || '').toLowerCase();
+                                const detectedPlats = detectedPlatLower.split(',').map(s => s.trim()).filter(Boolean);
+                                const prioritizedAccounts = detectedPlats.length > 0
+                                    ? accountsList.filter(acc => {
+                                        const stName = String(acc.Streaming || acc.Plataforma || acc.plataforma || '').toLowerCase();
+                                        return detectedPlats.some(dp => stName.includes(dp) || dp.includes(stName));
+                                    })
+                                    : [];
+                                const accountsToShow = (prioritizedAccounts.length > 0 ? prioritizedAccounts : accountsList).slice(0, 3);
+                                const accountsText = accountsToShow.length > 0
+                                    ? accountsToShow.map(acc => {
+                                        const plat = acc.Streaming || acc.Plataforma || acc.plataforma || 'Servicio';
+                                        const mail = acc.Correo || acc.correo || acc.usuario || 'sin correo';
+                                        const vence = acc.Vencimiento || acc.vencimiento || acc.deben || acc.Deben || 'sin fecha';
+                                        return `• ${plat} — ${mail} (vence ${vence})`;
+                                    }).join('\n')
+                                    : '• Sin cuentas activas registradas en Excel';
+
+                                const ocrRaw = String(precomputedDesc || (detection && detection.explanation) || '').replace(/\s+/g, ' ').trim();
+                                const botRaw = String(fallbackMsg || '').replace(/\s+/g, ' ').trim();
+                                const alertLines = [
+                                    `🚨 *Captura de Error / Soporte Técnico* (${cInfo.userTag})`,
+                                    '',
+                                    `📺 *Cuenta(s):*\n${accountsText}`
+                                ];
+                                if (cleanCaption) {
+                                    alertLines.push(`\n💬 *Cliente:* "${cleanCaption.slice(0, 200)}"`);
+                                }
+                                if (ocrRaw) {
+                                    alertLines.push(`\n🔎 *Qué muestra la captura:* ${ocrRaw.slice(0, 280)}`);
+                                }
+                                if (botRaw) {
+                                    alertLines.push(`\n🤖 *Bot respondió:* ${botRaw.slice(0, 220)}`);
+                                }
+                                const alertText = alertLines.join('\n');
+
+                                const firstMedia = Array.isArray(mediaData) && mediaData[0] ? mediaData[0] : null;
+                                if (firstMedia && firstMedia.data && firstMedia.mimeType) {
+                                    try {
+                                        const { MessageMedia } = require('whatsapp-web.js');
+                                        const mediaToSend = new MessageMedia(firstMedia.mimeType, firstMedia.data);
+                                        await groupChat.sendMessage(mediaToSend, { caption: alertText });
+                                    } catch (mediaSendErr) {
+                                        console.warn('[Support Alert Media Fallback] Error enviando imagen al grupo, enviando solo texto:', mediaSendErr.message);
+                                        await groupChat.sendMessage(alertText);
+                                    }
+                                } else {
+                                    await groupChat.sendMessage(alertText);
+                                }
                                 const curSt = userStates.get(userId) || {};
                                 userStates.set(userId, { ...curSt, lastGroupSupportAlertAt: Date.now() });
                             }
