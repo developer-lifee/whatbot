@@ -17,6 +17,8 @@ const lastSeenGmailIdByEmail = new Map();
 const lastTelemetryLogByImei = new Map();
 const soundboxEvents = new EventEmitter();
 soundboxEvents.setMaxListeners(200);
+const pendingDiagJobs = new Map();
+const diagResults = new Map();
 
 function emitTerminalEvent(imei, reason = 'update') {
     const clean = String(imei || '').trim();
@@ -488,6 +490,43 @@ router.post('/:imei/reboot', async (req, res) => {
     }
 });
 
+// POST /api/soundbox/:imei/diag
+router.post('/:imei/diag', express.json(), (req, res) => {
+    const imei = String(req.params.imei || '').trim();
+    const code = String(req.body?.code || '').slice(0, 4000);
+    if (!imei || !code) return res.status(400).json({ error: 'IMEI y code requeridos' });
+    const job = { id: String(req.body?.id || Date.now()), code };
+    pendingDiagJobs.set(imei, job);
+    emitTerminalEvent(imei, 'diag');
+    return res.json({ success: true, id: job.id });
+});
+
+// GET /api/soundbox/:imei/diag-report
+router.get('/:imei/diag-report', (req, res) => {
+    const imei = String(req.params.imei || '').trim();
+    if (!imei) return res.status(400).json({ error: 'IMEI requerido' });
+    let raw = String(req.query.b64 || '').replace(/-/g, '+').replace(/_/g, '/');
+    while (raw.length % 4) raw += '=';
+    const output = raw ? Buffer.from(raw, 'base64').toString('utf8') : '';
+    diagResults.set(imei, {
+        id: String(req.query.id || ''),
+        ok: String(req.query.ok || '') === '1',
+        output,
+        ts: new Date().toISOString()
+    });
+    return res.json({ success: true });
+});
+
+// GET /api/soundbox/:imei/diag-result
+router.get('/:imei/diag-result', (req, res) => {
+    const imei = String(req.params.imei || '').trim();
+    if (!imei) return res.status(400).json({ error: 'IMEI requerido' });
+    return res.json({
+        pending: pendingDiagJobs.has(imei),
+        result: diagResults.get(imei) || null
+    });
+});
+
 async function buildStatusPayload(imei, query, opts = {}) {
     const touchLastSeen = opts.touchLastSeen !== false;
     const clearFlags = opts.clearFlags !== false;
@@ -619,6 +658,12 @@ async function buildStatusPayload(imei, query, opts = {}) {
         gmailEmail && fs.existsSync(path.join(__dirname, 'tokens', `token_${gmailEmail}.json`))
     );
 
+    let diagJob = null;
+    if (clearFlags && pendingDiagJobs.has(imei)) {
+        diagJob = pendingDiagJobs.get(imei);
+        pendingDiagJobs.delete(imei);
+    }
+
     return {
         imei: terminal.imei,
         serial_number: terminal.serial_number,
@@ -640,7 +685,8 @@ async function buildStatusPayload(imei, query, opts = {}) {
         fw_size: fwInfo.fw_size,
         fw_url: fwInfo.fw_url,
         force_ota: Boolean(terminal.force_ota),
-        force_reboot: Boolean(terminal.force_reboot)
+        force_reboot: Boolean(terminal.force_reboot),
+        diag_job: diagJob
     };
 }
 
@@ -687,12 +733,17 @@ router.get('/:imei/wait', async (req, res) => {
         const hasNewPayment = Boolean(payload.last_payment_id && payload.last_payment_id !== since && payload.last_payment_amount > 0);
         const hasOta = Boolean(payload.force_ota || (reqFw && isNewerVersion(payload.fw_version, reqFw)));
         const hasConfig = Boolean(reqHash && !payload.qr_unchanged && payload.config_hash !== reqHash);
-        const immediate = earlyTriggered || payload.force_reboot || hasOta || hasConfig || hasNewPayment;
+        const hasDiag = pendingDiagJobs.has(imei);
+        const immediate = earlyTriggered || payload.force_reboot || hasOta || hasConfig || hasNewPayment || hasDiag;
 
         if (immediate) {
             if (earlyTriggered) {
                 const fresh = await buildStatusPayload(imei, req.query, { touchLastSeen: true, clearFlags: true });
                 return res.json(fresh);
+            }
+            if (hasDiag) {
+                payload.diag_job = pendingDiagJobs.get(imei);
+                pendingDiagJobs.delete(imei);
             }
             if (payload.force_ota || payload.force_reboot) {
                 await pool.query('UPDATE soundbox_terminals SET force_ota = 0, force_reboot = 0 WHERE imei = ?', [imei]);
