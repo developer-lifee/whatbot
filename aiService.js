@@ -2010,9 +2010,10 @@ Promociona ÚNICAMENTE los métodos de pago listados arriba que estén ACTIVOS. 
 
   // Detección de reclamo sobre cuenta aún en garantía (vigente)
   const isDropReport = ['publicidad', 'anuncio', 'anuncios', 'se cayo', 'se cayó', 'cancelada', 'cancelaron', 'me saco', 'me sacó'].some(k => lowerMsg.includes(k));
+  const isAdOrYoutubeReport = ['publicidad', 'anuncio', 'anuncios', 'youtube'].some(k => lowerMsg.includes(k));
 
   let warrantyNotice = "";
-  if (isDropReport && userAccounts && userAccounts.length > 0) {
+  if ((isDropReport || isAdOrYoutubeReport) && userAccounts && userAccounts.length > 0) {
     const today = new Date();
     today.setHours(0, 0, 0, 0);
     const validAccounts = userAccounts.filter(acc => {
@@ -2023,7 +2024,14 @@ Promociona ÚNICAMENTE los métodos de pago listados arriba que estén ACTIVOS. 
     });
 
     if (validAccounts.length > 0) {
-      warrantyNotice = `\n⚠️ *ALERTA DE GARANTÍA VIGENTE:* El cliente está reportando una caída/anuncios en un servicio que aún está VIGENTE y PAGADO (su fecha de vencimiento es posterior a hoy). Queda ESTRICTAMENTE PROHIBIDO pedirle dinero o venderle renovaciones. Su servicio está en garantía ($0 COP). Discúlpate por la caída del proveedor, agrega OBLIGATORIAMENTE la etiqueta [ESCALAR] al final de tu respuesta y confirma que soporte le enviará la nueva invitación gratis.\n`;
+      const hasValidYoutubeOwner = validAccounts.some(acc =>
+        String(acc.Streaming || acc.Plataforma || acc.plataforma || '').toUpperCase().includes('YOUTUBE OWNER')
+      );
+      if (hasValidYoutubeOwner && isAdOrYoutubeReport) {
+        warrantyNotice = `\n⚠️ *ALERTA DE GARANTÍA VIGENTE (YOUTUBE OWNER):* El cliente reporta anuncios en una cuenta *YOUTUBE OWNER* que está VIGENTE y PAGADA ($0 COP, prohibido cobrarle o venderle renovaciones). NUNCA asumas que la suscripción se venció ni hables de "nueva invitación" solo por ver un anuncio: en Smart TV o celular casi siempre ocurre porque se cerró sesión o quedó otro correo abierto. PRIMERO entrégale su correo y contraseña exactos de \`SERVICIOS ACTUALES DEL CLIENTE\`, indícale entrar en YouTube (*Perfil / Cambiar cuenta / Cerrar sesión y volver a iniciar con ese correo Owner*) y pídele foto de *Cuentas / Membresías* mostrando el correo conectado ANTES de usar [ESCALAR].\n`;
+      } else {
+        warrantyNotice = `\n⚠️ *ALERTA DE GARANTÍA VIGENTE:* El cliente está reportando una caída/anuncios en un servicio que aún está VIGENTE y PAGADO (su fecha de vencimiento es posterior a hoy). Queda ESTRICTAMENTE PROHIBIDO pedirle dinero o venderle renovaciones. Su servicio está en garantía ($0 COP). Primero verifica/confirma qué correo tiene conectado en la app/TV antes de afirmar una caída definitiva; si confirma el correo correcto y persiste la falla del proveedor, discúlpate, agrega OBLIGATORIAMENTE la etiqueta [ESCALAR] al final de tu respuesta y confirma que soporte lo revisará gratis.\n`;
+      }
     }
   }
 
@@ -2102,7 +2110,12 @@ INSTRUCCIONES DE RESPUESTA:
     - **Pantallas de selección de perfil**: Si ves un perfil llamado *DISPONIBLE* o *LIBRE*, indícale usar y renombrar ese con su nombre. Si no hay *DISPONIBLE*/*LIBRE*, indícale crear un perfil con su nombre (botón *"+"* / *"Añadir perfil"*) sin tocar perfiles de otros clientes activos. Si reporta límite máximo de perfiles y no le deja crear uno nuevo, **NO le prometas cambio de cuenta nueva**: pídele una foto de los perfiles (si aún no la envió) para indicarle cuál perfil de un ex-cliente puede editar y renombrar, y solo agrega \`[ESCALAR]\` si ya envió la foto y no es obvio cuál usar.
     - **Pantallas de "Renovar / Tus beneficios terminaron / Error de pago del proveedor / Cuenta suspendida"**: Revisa la vigencia en \`SERVICIOS ACTUALES DEL CLIENTE\`. Si su cuenta está **VIGENTE**, tranquilízalo (tiene garantía total $0 COP), adviértele **NO ingresar ninguna tarjeta personal ni presionar actualizar pago**, y agrega \`[ESCALAR]\` al final para que soporte lo reactive/reasigne. Si su cuenta está **VENCIDA**, infórmale amablemente que su suscripción venció y puede renovarla escribiendo *"renovar"* o en https://sheerit.co/.
     - **Cuándo escalar (\`[ESCALAR]\`)**: Agrega \`[ESCALAR]\` al final SOLO cuando el problema realmente requiera intervención manual (cuenta caída/suspendida en garantía, fallo de pago del proveedor en cuenta vigente, límite de pantallas/perfiles, o si el cliente ya intentó el paso a paso y sigue fallando). Si el cliente puede resolverlo siguiendo tus pasos, NO agregues \`[ESCALAR]\`.
-11. **Bot WhatsApp IA para Negocios vs. Bot Personal**: Si el cliente pregunta por instalar un bot en su negocio/tienda, API, QR, CRM, catálogo, notas de voz o responde a un estado del bot para negocios, responde SIEMPRE usando la información del **Bot WhatsApp IA para Negocios** (https://sheerit.co/software) del conocimiento RAG; NUNCA le ofrezcas el Bot Personal ($10.000/$20.000).`;
+11. **Bot WhatsApp IA para Negocios vs. Bot Personal**: Si el cliente pregunta por instalar un bot en su negocio/tienda, API, QR, CRM, catálogo, notas de voz o responde a un estado del bot para negocios, responde SIEMPRE usando la información del **Bot WhatsApp IA para Negocios** (https://sheerit.co/software) del conocimiento RAG; NUNCA le ofrezcas el Bot Personal ($10.000/$20.000).
+12. **YouTube / YouTube Owner en Smart TV (Anuncios y No-Bucle)**:
+    - Si un cliente con **YouTube Owner** reporta anuncios en un TV o celular (incluso si envía foto de un anuncio donde NO se vea el correo conectado), **NUNCA** asumas que la suscripción venció ni hables de "nueva invitación". Primero entrégale su correo y contraseña vigentes de \`SERVICIOS ACTUALES DEL CLIENTE\` para que verifique en *Perfil / Cambiar cuenta* del Smart TV (o cierre sesión y vuelva a ingresar con ese correo Owner). Solo escala con \`[ESCALAR]\` si confirma con foto de *Cuentas / Membresías* que sí está en ese correo exacto y sigue viendo anuncios.
+    - Queda **TERMINANTEMENTE PROHIBIDO** ofrecer Netflix, Disney+, Prime Video o Spotify como reemplazo provisional de YouTube, **PROHIBIDO** inventar que "las ventas de YouTube están suspendidas", y **PROHIBIDO** repetir en bucle el mismo horario ("mañana a las 9:00 AM") cuando el cliente ya expresó frustración.
+13. **Prime Video (Prohibido inventar activación manual)**:
+    - **Prime Video (Amazon)** es una cuenta con correo y contraseña de entrega automática/inmediata (con código OTP por correo si lo pide). Queda **TERMINANTEMENTE PROHIBIDO** decir que "el acceso de Prime Video lo gestiona directamente un asesor" o que "requiere vincular tu dispositivo manualmente". Si el cliente reporta que le falta el acceso de Prime Video, entrégale sus credenciales activas de \`SERVICIOS ACTUALES DEL CLIENTE\` o, si pagó un combo y no figura entre sus cuentas activas, agrega \`[ESCALAR]\` indicando que falta entregar Prime Video de su combo pagado sin inventar requisitos técnicos falsos.`;
 
   // 2. Prompt dinámico del usuario (variables únicas por cliente/mensaje)
   const userPrompt = `SERVICIOS ACTUALES DEL CLIENTE:

@@ -6422,6 +6422,17 @@ client.on('message_create', async (msg) => {
         }
 
         // Si el mensaje NO contiene el emoji 🤖 ni @bot, asumimos que fue enviado manualmente.
+        const NON_HUMAN_MSG_TYPES = new Set([
+            'e2e_notification', 'notification', 'notification_template', 'gp2',
+            'protocol', 'disappearing_mode', 'ciphertext', 'revoked', 'call_log',
+            'reaction', 'broadcast_notification', 'group_notification'
+        ]);
+        const rawMsgType = String(msg.type || '').toLowerCase();
+        const hasRealHumanContent = Boolean((msg.body || '').trim() || msg.hasMedia || (msg._data && msg._data.caption));
+        if (NON_HUMAN_MSG_TYPES.has(rawMsgType) || !hasRealHumanContent) {
+            return;
+        }
+
         const body = msg.body.toLowerCase();
         const isTestCommand = body === 'pruebas' || body.includes('prueba de escritura');
         const isBotCommand = body.includes('@bot');
@@ -12116,12 +12127,41 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
             console.log(`[Flow Breakout] Pivotando plataforma: ${currentPlatformName} -> ${detection.detectedPlatform}`);
         }
     } else if (['awaiting_payment_method', 'awaiting_payment_confirmation'].includes(currentState) && currentStateData.items && currentStateData.items.length > 0) {
-        const currentPlatformName = (currentStateData.items[0].Streaming || currentStateData.items[0].platform?.name || "").toLowerCase();
-        if (detection.detectedPlatform && !currentPlatformName.includes(detection.detectedPlatform.toLowerCase()) && detection.intent === 'comprar') {
+        const existingItemNames = currentStateData.items
+            .map(it => (it?.Streaming || it?.platform?.name || it?.name || '').toLowerCase().trim())
+            .filter(Boolean);
+        const currentPlatformName = existingItemNames.join(', ');
+        const detectedTokens = (detection.detectedPlatform || '')
+            .split(',')
+            .map(s => s.toLowerCase().trim())
+            .filter(Boolean);
+        const hasNewOrDifferentPlatform = detectedTokens.some(tok =>
+            !existingItemNames.some(ex => ex.includes(tok) || tok.includes(ex))
+        );
+        const isSwitchingFromRenewalToNewPurchase = currentStateData.isRenewal === true && detection.intent === 'comprar' && detectedTokens.length > 0;
+        if ((hasNewOrDifferentPlatform || isSwitchingFromRenewalToNewPurchase) && detection.intent === 'comprar') {
             console.log(`[Flow Breakout] Pivotando de ${currentState} a compra de nueva plataforma: ${currentPlatformName} -> ${detection.detectedPlatform}`);
-            userStates.delete(userId);
-            currentState = null;
-            currentStateData = null;
+            if (userId) {
+                userStates.delete(userId);
+                const cleanKey = userId.replace('@c.us', '').replace('@lid', '').replace(/\D/g, '');
+                if (cleanKey) {
+                    userStates.delete(cleanKey);
+                    userStates.delete(`${cleanKey}@c.us`);
+                }
+            }
+            if (typeof cleanPhoneJid !== 'undefined' && cleanPhoneJid) {
+                userStates.delete(cleanPhoneJid);
+            }
+            if (typeof realPhone !== 'undefined' && realPhone) {
+                userStates.delete(realPhone);
+                userStates.delete(`${realPhone}@c.us`);
+            }
+            if (currentStateData.realPhone) {
+                userStates.delete(currentStateData.realPhone);
+                userStates.delete(`${currentStateData.realPhone}@c.us`);
+            }
+            currentState = undefined;
+            currentStateData = undefined;
         }
     }
 
