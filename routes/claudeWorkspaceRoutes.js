@@ -974,6 +974,39 @@ async function resolveAnthropicApiKey() {
   return { key: null, source: 'none' };
 }
 
+function formatAnthropicUpstreamError(status, rawBody, ctx = {}) {
+  let errType = 'unknown_error';
+  let rawMessage = `Anthropic respondió HTTP ${status}`;
+  try {
+    const parsedErr = JSON.parse(rawBody || '');
+    if (parsedErr?.error?.type) errType = String(parsedErr.error.type);
+    if (parsedErr?.error?.message) rawMessage = String(parsedErr.error.message);
+  } catch {
+    // keep defaults
+  }
+
+  console.error(
+    `[Claude Workspace] Anthropic upstream error HTTP ${status} (userId=${ctx.userId ?? '?'}, model=${ctx.model || '?'}, keySource=${ctx.keySource || '?'}, step=${ctx.step ?? '?'}, type=${errType}): ${rawMessage}`
+  );
+
+  const isAuthOrBillingIssue =
+    status === 401 ||
+    status === 402 ||
+    errType === 'authentication_error' ||
+    /invalid x-api-key|credit balance is too low|billing/i.test(rawMessage);
+
+  if (isAuthOrBillingIssue) {
+    return 'El servicio de Claude está en mantenimiento temporal de credenciales/capacidad. Nuestro equipo técnico ya fue alertado; por favor intenta de nuevo en unos minutos.';
+  }
+  if (status === 429 || errType === 'rate_limit_error') {
+    return 'Claude está recibiendo mucha demanda en este momento (límite temporal de velocidad). Espera unos segundos e intenta de nuevo.';
+  }
+  if (status === 529 || errType === 'overloaded_error') {
+    return 'Los servidores de Anthropic están temporalmente saturados. Por favor intenta nuevamente en unos segundos.';
+  }
+  return rawMessage;
+}
+
 async function getDefaultClaudeModel() {
   try {
     const val = await getSystemConfigValue('claude_workspace_default_model');
@@ -3019,27 +3052,41 @@ function registerClaudeWorkspaceRoutes(app) {
               signal: abortController.signal
             });
           } else {
-            let friendlyErr = `Anthropic respondió HTTP ${upstream.status}`;
-            try {
-              const parsedErr = JSON.parse(errProbe);
-              friendlyErr = parsedErr?.error?.message || friendlyErr;
-            } catch {
-              // keep default
-            }
+            const friendlyErr = formatAnthropicUpstreamError(upstream.status, errProbe, {
+              userId: user.id,
+              model: activeModel,
+              keySource: apiCfg.source,
+              step
+            });
             sendSse({ type: 'error', error: friendlyErr });
             return res.end();
           }
         }
 
+        if (!upstream.ok && upstream.status === 401 && apiCfg.source === 'db') {
+          const envFallbackKey = String(process.env.ANTHROPIC_API_KEY || '').trim();
+          if (envFallbackKey && envFallbackKey !== apiCfg.key) {
+            console.error(
+              `[Claude Workspace] Anthropic HTTP 401 con clave de BD (userId=${user.id}, model=${activeModel}). Reintentando con ANTHROPIC_API_KEY de entorno...`
+            );
+            anthropicHeaders['x-api-key'] = envFallbackKey;
+            upstream = await fetch('https://api.anthropic.com/v1/messages', {
+              method: 'POST',
+              headers: anthropicHeaders,
+              body: JSON.stringify(anthropicPayload),
+              signal: abortController.signal
+            });
+          }
+        }
+
         if (!upstream.ok) {
           const errTxt = await upstream.text();
-          let friendlyErr = `Anthropic respondió HTTP ${upstream.status}`;
-          try {
-            const parsedErr = JSON.parse(errTxt);
-            friendlyErr = parsedErr?.error?.message || friendlyErr;
-          } catch {
-            // keep default
-          }
+          const friendlyErr = formatAnthropicUpstreamError(upstream.status, errTxt, {
+            userId: user.id,
+            model: activeModel,
+            keySource: apiCfg.source,
+            step
+          });
           sendSse({ type: 'error', error: friendlyErr });
           return res.end();
         }
