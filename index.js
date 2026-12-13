@@ -13086,11 +13086,18 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
                         waitingTimestamp: Date.now(),
                         clientWaitingSince: Date.now()
                     });
+                    if (!global.lastGroupSupportAlertByUser) {
+                        global.lastGroupSupportAlertByUser = new Map();
+                    }
+                    const alertUserKey = String(realPhone || prevSt.realPhone || userId || '').replace(/@.*$/, '').replace(/\D/g, '') || String(userId);
+                    const lastMemAlertAt = global.lastGroupSupportAlertByUser.get(alertUserKey) || 0;
                     const alreadyNotifiedRecently = (
-                        (prevSt.lastGroupSupportAlertAt && (Date.now() - prevSt.lastGroupSupportAlertAt) < 15 * 60 * 1000) ||
+                        (lastMemAlertAt && (Date.now() - lastMemAlertAt) < 30 * 60 * 1000) ||
+                        (prevSt.lastGroupSupportAlertAt && (Date.now() - prevSt.lastGroupSupportAlertAt) < 30 * 60 * 1000) ||
                         (prevSt.state === 'waiting_human' && prevSt.waitingTimestamp && (Date.now() - prevSt.waitingTimestamp) < 15 * 60 * 1000)
                     );
                     if (!alreadyNotifiedRecently) {
+                        global.lastGroupSupportAlertByUser.set(alertUserKey, Date.now());
                         try {
                             const groupChat = await client.getChatById(GROUP_ID);
                             if (groupChat) {
