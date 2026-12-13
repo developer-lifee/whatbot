@@ -125,10 +125,16 @@ async function dispatchClaudeIncidentToNeonCli({
       const systemInstruction =
         'Eres el ingeniero senior autónomo de Sheerit Claude Workspace corriendo vía Antigravity CLI en /root/whatbot. ' +
         'REGLAS ESTRICTAS: ' +
-        '1) NUNCA ejecutes pm2 restart ni pm2 start automáticamente (regla de oro del VPS). ' +
-        '2) Enfócate únicamente en los archivos de Claude Workspace (routes/claudeWorkspaceRoutes.js, routes/claudePcBridgeRoutes.js, routes/claudeBrowserBridgeRoutes.js, claudeWorker.js). ' +
-        '3) Diagnostica la causa raíz con evidencia real del código y logs, aplica la corrección mínima y segura, valida con `node --check` y crea un commit detallado en español en Git (sin push ni restart). ' +
-        '4) Devuelve una respuesta clara en español con: Causa raíz, Archivos modificados, Commit hash (si aplica), y si requiere reiniciar `sheerit-claude`.';
+        '1) Enfócate únicamente en los archivos de Claude Workspace (routes/claudeWorkspaceRoutes.js, routes/claudePcBridgeRoutes.js, routes/claudeBrowserBridgeRoutes.js, claudeWorker.js). ' +
+        '2) Diagnostica la causa raíz con evidencia real del código y logs, aplica la corrección mínima y segura, y valida obligatoriamente con `node --check` en cada archivo modificado ANTES de hacer commit o reiniciar. ' +
+        '3) Si `node --check` pasa y hubo cambios en código: ' +
+        '(a) Haz commit detallado en español en /root/whatbot e intenta `git push origin main` (si falla push no bloquees, continúa). ' +
+        '(b) Reinicia ÚNICAMENTE `pm2 restart sheerit-claude --update-env` (QUEDA PROHIBIDO reiniciar o tocar `whatbot`, `sheerit-api`, `sheerit-saas-worker` o `whatbot-310-baileys`). ' +
+        '(c) Espera 3 segundos y verifica salud con `curl -s http://127.0.0.1:3003/internal/claude/health` (debe responder `"success":true`). ' +
+        '4) ROLLBACK AUTOMÁTICO: Si `node --check` o el health check fallan, revierte de inmediato (`git checkout -- .` si no hay commit, o `git revert --no-edit HEAD` si ya se commiteó), reinicia `pm2 restart sheerit-claude --update-env`, verifica que `health` vuelva a `"success":true` y reporta `ESTADO_FIX: REVERTIDO`. ' +
+        '5) Devuelve una respuesta clara en español con Causa raíz, Archivos modificados, Commit hash (si aplica) y verificación de salud, y termina EXACTAMENTE con estas 2 líneas finales:\n' +
+        'ESTADO_FIX: APLICADO_Y_REINICIADO (o SOLO_DIAGNOSTICO o REVERTIDO)\n' +
+        'MENSAJE_CLIENTE: <mensaje corto y amable de 1-2 líneas en español para avisar al cliente por WhatsApp si quedó resuelto (omite o deja vacío si no se aplicó fix)>';
 
       const prompt = [
         `Cliente de Claude Personal reportando incidente por WhatsApp:`,
@@ -136,7 +142,7 @@ async function dispatchClaudeIncidentToNeonCli({
         `- Teléfono: ${phone}`,
         `- Reporte recibido:\n${String(messageText || '').slice(0, 2500)}`,
         recentHistory ? `- Historial reciente del chat:\n${String(recentHistory).slice(0, 2000)}` : '',
-        `Investiga la causa raíz en el repositorio /root/whatbot, aplica la solución si corresponde en código, valida con node --check y haz commit local en español. Recuerda: NO reinicies PM2.`
+        `Investiga la causa raíz en /root/whatbot. Si el arreglo está en archivos de Claude Workspace, aplica la solución, valida con node --check, haz commit en español (e intenta git push origin main), reinicia ÚNICAMENTE pm2 restart sheerit-claude --update-env y verifica http://127.0.0.1:3003/internal/claude/health (con rollback automático si falla). No reinicies whatbot ni otros procesos. Incluye al final ESTADO_FIX y MENSAJE_CLIENTE.`
       ].filter(Boolean).join('\n\n');
 
       const rawOut = await callAgyCli(prompt, systemInstruction, null, {
@@ -146,10 +152,29 @@ async function dispatchClaudeIncidentToNeonCli({
 
       const summary = parseAgyJsonOrText(rawOut);
       if (summary) {
+        const appliedAndRestarted = /ESTADO_FIX:\s*APLICADO_Y_REINICIADO/i.test(summary);
+        const revertedFix = /ESTADO_FIX:\s*REVERTIDO/i.test(summary);
+        const clientMsgMatch = summary.match(/MENSAJE_CLIENTE:\s*(.+)/i);
+        const autoClientMsg = clientMsgMatch ? clientMsgMatch[1].trim() : '';
+
+        let clientNotified = false;
+        if (appliedAndRestarted && autoClientMsg && !/^ninguno|n\/a|vac[ií]o$/i.test(autoClientMsg) && client && chatId) {
+          const cleanNotice = autoClientMsg.startsWith('🤖') ? autoClientMsg : `🤖 ${autoClientMsg}`;
+          await client.sendMessage(chatId, cleanNotice).then(() => {
+            clientNotified = true;
+          }).catch(() => {});
+        }
+
+        const statusFooter = appliedAndRestarted
+          ? `_Fix aplicado, commit registrado y servicio \`sheerit-claude\` reiniciado/verificado automáticamente.${clientNotified ? ' ✅ Cliente notificado por WhatsApp.' : ''}_`
+          : (revertedFix
+              ? `_⚠️ Falló validación/health y se ejecutó rollback automático para proteger \`sheerit-claude\`._`
+              : `_Solo diagnóstico sin cambios de código en servidor._`);
+
         await notifyGroup(
           `🤖 ✅ *DIAGNÓSTICO CLI NEON COMPLETADO (${claudeUser.display_name})*\n\n` +
           `${summary.slice(0, 3200)}\n\n` +
-          `_Recuerda: no se reinició PM2 automáticamente. Revisa y autoriza reinicio si aplica._`
+          statusFooter
         );
       } else {
         const errInfo = getLastCliErrorDetails();
