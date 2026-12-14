@@ -8375,6 +8375,15 @@ REGLAS:
                         }
 
                         console.log(`[Payment Receipt Universal Bypass] 💳 Comprobante de pago detectado para @${userId} (${check.amount || 'N/A'}). Saltando bloqueo de asesor humano.`);
+                        const receiptContextText = `${combinedBody || ''} ${message.body || ''} ${hist || ''}`.toLowerCase();
+                        const monthsMatch = receiptContextText.match(/\b(\d{1,2})\s*mes(?:es)?\b/i);
+                        if (monthsMatch) {
+                            const parsedM = parseInt(monthsMatch[1], 10);
+                            if (parsedM >= 2 && parsedM <= 12) curState.durationMonths = parsedM;
+                        }
+                        const hasThirdPartyIndicators = /(?:correo\s*:|contrase[nñ]a\s*:|perfil\s*:|\bes\s+de\s+[a-záéíóúñ]+|\bpara\s+otra\s+persona\b)/i.test(receiptContextText);
+                        if (hasThirdPartyIndicators) curState.thirdPartyAccount = true;
+                        if (check.inferredPlatform) curState.explicitPlatformFromText = check.inferredPlatform;
                         if (!curState.items || curState.items.length === 0 || !curState.isRenewal) {
                             try {
                                 const { getAccountsByPhone } = require('./apiService');
@@ -8458,12 +8467,22 @@ REGLAS:
                                     const itemName = matchedPlat
                                         ? (matchedPlan && matchedPlan.name && !String(matchedPlat.name).toLowerCase().includes(String(matchedPlan.name).toLowerCase()) ? `${matchedPlat.name} - ${matchedPlan.name}` : matchedPlat.name)
                                         : check.inferredPlatform;
+                                    const durationMult = (Number(curState.durationMonths) > 1) ? Number(curState.durationMonths) : 1;
                                     curState.isRenewal = false;
                                     curState.fromOcrReconstruction = true;
+                                    curState.explicitPlatformFromText = check.inferredPlatform;
                                     curState.items = [{ name: itemName, platform: matchedPlat || { name: check.inferredPlatform }, chosenPlan: matchedPlan || undefined, price: inferredPrice, quantity: 1 }];
-                                    curState.total = inferredPrice > 0 ? inferredPrice : (curState.total || 0);
+                                    curState.total = inferredPrice > 0 ? (inferredPrice * durationMult) : (curState.total || 0);
                                     curState.realPhone = curState.realPhone || realPhone || String(lookupPhone).replace(/\D/g, '');
-                                    console.log(`[Payment Receipt Universal Bypass] 🛒 Contexto de compra nueva reconstruido desde OCR para @${userId}: ${itemName} (Total esperado: ${curState.total})`);
+                                    console.log(`[Payment Receipt Universal Bypass] 🛒 Contexto de compra nueva reconstruido desde OCR para @${userId}: ${itemName} (${durationMult} mes(es), Total esperado: ${curState.total})`);
+                                    if (curState.thirdPartyAccount) {
+                                        console.log(`[Payment Receipt Universal Bypass] 👤 Pago de cuenta de tercero o credenciales explícitas detectadas para @${userId} (${itemName}). Escalando a revisión manual para evitar renovación cruzada.`);
+                                        const holdThirdParty = { ...curState, state: 'waiting_human', waiting_human_mode: 'advisor', lastPaymentReceiptAt: Date.now() };
+                                        userStates.set(userId, holdThirdParty);
+                                        if (cleanPhoneJid) userStates.set(cleanPhoneJid, holdThirdParty);
+                                        await message.reply(`🤖 ¡Recibimos tu comprobante para *${itemName}* (${durationMult} mes(es))! Como corresponde a una cuenta con datos específicos o de otra persona, un asesor lo aplicará manualmente en un momento. 🙌`).catch(() => {});
+                                        return;
+                                    }
                                 }
                             } catch (accErr) {
                                 console.warn('[Payment Receipt Universal Bypass] Error reconstruyendo renovación desde Excel:', accErr.message);

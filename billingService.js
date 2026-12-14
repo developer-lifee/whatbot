@@ -1106,6 +1106,32 @@ async function adjustDurationToMatchAmount(stateData, paidAmount, userId) {
                     stateData.leftoverAmount = 0;
                     return;
                 }
+            } else if (stateData.fromOcrReconstruction && !stateData.isRenewal && currentTotal > 0) {
+                for (let m = 2; m <= 12; m++) {
+                    if (Math.abs((currentTotal * m) - paidAmount) <= 1500) {
+                        let hasMatchingActiveForOcr = false;
+                        try {
+                            const phoneCheck = await resolveRealPhoneFromJid(userId);
+                            const accsCheck = await getAccountsByPhone(phoneCheck);
+                            if (Array.isArray(accsCheck) && accsCheck.length > 0) {
+                                const itemNames = stateData.items.map(i => String(i.Streaming || (i.platform && i.platform.name) || i.name || '').toLowerCase());
+                                hasMatchingActiveForOcr = accsCheck.some(acc => {
+                                    const st = String(acc.Streaming || '').toLowerCase().trim();
+                                    const base = st.split(/[\s+(]/)[0].replace(/[^a-z0-9]/g, '');
+                                    return base.length >= 3 && itemNames.some(n => n.includes(base) || st.includes(n));
+                                });
+                            }
+                        } catch (_) { }
+                        if (!hasMatchingActiveForOcr) {
+                            stateData.durationMonths = m;
+                            stateData.total = paidAmount;
+                            stateData.leftoverAmount = 0;
+                            console.log(`[Duration Adjuster] 🎯 Compra reconstruida por OCR ajustada a ${m} meses por monto pagado ${paidAmount} (base ${currentTotal}): ${stateData.items.map(i => i.Streaming || i.name).join(', ')}.`);
+                            return;
+                        }
+                        break;
+                    }
+                }
             }
 
             // Si es una COMPRA NUEVA (1 ítem) y el monto pagado coincide con otro plan válido de la misma plataforma (ej: $5.000 para Microsoft Compartida, $150.000 para Platzi Trimestral)
@@ -1231,6 +1257,18 @@ async function adjustDurationToMatchAmount(stateData, paidAmount, userId) {
             const candidateMax = Math.max(catP || 0, (!isNaN(rawIng) && rawIng >= 4000) ? rawIng : 0);
             if (candidateMax > maxSingleUnitPrice) maxSingleUnitPrice = candidateMax;
         });
+
+        const explicitPlat = String(stateData.explicitPlatformFromText || (stateData.fromOcrReconstruction && stateData.items && stateData.items[0] && (stateData.items[0].name || (stateData.items[0].platform && stateData.items[0].platform.name))) || '').toLowerCase().trim();
+        const explicitBase = explicitPlat.split(/[\s+(]/)[0].replace(/[^a-z0-9]/g, '');
+        const hasExplicitPlatInAccounts = !explicitBase || explicitBase.length < 3 || userAccounts.some(acc => {
+            const st = String(acc.Streaming || '').toLowerCase().trim();
+            const stBase = st.split(/[\s+(]/)[0].replace(/[^a-z0-9]/g, '');
+            return st.includes(explicitBase) || (stBase.length >= 3 && explicitBase.includes(stBase));
+        });
+        if (!hasExplicitPlatInAccounts) {
+            console.log(`[Duration Adjuster] 🛡️ Bloqueada renovación masiva de cuentas activas para @${userId}: el cliente/OCR especificó "${explicitPlat}", que no coincide con sus cuentas activas.`);
+            return;
+        }
 
         if (userAccounts.length > 1) {
             let totalAllBase = 0;
