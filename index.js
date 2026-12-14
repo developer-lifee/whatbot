@@ -5536,7 +5536,7 @@ server.listen(port, listenHost, () => {
         } catch (err) {
             console.error('⚠️ Heartbeat: Error de salud detectado:', err.message);
             const isWarmingUp = (Date.now() - botProcessStartTime) < (10 * 60 * 1000);
-            if (!isWarmingUp && (isCriticalBrowserError(err) || err.message.toLowerCase().includes("detached") || err.message.toLowerCase().includes("unresponsive") || err.message.toLowerCase().includes("protocol error"))) {
+            if (!isWarmingUp && (isCriticalBrowserError(err) || err.message.toLowerCase().includes("detached") || err.message.toLowerCase().includes("unresponsive") || err.message.toLowerCase().includes("protocol error") || err.message.toLowerCase().includes("timeout"))) {
                 criticalErrorCount++;
                 console.warn(`⚠️ [ANTI-ZOMBIE] Fallo crítico detectado en heartbeat (${criticalErrorCount}/3): ${err.message}`);
                 if (criticalErrorCount >= 3) {
