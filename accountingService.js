@@ -1111,7 +1111,8 @@ async function calculateDailyAccounting() {
     'APPLE TV',
     'MICROSOFT COMPARTIDA',
     'GEMINI COMPARTIDA',
-    'PLATZI COMPARTIDA'
+    'PLATZI COMPARTIDA',
+    'CLAUDE PERSONAL'
   ]);
 
   // Calcular egresos unitarios y egresos totales de inventario según perfiles activos y cuentas matriz reales
@@ -1284,24 +1285,25 @@ async function calculateDailyAccounting() {
     const cwIncome = Number(cwUserStats?.total_income || 0);
     const apiCostUsd = Number(cwUsageStats?.total_usd || 0);
     const apiCallsCount = Number(cwUsageStats?.calls || 0);
-    const apiCostCop = Math.round(apiCostUsd * fxInfo.effective_rate);
 
-    if (cwCount > 0 || cwIncome > 0 || apiCostCop > 0) {
+    // Los tokens consumidos en /claude salen de las suscripciones existentes de Claude Max y Claude Ultra;
+    // por ello el egreso adicional es $0 (costo implícito), conservando api_cost_usd solo como telemetría informativa.
+    if (cwCount > 0 || cwIncome > 0 || apiCallsCount > 0) {
       dailyAccounting['CLAUDE PERSONAL'] = {
         platform: 'CLAUDE PERSONAL',
         ingreso_total: cwIncome / 30,
-        egreso_total: apiCostCop / 30,
+        egreso_total: 0,
         ganancia_porcentaje: 0,
         egreso_porcentaje: 0,
         utilidad_total: 0,
         indicador_gan: 0,
         active_profiles: cwCount,
         monthly_client_income: cwIncome,
-        is_implicit_cost: false,
+        is_implicit_cost: true,
         is_api_workspace: true,
         accounts_needed: 0,
-        monthly_inventory_cost: apiCostCop,
-        unit_daily_cost: apiCostCop / 30,
+        monthly_inventory_cost: 0,
+        unit_daily_cost: 0,
         api_cost_usd: Number(apiCostUsd.toFixed(4)),
         api_calls_count: apiCallsCount
       };
