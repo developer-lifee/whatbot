@@ -2190,6 +2190,16 @@ const routeContext = {
     getGlobalBotSleep: () => getGlobalBotSleepState(true),
     setGlobalBotSleep: (val) => setGlobalBotSleepState(val, 'admin_panel'),
     getCurrentWhatsappStatus: () => (typeof currentWhatsappStatus !== 'undefined' ? currentWhatsappStatus : 'INITIALIZING'),
+    getLiveWhatsappStatus: async () => {
+        const localStatus = typeof currentWhatsappStatus !== 'undefined' ? currentWhatsappStatus : 'INITIALIZING';
+        if (!IS_API_ONLY) return localStatus;
+        try {
+            const bridgeHealth = await callWorkerBridge('/internal/wa/health', null, 2500);
+            return bridgeHealth.state || bridgeHealth.status || 'DISCONNECTED';
+        } catch {
+            return 'DISCONNECTED';
+        }
+    },
     processAccountVerificationCode: (...args) => processAccountVerificationCode(...args),
     ensureWebSalesRenewalColumns: (dbPool) => ensureWebSalesRenewalColumns(dbPool || require('./database').pool),
     userStates,

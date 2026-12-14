@@ -429,10 +429,26 @@ app.post('/api/client/request-otp', express.json(), async (req, res) => {
             clientOtps.set('57000', { code: otpCode, expiresAt });
         }
 
-        if (ctx.getClient() && ctx.getCurrentWhatsappStatus() === 'CONNECTED') {
+        const waClient = ctx.getClient();
+        let waStatus = typeof ctx.getCurrentWhatsappStatus === 'function' ? ctx.getCurrentWhatsappStatus() : 'DISCONNECTED';
+        if (waClient && (waClient.isRemoteProxy || waStatus !== 'CONNECTED')) {
+            if (typeof ctx.getLiveWhatsappStatus === 'function') {
+                waStatus = await ctx.getLiveWhatsappStatus();
+            } else if (typeof waClient.getState === 'function') {
+                try {
+                    const liveState = await Promise.race([
+                        waClient.getState(),
+                        new Promise((_, reject) => setTimeout(() => reject(new Error('getState timeout')), 3500))
+                    ]);
+                    if (liveState) waStatus = liveState;
+                } catch {}
+            }
+        }
+
+        if (waClient && waStatus === 'CONNECTED') {
             const demoTag = isDemo ? " (DEMO TESTING)" : "";
             const msg = `🔑 *CÓDIGO DE ACCESO (SHEERIT${demoTag})* 🔑\n\nHola *${clientName}*,\n\nTu código OTP para iniciar sesión en nuestro portal de clientes es:\n\n🔢 *${otpCode}*\n\n_Este código es confidencial y vencerá en 5 minutos._ 🤖`;
-            await ctx.getClient().sendMessage(recipientJid, msg);
+            await waClient.sendMessage(recipientJid, msg);
             console.log(`[OTP] Enviado código ${otpCode} a @${recipientJid} (Usuario: ${cleanPhone})`);
             return res.json({ success: true, message: isDemo ? 'Código OTP enviado con éxito a tu WhatsApp (+57 313 3890800)' : 'Código OTP enviado con éxito a tu WhatsApp' });
         } else {
