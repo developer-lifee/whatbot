@@ -750,6 +750,9 @@ function normalizePlatformKey(raw) {
   if (clean.includes('AMAZON') || clean.includes('PRIME')) return 'AMAZON';
   if (clean.includes('DISNEY')) return 'DISNEY';
   if (clean.includes('CLAUDE')) {
+    if (clean.includes('PERSONAL') || clean.includes('WORKSPACE')) {
+      return 'CLAUDE PERSONAL';
+    }
     if (clean.includes('ULTRA') || clean.includes('X5') || clean.includes('5X') || clean.includes('SCALE') || clean.includes('100X')) {
       return 'CLAUDE ULTRA';
     }
@@ -773,7 +776,7 @@ function normalizePlatformKey(raw) {
     if (clean.includes('OWNER') || clean.includes('DUEÑO') || clean.includes('FAMILIAR')) return 'SPOTIFY OWNER';
     return 'SPOTIFY';
   }
-  if (clean.includes('YOUTUBE')) {
+  if (clean.includes('YOUTUBE') || clean.includes('YOU TUBE')) {
     if (clean.includes('OWNER') || clean.includes('FAMILIAR')) return 'YOUTUBE OWNER';
     return 'YOUTUBE';
   }
@@ -1146,7 +1149,7 @@ async function calculateDailyAccounting() {
       
       item.accounts_needed = accountsNeeded;
       item.monthly_inventory_cost = duration > 0 ? (accountsNeeded * costInfo.total_cost * (30 / duration)) : (accountsNeeded * costInfo.total_cost);
-      item.egreso_total = duration > 0 ? (item.monthly_inventory_cost / duration) : 0;
+      item.egreso_total = item.monthly_inventory_cost / 30;
       item.unit_daily_cost = accountsNeeded > 0 && duration > 0 ? ((costInfo.total_cost / slots / duration) * slots) : 0;
     }
   });
@@ -1168,14 +1171,14 @@ async function calculateDailyAccounting() {
     const underpayingClients = isAiPlat ? inv.clients.filter(cl => cl.paid_amount < (expectedPricePerSlot - 6000)) : [];
 
     const usdPrice = USD_PRICED_PLATFORMS[inv.platform] || 0;
-    let usdTier = 'COP Matriz';
+    let usdTier = (costInfo.duration_days || 30) >= 180 ? 'COP Anual' : 'COP Matriz';
     if (usdPrice > 0) usdTier = `$${usdPrice} USD`;
-    else if (costInfo.total_cost >= 700000) usdTier = '$200 USD';
-    else if (costInfo.total_cost >= 350000) usdTier = '$100 USD';
+    else if (isAiPlat && costInfo.total_cost >= 700000) usdTier = '$200 USD';
+    else if (isAiPlat && costInfo.total_cost >= 350000) usdTier = '$100 USD';
     else if (isAiPlat) usdTier = '$20 USD';
 
     // Marcar como Red Flag si la cuenta da pérdida (netBalance < 0), cuesta >= $100 USD, o tiene clientes alojados de un tier inferior
-    if (netBalance < 0 || usdPrice >= 100 || costInfo.total_cost >= 350000 || underpayingClients.length > 0) {
+    if (netBalance < 0 || usdPrice >= 100 || (isAiPlat && costInfo.total_cost >= 350000) || underpayingClients.length > 0) {
       let alertReason = '';
       if (underpayingClients.length > 0 && netBalance < 0) {
         alertReason = `Cuenta ${usdTier} ($${monthlyAccountCost.toLocaleString('es-CO')} COP/mes) con ${inv.occupied_slots}/${inv.total_slots} cupos ocupados: recaudo de $${realMonthlyIncome.toLocaleString('es-CO')} (incluye ${underpayingClients.length} cupo(s) por debajo de $${expectedPricePerSlot.toLocaleString('es-CO')}) no cubre el costo mensual.`;
@@ -1254,6 +1257,85 @@ async function calculateDailyAccounting() {
     }
   });
 
+  // 3.5 Integrar Claude Personal (/claude workspace: usuarios pagos + consumo real API Anthropic del mes en curso)
+  const currentMonthStr = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Bogota' }).format(new Date()).slice(0, 7);
+  try {
+    const [[cwUserStats]] = await pool.query(
+      `SELECT COUNT(*) AS cnt, COALESCE(SUM(monthly_price), 0) AS total_income
+       FROM claude_workspace_users
+       WHERE status = 'active'
+         AND LOWER(COALESCE(plan_name, '')) NOT LIKE '%interno%'
+         AND LOWER(COALESCE(username, '')) NOT LIKE '%.demo'
+         AND (
+           expires_at IS NULL
+           OR expires_at >= NOW()
+           OR DATE_FORMAT(created_at, '%Y-%m') = ?
+         )`,
+      [currentMonthStr]
+    );
+    const [[cwUsageStats]] = await pool.query(
+      `SELECT COUNT(*) AS calls, COALESCE(SUM(cost_usd), 0) AS total_usd
+       FROM claude_workspace_usage_logs
+       WHERE created_at >= ?`,
+      [`${currentMonthStr}-01 00:00:00`]
+    );
+
+    const cwCount = Number(cwUserStats?.cnt || 0);
+    const cwIncome = Number(cwUserStats?.total_income || 0);
+    const apiCostUsd = Number(cwUsageStats?.total_usd || 0);
+    const apiCallsCount = Number(cwUsageStats?.calls || 0);
+    const apiCostCop = Math.round(apiCostUsd * fxInfo.effective_rate);
+
+    if (cwCount > 0 || cwIncome > 0 || apiCostCop > 0) {
+      dailyAccounting['CLAUDE PERSONAL'] = {
+        platform: 'CLAUDE PERSONAL',
+        ingreso_total: cwIncome / 30,
+        egreso_total: apiCostCop / 30,
+        ganancia_porcentaje: 0,
+        egreso_porcentaje: 0,
+        utilidad_total: 0,
+        indicador_gan: 0,
+        active_profiles: cwCount,
+        monthly_client_income: cwIncome,
+        is_implicit_cost: false,
+        is_api_workspace: true,
+        accounts_needed: 0,
+        monthly_inventory_cost: apiCostCop,
+        unit_daily_cost: apiCostCop / 30,
+        api_cost_usd: Number(apiCostUsd.toFixed(4)),
+        api_calls_count: apiCallsCount
+      };
+    }
+  } catch (errCw) {
+    console.warn('[Accounting Service] Advertencia integrando Claude Personal:', errCw.message);
+  }
+
+  // 3.6 Reembolsos reales netos del mes en curso (refunds_log) agrupados por plataforma
+  let monthlyRefunds = 0;
+  let monthlyRefundsCount = 0;
+  const refundsByPlatform = {};
+  try {
+    await ensureRefundsTable();
+    const [refRows] = await pool.query(
+      'SELECT platform, COUNT(*) as cnt, COALESCE(SUM(net_refund_amount), 0) as total FROM refunds_log WHERE DATE_FORMAT(refund_date, "%Y-%m") = ? GROUP BY platform',
+      [currentMonthStr]
+    );
+    (refRows || []).forEach(refRow => {
+      const refAmount = Number(refRow?.total || 0);
+      const refCnt = Number(refRow?.cnt || 0);
+      const normPlat = normalizePlatformKey(refRow?.platform || 'OTROS');
+      monthlyRefunds += refAmount;
+      monthlyRefundsCount += refCnt;
+      if (!refundsByPlatform[normPlat]) {
+        refundsByPlatform[normPlat] = { total: 0, count: 0 };
+      }
+      refundsByPlatform[normPlat].total += refAmount;
+      refundsByPlatform[normPlat].count += refCnt;
+    });
+  } catch (errRef) {
+    console.error('[Accounting Service] Error al consultar reembolsos del mes:', errRef.message);
+  }
+
   // 4. Calcular Totales, Ganancia %, Egreso % y Utilidades
   const rows = Object.values(dailyAccounting);
   let globalIngresoTotal = 0;
@@ -1265,6 +1347,13 @@ async function calculateDailyAccounting() {
     r.monthly_income = r.monthly_client_income !== undefined ? r.monthly_client_income : (r.is_cash_flow_only ? r.ingreso_total : (r.ingreso_total * 30));
     r.monthly_expense = r.monthly_inventory_cost !== undefined ? r.monthly_inventory_cost : (r.is_cash_flow_only ? r.egreso_total : (r.egreso_total * 30));
 
+    const platKeyNorm = normalizePlatformKey(r.platform);
+    const platRefund = refundsByPlatform[platKeyNorm] || { total: 0, count: 0 };
+    r.monthly_refunds = platRefund.total;
+    r.monthly_refunds_count = platRefund.count;
+    r.monthly_profit_gross = r.monthly_income - r.monthly_expense;
+    r.monthly_profit = r.monthly_income - r.monthly_expense - r.monthly_refunds;
+
     globalIngresoTotal += r.ingreso_total;
     globalEgresoTotal += r.egreso_total;
     globalMonthlyIncome += r.monthly_income;
@@ -1272,7 +1361,7 @@ async function calculateDailyAccounting() {
   });
 
   rows.forEach(r => {
-    r.utilidad_total = r.ingreso_total - r.egreso_total;
+    r.utilidad_total = r.ingreso_total - r.egreso_total - ((r.monthly_refunds || 0) / 30);
     
     // % de Ganancia sobre el ingreso global
     r.ganancia_porcentaje = globalIngresoTotal > 0 ? (r.ingreso_total / globalIngresoTotal) * 100 : 0;
@@ -1280,12 +1369,13 @@ async function calculateDailyAccounting() {
     // % de Egreso sobre el egreso global
     r.egreso_porcentaje = globalEgresoTotal > 0 ? (r.egreso_total / globalEgresoTotal) * 100 : 0;
     
-    // Indicador Ganancia (Margen de utilidad sobre el costo de la propia plataforma mensual)
+    // Indicador Ganancia (Margen de utilidad neta sobre el costo de la propia plataforma mensual)
+    const netMonthly = r.monthly_profit !== undefined ? r.monthly_profit : (r.monthly_income - r.monthly_expense);
     if (r.monthly_expense > 0) {
-      r.indicador_gan = ((r.monthly_income - r.monthly_expense) / r.monthly_expense) * 100;
+      r.indicador_gan = (netMonthly / r.monthly_expense) * 100;
     } else if (r.monthly_income > 0) {
-      // Plataforma con costo implícito en cuenta matriz (Spotify/YouTube familiar, etc.): 100% de margen limpio
-      r.indicador_gan = 100;
+      // Plataforma con costo implícito en cuenta matriz (Spotify/YouTube familiar, etc.): 100% de margen limpio (descontando reembolsos si existen)
+      r.indicador_gan = ((r.monthly_income - (r.monthly_refunds || 0)) / r.monthly_income) * 100;
     } else {
       r.indicador_gan = 0;
     }
@@ -1301,22 +1391,6 @@ async function calculateDailyAccounting() {
     salariesProjection = await getEstimatedSalariesProjection();
   } catch (errSal) {
     console.error('[Accounting Service] Error al obtener proyección salarios:', errSal.message);
-  }
-
-  // Reembolsos reales netos del mes en curso (refunds_log)
-  const currentMonthStr = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Bogota' }).format(new Date()).slice(0, 7);
-  let monthlyRefunds = 0;
-  let monthlyRefundsCount = 0;
-  try {
-    await ensureRefundsTable();
-    const [[refRow]] = await pool.query(
-      'SELECT COUNT(*) as cnt, COALESCE(SUM(net_refund_amount), 0) as total FROM refunds_log WHERE DATE_FORMAT(refund_date, "%Y-%m") = ?',
-      [currentMonthStr]
-    );
-    monthlyRefunds = Number(refRow?.total || 0);
-    monthlyRefundsCount = Number(refRow?.cnt || 0);
-  } catch (errRef) {
-    console.error('[Accounting Service] Error al consultar reembolsos del mes:', errRef.message);
   }
 
   const projectedSalariesAmount = salariesProjection ? salariesProjection.projected_monthly : 2600000;
@@ -1353,7 +1427,8 @@ async function calculateDailyAccounting() {
     'MICROSOFT': 'MICROSOFT (Normal + Compartida)',
     'MICROSOFT COMPARTIDA': 'MICROSOFT (Normal + Compartida)',
     'GEMINI': 'GEMINI (Normal + Compartida)',
-    'GEMINI COMPARTIDA': 'GEMINI (Normal + Compartida)'
+    'GEMINI COMPARTIDA': 'GEMINI (Normal + Compartida)',
+    'CLAUDE PERSONAL': 'CLAUDE PERSONAL (Web / API)'
   };
 
   const familiesMap = {};
@@ -1367,9 +1442,14 @@ async function calculateDailyAccounting() {
         accounts_needed: 0,
         monthly_income: 0,
         monthly_expense: 0,
+        monthly_refunds: 0,
+        monthly_refunds_count: 0,
         ingreso_total: 0,
         egreso_total: 0,
         utilidad_total: 0,
+        is_api_workspace: false,
+        api_cost_usd: 0,
+        api_calls_count: 0,
         children: []
       };
     }
@@ -1379,21 +1459,28 @@ async function calculateDailyAccounting() {
     f.accounts_needed += Number(r.accounts_needed || 0);
     f.monthly_income += Number(r.monthly_income || 0);
     f.monthly_expense += Number(r.monthly_expense || 0);
+    f.monthly_refunds += Number(r.monthly_refunds || 0);
+    f.monthly_refunds_count += Number(r.monthly_refunds_count || 0);
     f.ingreso_total += Number(r.ingreso_total || 0);
     f.egreso_total += Number(r.egreso_total || 0);
     f.utilidad_total += Number(r.utilidad_total || 0);
+    if (r.is_api_workspace) f.is_api_workspace = true;
+    f.api_cost_usd += Number(r.api_cost_usd || 0);
+    f.api_calls_count += Number(r.api_calls_count || 0);
     f.children.push(r);
   });
 
   const families = Object.values(familiesMap)
     .map(f => {
-      const monthly_profit = f.monthly_income - f.monthly_expense;
+      const monthly_profit_gross = f.monthly_income - f.monthly_expense;
+      const monthly_profit = f.monthly_income - f.monthly_expense - f.monthly_refunds;
       const margin_pct = f.monthly_income > 0 ? (monthly_profit / f.monthly_income) * 100 : 0;
       const indicador_gan = f.monthly_expense > 0
         ? (monthly_profit / f.monthly_expense) * 100
-        : (f.monthly_income > 0 ? 100 : 0);
+        : (f.monthly_income > 0 ? ((f.monthly_income - f.monthly_refunds) / f.monthly_income) * 100 : 0);
       return {
         ...f,
+        monthly_profit_gross,
         monthly_profit,
         margin_pct,
         indicador_gan
@@ -1414,6 +1501,8 @@ async function calculateDailyAccounting() {
       mensual_ingreso: globalMonthlyIncome,
       mensual_egreso: globalMonthlyCost,
       mensual_utilidad: globalMonthlyProfit,
+      mensual_utilidad_neta_cartera: globalMonthlyProfit - monthlyRefunds,
+      diario_utilidad_neta_cartera: (globalMonthlyProfit - monthlyRefunds) / 30,
       fixed_infra_monthly: fixedInfraMonthly,
       fixed_infra_breakdown: fixedInfraBreakdown,
       fixed_infra_items: fixedInfraItems,
