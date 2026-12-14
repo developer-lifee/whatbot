@@ -1,16 +1,131 @@
+const fs = require('fs');
+const path = require('path');
 const schedule = require('node-schedule');
 const { handleAutoCobros } = require('./billingService');
 const { getUpcomingExpirationsReport, notifyProviderExpiringAccounts } = require('./adminService');
 const { shortenUrl } = require('./urlShortenerService');
 
+const AUTO_COBROS_LAST_RUN_CONFIG_KEY = 'auto_cobros_last_run_date';
+const BILLING_SENT_TODAY_FILE = path.join(__dirname, 'billing_sent_today.json');
+const CATCHUP_CUTOFF_MINUTES = 18 * 60; // 6:00 PM Bogotá: evita cobros automáticos nocturnos
+const CATCHUP_DELAY_MS = 20 * 1000; // Espera 20s tras ready para estabilizar sincronización inicial
+
 let automationInitialized = false;
 let cobrosJob = null;
+let cobrosCatchupTimer = null;
 let lastCobrosExecutionDate = null;
 let isBotSleepingFn = () => false;
 
+function formatBogotaDateStr(nowBogota) {
+    const year = nowBogota.getFullYear();
+    const month = String(nowBogota.getMonth() + 1).padStart(2, '0');
+    const day = String(nowBogota.getDate()).padStart(2, '0');
+    return `${year}-${month}-${day}`;
+}
+
+async function hasCobrosAlreadyRunToday(todayStr) {
+    if (lastCobrosExecutionDate === todayStr) {
+        return { alreadyRun: true, source: 'memory' };
+    }
+
+    try {
+        const { pool } = require('./database');
+        const [rows] = await pool.query(
+            'SELECT cfg_value FROM system_configs WHERE cfg_key = ? LIMIT 1',
+            [AUTO_COBROS_LAST_RUN_CONFIG_KEY]
+        );
+        if (rows && rows.length > 0 && String(rows[0].cfg_value || '').trim() === todayStr) {
+            lastCobrosExecutionDate = todayStr;
+            return { alreadyRun: true, source: 'db:system_configs' };
+        }
+    } catch (err) {
+        console.warn('[AUTOMATION] Advertencia consultando system_configs para cobros:', err.message);
+    }
+
+    try {
+        if (fs.existsSync(BILLING_SENT_TODAY_FILE)) {
+            const parsed = JSON.parse(fs.readFileSync(BILLING_SENT_TODAY_FILE, 'utf8'));
+            if (parsed && parsed.date === todayStr && Array.isArray(parsed.phones) && parsed.phones.length > 0) {
+                lastCobrosExecutionDate = todayStr;
+                return { alreadyRun: true, source: 'file:billing_sent_today.json' };
+            }
+        }
+    } catch (err) {
+        console.warn('[AUTOMATION] Advertencia leyendo billing_sent_today.json:', err.message);
+    }
+
+    return { alreadyRun: false, source: null };
+}
+
+async function markCobrosExecutedToday(todayStr) {
+    lastCobrosExecutionDate = todayStr;
+    try {
+        const { pool } = require('./database');
+        await pool.query(
+            'INSERT INTO system_configs (cfg_key, cfg_value) VALUES (?, ?) ON DUPLICATE KEY UPDATE cfg_value = VALUES(cfg_value)',
+            [AUTO_COBROS_LAST_RUN_CONFIG_KEY, todayStr]
+        );
+    } catch (err) {
+        console.warn('[AUTOMATION] Advertencia guardando fecha de cobros en system_configs:', err.message);
+    }
+}
+
+async function executeDailyCobros({ client, userStates, pendingConfirmations, groupId, isBotSleeping, cobrosInfo, reason = 'cron' }) {
+    const { getNowInBogota } = require('./supportScheduleService');
+    const todayStr = formatBogotaDateStr(getNowInBogota());
+
+    if (typeof isBotSleeping === 'function' && isBotSleeping()) {
+        console.log(`⏸️ [AUTOMATION] Bot en modo dormido (en pausa). Se omiten los cobros automáticos (${reason}) de hoy (${todayStr}).`);
+        try {
+            const chat = await client.getChatById(groupId);
+            if (chat) {
+                await chat.sendMessage('😴 *COBROS AUTOMÁTICOS OMITIDOS*\n\nEl bot se encuentra en estado *EN PAUSA (DORMIDO)*, por lo que no se enviaron los cobros automáticos programados para hoy.');
+            }
+        } catch (e) {
+            console.error('Error notificando omisión de cobros al grupo admin:', e.message);
+        }
+        return;
+    }
+
+    const runCheck = await hasCobrosAlreadyRunToday(todayStr);
+    if (runCheck.alreadyRun) {
+        console.log(`[AUTOMATION] Los cobros de hoy (${todayStr}) ya fueron ejecutados previamente (${runCheck.source}).`);
+        return;
+    }
+
+    await markCobrosExecutedToday(todayStr);
+
+    const triggerLabel = reason === 'catch-up'
+        ? `CATCH-UP tras reinicio (hora programada ${cobrosInfo.timeStr})`
+        : `${cobrosInfo.timeStr} (45 min después de entrada ${cobrosInfo.openingTimeStr})`;
+    console.log(`🚀 [${triggerLabel}] Iniciando proceso automático de cobros...`);
+
+    try {
+        const fakeMessage = {
+            from: groupId,
+            body: '@bot cobros automáticos',
+            isScheduledCron: true,
+            _client: client,
+            reply: async (text) => {
+                try {
+                    const chat = await client.getChatById(groupId);
+                    if (chat) await chat.sendMessage(text);
+                } catch (e) {
+                    console.error('Error enviando reporte de cobros al grupo:', e.message);
+                }
+            }
+        };
+
+        await handleAutoCobros(fakeMessage, groupId, userStates, pendingConfirmations, client);
+    } catch (err) {
+        console.error(`❌ Error en tarea automática de cobros (${triggerLabel}):`, err);
+    }
+}
+
 /**
  * Programa dinámicamente la tarea de cobros para el día actual:
- * siempre exactamente 45 minutos después de la hora de entrada del soporte.
+ * siempre exactamente 45 minutos después de la hora de entrada del soporte,
+ * y dispara recuperación automática (catch-up) si el bot arranca después de esa hora sin haberlos ejecutado hoy.
  */
 async function scheduleDailyCobros(client, userStates, pendingConfirmations, groupId, isBotSleeping = isBotSleepingFn) {
     try {
@@ -23,52 +138,52 @@ async function scheduleDailyCobros(client, userStates, pendingConfirmations, gro
             cobrosJob.cancel();
             cobrosJob = null;
         }
+        if (cobrosCatchupTimer) {
+            clearTimeout(cobrosCatchupTimer);
+            cobrosCatchupTimer = null;
+        }
 
         // Programar cron para el minuto y hora calculados
         cobrosJob = schedule.scheduleJob(`${cobrosInfo.minute} ${cobrosInfo.hour} * * *`, async () => {
-            const todayStr = getNowInBogota().toISOString().split('T')[0];
-
-            if (typeof isBotSleeping === 'function' && isBotSleeping()) {
-                console.log(`⏸️ [AUTOMATION] Bot en modo dormido (en pausa). Se omiten los cobros automáticos de hoy (${todayStr}).`);
-                try {
-                    const chat = await client.getChatById(groupId);
-                    if (chat) {
-                        await chat.sendMessage('😴 *COBROS AUTOMÁTICOS OMITIDOS*\n\nEl bot se encuentra en estado *EN PAUSA (DORMIDO)*, por lo que no se enviaron los cobros automáticos programados para hoy.');
-                    }
-                } catch (e) {
-                    console.error('Error notificando omisión de cobros al grupo admin:', e.message);
-                }
-                return;
-            }
-
-            if (lastCobrosExecutionDate === todayStr) {
-                console.log(`[AUTOMATION] Los cobros de hoy (${todayStr}) ya fueron ejecutados previamente.`);
-                return;
-            }
-            lastCobrosExecutionDate = todayStr;
-
-            console.log(`🚀 [${cobrosInfo.timeStr}] Iniciando proceso automático de cobros (45 min después de entrada ${cobrosInfo.openingTimeStr})...`);
-            try {
-                const fakeMessage = {
-                    from: groupId,
-                    body: '@bot cobros automáticos',
-                    isScheduledCron: true,
-                    _client: client,
-                    reply: async (text) => {
-                        try {
-                            const chat = await client.getChatById(groupId);
-                            if (chat) await chat.sendMessage(text);
-                        } catch (e) {
-                            console.error('Error enviando reporte de cobros al grupo:', e.message);
-                        }
-                    }
-                };
-                
-                await handleAutoCobros(fakeMessage, groupId, userStates, pendingConfirmations, client);
-            } catch (err) {
-                console.error(`❌ Error en tarea automática de cobros (${cobrosInfo.timeStr}):`, err);
-            }
+            await executeDailyCobros({
+                client,
+                userStates,
+                pendingConfirmations,
+                groupId,
+                isBotSleeping,
+                cobrosInfo,
+                reason: 'cron'
+            });
         });
+
+        // Verificar si la hora de hoy ya pasó al iniciar y aún no se ejecutan los cobros
+        const nowBogota = getNowInBogota();
+        const todayStr = formatBogotaDateStr(nowBogota);
+        const nowMinutes = nowBogota.getHours() * 60 + nowBogota.getMinutes();
+        const targetMinutes = cobrosInfo.hour * 60 + cobrosInfo.minute;
+
+        if (nowMinutes >= targetMinutes && nowMinutes < CATCHUP_CUTOFF_MINUTES) {
+            const runCheck = await hasCobrosAlreadyRunToday(todayStr);
+            if (runCheck.alreadyRun) {
+                console.log(`✅ [AUTOMATION] Cobros de hoy (${todayStr}) ya registrados (${runCheck.source}). No requiere catch-up.`);
+            } else if (typeof isBotSleeping === 'function' && isBotSleeping()) {
+                console.log(`⏸️ [AUTOMATION] Bot en pausa al iniciar; se omite catch-up de cobros de hoy (${todayStr}).`);
+            } else {
+                console.log(`⏳ [AUTOMATION] Hora de cobros (${cobrosInfo.timeStr}) ya pasó hoy (${todayStr}) sin ejecución previa. Programando catch-up en ${Math.round(CATCHUP_DELAY_MS / 1000)}s...`);
+                cobrosCatchupTimer = setTimeout(async () => {
+                    cobrosCatchupTimer = null;
+                    await executeDailyCobros({
+                        client,
+                        userStates,
+                        pendingConfirmations,
+                        groupId,
+                        isBotSleeping,
+                        cobrosInfo,
+                        reason: 'catch-up'
+                    });
+                }, CATCHUP_DELAY_MS);
+            }
+        }
     } catch (e) {
         console.error('❌ Error programando cobros dinámicos:', e.message);
     }
