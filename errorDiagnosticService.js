@@ -1,6 +1,6 @@
 const fs = require('fs');
 const path = require('path');
-const { execSync } = require('child_process');
+const { execSync, exec } = require('child_process');
 const { getAccountsByPhone, fetchRawData } = require('./apiService');
 const { checkSpreadsheetStock } = require('./availabilityService');
 const { callGemini38Flash, callGemini38FlashHttp, callAgyCli, extractJsonFromAgyOutput, executeFixAndCommit, getLastCliErrorDetails, GEMINI_MODEL } = require('./cliAgentService');
@@ -16,6 +16,39 @@ try {
         fs.mkdirSync(logsDir, { recursive: true });
     }
 } catch (e) {}
+
+function resolvePm2TargetsForCommit(changedFiles = []) {
+    const files = (Array.isArray(changedFiles) ? changedFiles : [])
+        .map(f => String(f || '').replace(/\\/g, '/').trim())
+        .filter(Boolean);
+    if (files.length === 0) return ['sheerit-api', 'whatbot'];
+
+    const isNonRestartAsset = (f) => /\.(md|txt|css|tsx?|html|png|jpe?g|json)$/i.test(f) || /^(sheeritpage|dist|uploads|logs)\//i.test(f);
+    if (files.every(isNonRestartAsset)) return [];
+
+    if (files.every(f => /^(routes\/claude(Workspace|PcBridge|BrowserBridge)Routes\.js|claudeWorker\.js)$/i.test(f))) {
+        return ['sheerit-claude'];
+    }
+    if (files.every(f => /^(services\/saasBotManager\.js|saasWorker\.js|routes\/saasBotRoutes\.js)$/i.test(f))) {
+        return ['sheerit-saas-worker', 'sheerit-api'];
+    }
+    if (files.every(f => /(baileys.*310|whatbot-310)/i.test(f))) {
+        return ['whatbot-310-baileys'];
+    }
+    return ['sheerit-api', 'whatbot'];
+}
+
+function schedulePm2Restart(targets, label = 'Auto-Restart') {
+    const cleanTargets = (Array.isArray(targets) ? targets : []).filter(t => /^[a-z0-9_-]+$/i.test(t));
+    if (cleanTargets.length === 0) return;
+    const cmd = `pm2 restart ${cleanTargets.join(' ')} --update-env`;
+    setTimeout(() => {
+        exec(cmd, (err, stdout) => {
+            if (err) console.error(`[ErrorDiagnostic ${label}] Error ejecutando ${cmd}:`, err.message);
+            else console.log(`[ErrorDiagnostic ${label}] ${cmd} ejecutado:`, String(stdout || '').trim());
+        });
+    }, 2000);
+}
 
 /**
  * Verifica si un chat es un grupo de reporte de errores o administración
@@ -909,6 +942,10 @@ async function handleAdvisorErrorReport(message, client, userStates) {
 
                     const commitHashDisplay = commitResult.commitHash ? `\`${commitResult.commitHash}\`` : 'OK';
                     const pushNotice = commitResult.pushed ? '✅ Subido exitosamente a `origin/main`' : '⚠️ Commit local creado';
+                    const pm2Targets = resolvePm2TargetsForCommit(commitResult.changedFiles || []);
+                    const restartFooter = pm2Targets.length > 0
+                        ? `🔄 *Activando cambios en vivo...* Reiniciando automáticamente \`${pm2Targets.join(', ')}\` en PM2.`
+                        : `✅ *Cambios aplicados sin necesidad de reiniciar PM2.*`;
 
                     const acceptMsg = `✅ *[SOLUCIÓN IMPLEMENTADA, COMMIT Y PUSH COMPLETADOS]* (Ticket: #${approvedTicket.id})\n\n` +
                         `👤 *Aprobado por:* @${senderPhone}\n` +
@@ -920,12 +957,15 @@ async function handleAdvisorErrorReport(message, client, userStates) {
                         `📝 *Detalle del Commit:*\n\`\`\`\n${approvedTicket.commitMessage}\n\`\`\`\n\n` +
                         `⚡ *¡CÓDIGO LISTO EN PRODUCCIÓN!*\n` +
                         `Los cambios ya se encuentran guardados y subidos al repositorio.\n\n` +
-                        `🔄 *Para activar los cambios en caliente ahora:* Escribe *@restart*`;
+                        restartFooter;
 
                     try {
                         await message.reply(acceptMsg);
                     } catch (e) {
                         if (client && client.sendMessage) await client.sendMessage(groupChatId, acceptMsg).catch(() => {});
+                    }
+                    if (pm2Targets.length > 0) {
+                        schedulePm2Restart(pm2Targets, '@commit');
                     }
                     return;
                 } else {
@@ -1020,10 +1060,11 @@ async function handleAdvisorErrorReport(message, client, userStates) {
                     `🆕 *Nuevo Hash de Control:* \`${revResult.newHash}\`\n` +
                     `🚀 *GitHub Remote:* ${pushStr}\n\n` +
                     `⚡ *El código anterior ha sido restaurado.*\n\n` +
-                    `🔄 *Para activar la reversión en caliente ahora:* Escribe *@restart*`;
+                    `🔄 *Activando reversión en vivo...* Reiniciando automáticamente \`sheerit-api, whatbot\` en PM2.`;
                 try { await message.reply(successMsg); } catch (e) {
                     if (client && client.sendMessage) await client.sendMessage(groupChatId, successMsg).catch(() => {});
                 }
+                schedulePm2Restart(['sheerit-api', 'whatbot'], '@revert');
                 return;
             } else {
                 const errMsg = `❌ *[ERROR AL REVERTIR COMMIT]*\n\n` +
