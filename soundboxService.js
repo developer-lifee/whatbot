@@ -35,6 +35,31 @@ function ensurePowerSaveColumn() {
 }
 ensurePowerSaveColumn();
 
+let backupTablePromise = null;
+function ensureBackupTable() {
+    if (!backupTablePromise) {
+        backupTablePromise = pool.query(
+            `CREATE TABLE IF NOT EXISTS soundbox_terminal_backups (
+                id INT AUTO_INCREMENT PRIMARY KEY,
+                imei VARCHAR(32) NOT NULL,
+                business_name VARCHAR(255) NOT NULL DEFAULT '',
+                phone_key VARCHAR(128) NOT NULL DEFAULT '',
+                qr_data TEXT,
+                gmail_email VARCHAR(255) NOT NULL DEFAULT '',
+                power_save TINYINT(1) NOT NULL DEFAULT 0,
+                reason VARCHAR(64) NOT NULL DEFAULT 'reset',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                INDEX idx_imei_created (imei, created_at)
+            )`
+        ).catch(err => {
+            console.error('[Soundbox Backup Table Error]:', err.message);
+            backupTablePromise = null;
+        });
+    }
+    return backupTablePromise;
+}
+ensureBackupTable();
+
 function formatBogotaHHMM(dt) {
     if (!dt) return '';
     try {
@@ -434,6 +459,7 @@ router.get('/tts', async (req, res) => {
 router.get('/fleet', async (req, res) => {
     try {
         await ensurePowerSaveColumn();
+        await ensureBackupTable();
         const [rows] = await pool.query(
             `SELECT imei, serial_number, business_name, phone_key, qr_data, gmail_email,
                     configured, last_payment_id, last_payment_amount, last_payment_at,
@@ -441,6 +467,22 @@ router.get('/fleet', async (req, res) => {
              FROM soundbox_terminals
              ORDER BY last_seen DESC`
         );
+        const [backupRows] = await pool.query(
+            `SELECT b.imei, b.business_name, b.created_at
+             FROM soundbox_terminal_backups b
+             INNER JOIN (
+                 SELECT imei, MAX(id) AS max_id
+                 FROM soundbox_terminal_backups
+                 GROUP BY imei
+             ) latest ON b.id = latest.max_id`
+        );
+        const backupByImei = new Map();
+        for (const b of backupRows) {
+            backupByImei.set(b.imei, {
+                business_name: b.business_name || '',
+                created_at: b.created_at
+            });
+        }
 
         const nowMs = Date.now();
         const terminals = rows.map(r => {
@@ -464,6 +506,7 @@ router.get('/fleet', async (req, res) => {
                 mem_free: r.mem_free !== null && r.mem_free !== undefined ? Number(r.mem_free) : -1,
                 boot_reason: r.boot_reason || '',
                 power_save: Boolean(r.power_save),
+                last_backup: backupByImei.get(r.imei) || null,
                 last_payment_amount: Number(r.last_payment_amount || 0),
                 last_payment_at: r.last_payment_at,
                 last_seen: r.last_seen,
@@ -952,13 +995,93 @@ router.post('/:imei/settings', express.json(), async (req, res) => {
 // POST /api/soundbox/:imei/reset
 router.post('/:imei/reset', async (req, res) => {
     const imei = String(req.params.imei || '').trim();
+    if (!imei) return res.status(400).json({ error: 'IMEI requerido' });
     try {
+        await ensurePowerSaveColumn();
+        await ensureBackupTable();
+        const [curRows] = await pool.query(
+            'SELECT business_name, phone_key, qr_data, gmail_email, power_save, configured FROM soundbox_terminals WHERE imei = ?',
+            [imei]
+        );
+        let didBackup = false;
+        if (curRows.length > 0) {
+            const cur = curRows[0];
+            const biz = String(cur.business_name || '').trim();
+            const hasMeaningful = Boolean(cur.configured) || Boolean(cur.qr_data) || Boolean(cur.gmail_email) || (biz && biz !== 'SIN VINCULAR');
+            if (hasMeaningful) {
+                await pool.query(
+                    `INSERT INTO soundbox_terminal_backups (imei, business_name, phone_key, qr_data, gmail_email, power_save, reason)
+                     VALUES (?, ?, ?, ?, ?, ?, 'reset')`,
+                    [
+                        imei,
+                        biz,
+                        String(cur.phone_key || ''),
+                        String(cur.qr_data || ''),
+                        String(cur.gmail_email || ''),
+                        cur.power_save ? 1 : 0
+                    ]
+                );
+                didBackup = true;
+            }
+        }
         await pool.query(
             'UPDATE soundbox_terminals SET business_name="SIN VINCULAR", phone_key="", qr_data="", configured=FALSE WHERE imei = ?',
             [imei]
         );
         emitTerminalEvent(imei, 'config');
-        return res.json({ success: true, message: 'Terminal reseteado a modo fabrica' });
+        return res.json({
+            success: true,
+            backed_up: didBackup,
+            message: didBackup ? 'Terminal reseteado (respaldo automático guardado)' : 'Terminal reseteado a modo fabrica'
+        });
+    } catch (err) {
+        return res.status(500).json({ error: err.message });
+    }
+});
+
+// POST /api/soundbox/:imei/restore
+router.post('/:imei/restore', async (req, res) => {
+    const imei = String(req.params.imei || '').trim();
+    if (!imei) return res.status(400).json({ error: 'IMEI requerido' });
+    try {
+        await ensurePowerSaveColumn();
+        await ensureBackupTable();
+        const [rows] = await pool.query(
+            'SELECT * FROM soundbox_terminal_backups WHERE imei = ? ORDER BY id DESC LIMIT 1',
+            [imei]
+        );
+        if (!rows || rows.length === 0) {
+            return res.status(404).json({ error: 'No hay respaldo previo disponible para este equipo' });
+        }
+        const b = rows[0];
+        const biz = String(b.business_name || '').trim() || 'SIN VINCULAR';
+        const isConfigured = Boolean(b.qr_data) || (biz !== '' && biz !== 'SIN VINCULAR');
+        await pool.query(
+            `UPDATE soundbox_terminals
+             SET business_name = ?, phone_key = ?, qr_data = ?, gmail_email = ?, power_save = ?, configured = ?
+             WHERE imei = ?`,
+            [
+                biz,
+                String(b.phone_key || ''),
+                String(b.qr_data || ''),
+                String(b.gmail_email || ''),
+                b.power_save ? 1 : 0,
+                isConfigured ? 1 : 0,
+                imei
+            ]
+        );
+        emitTerminalEvent(imei, 'config');
+        return res.json({
+            success: true,
+            message: 'Respaldo restaurado: ' + biz,
+            restored: {
+                business_name: biz,
+                phone_key: String(b.phone_key || ''),
+                gmail_email: String(b.gmail_email || ''),
+                has_qr: Boolean(b.qr_data),
+                created_at: b.created_at
+            }
+        });
     } catch (err) {
         return res.status(500).json({ error: err.message });
     }
