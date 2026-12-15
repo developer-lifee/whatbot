@@ -20,6 +20,38 @@ soundboxEvents.setMaxListeners(200);
 const pendingDiagJobs = new Map();
 const diagResults = new Map();
 
+let powerSaveColumnPromise = null;
+function ensurePowerSaveColumn() {
+    if (!powerSaveColumnPromise) {
+        powerSaveColumnPromise = pool.query(
+            'ALTER TABLE soundbox_terminals ADD COLUMN power_save TINYINT(1) NOT NULL DEFAULT 0'
+        ).catch(err => {
+            if (err && (err.errno === 1060 || err.code === 'ER_DUP_FIELDNAME')) return;
+            console.error('[Soundbox Migration Error]:', err.message);
+            powerSaveColumnPromise = null;
+        });
+    }
+    return powerSaveColumnPromise;
+}
+ensurePowerSaveColumn();
+
+function formatBogotaHHMM(dt) {
+    if (!dt) return '';
+    try {
+        const d = dt instanceof Date ? dt : new Date(dt);
+        if (Number.isNaN(d.getTime())) return '';
+        return new Intl.DateTimeFormat('es-CO', {
+            timeZone: 'America/Bogota',
+            hour: '2-digit',
+            minute: '2-digit',
+            hour12: false,
+            hourCycle: 'h23'
+        }).format(d);
+    } catch (_) {
+        return '';
+    }
+}
+
 function emitTerminalEvent(imei, reason = 'update') {
     const clean = String(imei || '').trim();
     if (!clean) return;
@@ -188,20 +220,22 @@ const FIRMWARE_PUBLIC_URL = 'https://sheerit.co/soundbox/main.py';
 function getLatestFirmwareInfo() {
     try {
         if (!fs.existsSync(FIRMWARE_FILE_PATH)) {
-            return { fw_version: '', fw_size: 0, fw_url: '' };
+            return { fw_version: '', fw_size: 0, fw_sha256: '', fw_url: '' };
         }
-        const stat = fs.statSync(FIRMWARE_FILE_PATH);
-        const content = fs.readFileSync(FIRMWARE_FILE_PATH, 'utf8');
+        const buf = fs.readFileSync(FIRMWARE_FILE_PATH);
+        const content = buf.toString('utf8');
         const m = content.match(/FW_VERSION\s*=\s*["']([^"']+)["']/);
         const fwVersion = m ? m[1].trim() : '';
+        const fwSha256 = crypto.createHash('sha256').update(buf).digest('hex');
         return {
             fw_version: fwVersion,
-            fw_size: Number(stat.size || 0),
+            fw_size: Number(buf.length || 0),
+            fw_sha256: fwSha256,
             fw_url: fwVersion ? FIRMWARE_PUBLIC_URL : ''
         };
     } catch (e) {
         console.error('[Soundbox FW Info Error]:', e.message);
-        return { fw_version: '', fw_size: 0, fw_url: '' };
+        return { fw_version: '', fw_size: 0, fw_sha256: '', fw_url: '' };
     }
 }
 
@@ -399,10 +433,11 @@ router.get('/tts', async (req, res) => {
 // GET /api/soundbox/fleet
 router.get('/fleet', async (req, res) => {
     try {
+        await ensurePowerSaveColumn();
         const [rows] = await pool.query(
             `SELECT imei, serial_number, business_name, phone_key, qr_data, gmail_email,
                     configured, last_payment_id, last_payment_amount, last_payment_at,
-                    fw_version, battery_pct, signal_csq, vbatt_mv, mem_free, boot_reason, last_seen
+                    fw_version, battery_pct, signal_csq, vbatt_mv, mem_free, boot_reason, power_save, last_seen
              FROM soundbox_terminals
              ORDER BY last_seen DESC`
         );
@@ -428,6 +463,7 @@ router.get('/fleet', async (req, res) => {
                 vbatt_mv: r.vbatt_mv !== null && r.vbatt_mv !== undefined ? Number(r.vbatt_mv) : -1,
                 mem_free: r.mem_free !== null && r.mem_free !== undefined ? Number(r.mem_free) : -1,
                 boot_reason: r.boot_reason || '',
+                power_save: Boolean(r.power_save),
                 last_payment_amount: Number(r.last_payment_amount || 0),
                 last_payment_at: r.last_payment_at,
                 last_seen: r.last_seen,
@@ -544,10 +580,11 @@ async function buildStatusPayload(imei, query, opts = {}) {
     const reqBoot = query.boot === '1';
     const reqHash = String(query.hash || '').trim();
 
+    await ensurePowerSaveColumn();
     const [rows] = await pool.query(
         `SELECT imei, serial_number, business_name, phone_key, qr_data, gmail_email,
-                configured, last_payment_id, last_payment_amount, fw_version, battery_pct,
-                signal_csq, vbatt_mv, mem_free, boot_reason, force_ota, force_reboot, last_seen
+                configured, last_payment_id, last_payment_amount, last_payment_at, fw_version, battery_pct,
+                signal_csq, vbatt_mv, mem_free, boot_reason, power_save, force_ota, force_reboot, last_seen
          FROM soundbox_terminals WHERE imei = ?`,
         [imei]
     );
@@ -580,8 +617,11 @@ async function buildStatusPayload(imei, query, opts = {}) {
             gmail_connected: false,
             last_payment_id: '',
             last_payment_amount: 0,
+            last_payment_hhmm: '',
+            power_save: false,
             fw_version: fwInfo.fw_version,
             fw_size: fwInfo.fw_size,
+            fw_sha256: fwInfo.fw_sha256,
             fw_url: fwInfo.fw_url,
             force_ota: false,
             force_reboot: false
@@ -681,8 +721,11 @@ async function buildStatusPayload(imei, query, opts = {}) {
         gmail_connected: tokenExists,
         last_payment_id: terminal.last_payment_id || '',
         last_payment_amount: Number(terminal.last_payment_amount || 0),
+        last_payment_hhmm: formatBogotaHHMM(terminal.last_payment_at),
+        power_save: Boolean(terminal.power_save),
         fw_version: fwInfo.fw_version,
         fw_size: fwInfo.fw_size,
+        fw_sha256: fwInfo.fw_sha256,
         fw_url: fwInfo.fw_url,
         force_ota: Boolean(terminal.force_ota),
         force_reboot: Boolean(terminal.force_reboot),
@@ -789,7 +832,9 @@ router.get('/:imei/wait', async (req, res) => {
                     imei,
                     fw_version: payload.fw_version,
                     fw_size: payload.fw_size,
+                    fw_sha256: payload.fw_sha256,
                     fw_url: payload.fw_url,
+                    power_save: payload.power_save,
                     config_hash: payload.config_hash,
                     last_payment_id: payload.last_payment_id,
                     last_payment_amount: payload.last_payment_amount
@@ -884,6 +929,21 @@ router.post('/:imei/test-payment', express.json(), async (req, res) => {
         );
         emitTerminalEvent(imei, 'payment');
         return res.json({ success: true, payment_id: paymentId, amount });
+    } catch (err) {
+        return res.status(500).json({ error: err.message });
+    }
+});
+
+// POST /api/soundbox/:imei/settings
+router.post('/:imei/settings', express.json(), async (req, res) => {
+    const imei = String(req.params.imei || '').trim();
+    if (!imei) return res.status(400).json({ error: 'IMEI requerido' });
+    try {
+        await ensurePowerSaveColumn();
+        const ps = Boolean(req.body && req.body.power_save);
+        await pool.query('UPDATE soundbox_terminals SET power_save = ? WHERE imei = ?', [ps ? 1 : 0, imei]);
+        emitTerminalEvent(imei, 'config');
+        return res.json({ ok: true, imei, power_save: ps });
     } catch (err) {
         return res.status(500).json({ error: err.message });
     }
