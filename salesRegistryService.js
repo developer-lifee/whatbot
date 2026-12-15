@@ -195,7 +195,7 @@ function parseExcelDate(dateStr) {
     }
 }
 
-const KNOWN_NETFLIX_ISPS = ['claro', 'movistar', 'tigo', 'etb', 'wom', 'somos', 'starlink', 'une', 'directv', 'hv'];
+const KNOWN_NETFLIX_ISPS = ['claro', 'movistar', 'tigo', 'etb', 'wom', 'somos', 'starlink', 'une', 'directv', 'hv', 'netpais', 'win', 'celernet', 'cablemas', 'legon', 'fibramax', 'hvtv', 'telebucaramanga', 'metrotel', 'emcali'];
 
 function normalizeIspText(text) {
     return String(text || '')
@@ -350,7 +350,17 @@ function findAvailableSlot(platformName, allRows, targetEmail = null, options = 
     }
 
     if (candidates.length === 0) return null;
-    candidates.sort((a, b) => (a.expRank - b.expRank) || (b.ispScore - a.ispScore) || (a.index - b.index));
+    candidates.sort((a, b) => {
+        if (useNetflixIspScoring) {
+            const aExpired = a.expRank === 2 ? 1 : 0;
+            const bExpired = b.expRank === 2 ? 1 : 0;
+            if (aExpired !== bExpired) return aExpired - bExpired;
+            const aHasPositiveIsp = a.ispScore > 0 ? 1 : 0;
+            const bHasPositiveIsp = b.ispScore > 0 ? 1 : 0;
+            if (aHasPositiveIsp !== bHasPositiveIsp) return bHasPositiveIsp - aHasPositiveIsp;
+        }
+        return (a.expRank - b.expRank) || (b.ispScore - a.ispScore) || (a.index - b.index);
+    });
     if (useNetflixIspScoring) {
         const best = candidates[0];
         console.log(`[Sales Registry Netflix ISP] 🎯 Asignando fila ${best.index} (${best.rowData.correo || 'sin correo'}) para "${targetIspRaw}" (expRank=${best.expRank}, ispScore=${best.ispScore}).`);

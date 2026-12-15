@@ -212,6 +212,22 @@ function isCriticalBrowserError(err) {
         msg.includes('target crashed') ||
         msg.includes('unresponsive');
 }
+
+function isValidNetflixIspInput(rawText) {
+    const cleaned = String(rawText || '').trim();
+    if (!cleaned || cleaned.length < 4) return false;
+    const normalized = cleaned
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase();
+    const knownIspRegex = /\b(claro|movistar|tigo|etb|wom|somos|starlink|une|directv|hv|netpais|win|celernet|cablemas|legon|fibramax|hvtv|telebucaramanga|metrotel|emcali|fibra|internet)\b/;
+    const hasKnownIsp = knownIspRegex.test(normalized);
+    const hasSeparator = /[-/,]/.test(normalized) && normalized.split(/[-/,]+/).filter(p => p.trim().length >= 2).length >= 2;
+    const words = normalized.replace(/[^a-z0-9\s]/g, ' ').split(/\s+/).filter(w => w.length >= 2);
+    if (hasKnownIsp && words.length >= 2) return true;
+    if (hasSeparator && words.length >= 2) return true;
+    return words.length >= 3;
+}
 const { pool } = require('./database');
 
 async function initTrackingTables() {
@@ -8522,6 +8538,7 @@ REGLAS:
         return;
     }
 
+    // Delegar validación estricta de localidad + operador al case 'awaiting_netflix_operator_post_payment' sin marcar mensajes inválidos como registrados
     const isAwaitingNetflixOperator = currentState === 'awaiting_netflix_operator_post_payment' && !message.hasMedia && Boolean((message.body || '').trim());
     let isSupportCurrentlyOpen = true;
     try {
@@ -13679,8 +13696,8 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
                 break;
             }
 
-            if (message.hasMedia || !ispInfo) {
-                await message.reply("🤖 Para continuar con la activación de tu Netflix, por favor escríbeme en texto la *localidad/municipio* y tu *operador de internet* (ejemplo: *suba-movistar*). 😊");
+            if (message.hasMedia || !isValidNetflixIspInput(ispInfo)) {
+                await message.reply("🤖 Para continuar con la activación de tu Netflix, por favor escríbeme en texto tu *localidad/municipio* y *operador de internet* juntos (ejemplo: *suba-movistar*). 😊");
                 break;
             }
 
