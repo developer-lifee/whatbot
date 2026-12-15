@@ -41,9 +41,32 @@ function resolvePm2TargetsForCommit(changedFiles = []) {
 function schedulePm2Restart(targets, label = 'Auto-Restart') {
     const cleanTargets = (Array.isArray(targets) ? targets : []).filter(t => /^[a-z0-9_-]+$/i.test(t));
     if (cleanTargets.length === 0) return;
-    const cmd = `pm2 restart ${cleanTargets.join(' ')} --update-env`;
+
+    // Nunca heredar PROCESS_ROLE / PORT del proceso que dispara el reinicio:
+    // si whatbot (PORT=3001, PROCESS_ROLE=worker) llama a `pm2 restart sheerit-api --update-env`
+    // sin limpiar su entorno ni usar ecosystem.config.js, contamina sheerit-api con PORT=3001.
+    const cleanEnv = { ...process.env };
+    [
+        'PROCESS_ROLE',
+        'PORT',
+        'WA_WORKER_PORT',
+        'SAAS_WORKER_PORT',
+        'CLAUDE_WORKER_PORT',
+        'WA_WORKER_URL',
+        'PM2_JSON_PROCESSING',
+        'pm_id',
+        'name',
+        'NODE_APP_INSTANCE'
+    ].forEach(k => delete cleanEnv[k]);
+
+    const ecosystemPath = path.join(__dirname, 'ecosystem.config.js');
+    const hasEcosystem = fs.existsSync(ecosystemPath);
+    const cmd = hasEcosystem
+        ? cleanTargets.map(t => `pm2 restart "${ecosystemPath}" --only ${t} --update-env`).join(' && ')
+        : `pm2 restart ${cleanTargets.join(' ')}`;
+
     setTimeout(() => {
-        exec(cmd, (err, stdout) => {
+        exec(cmd, { cwd: __dirname, env: cleanEnv }, (err, stdout) => {
             if (err) console.error(`[ErrorDiagnostic ${label}] Error ejecutando ${cmd}:`, err.message);
             else console.log(`[ErrorDiagnostic ${label}] ${cmd} ejecutado:`, String(stdout || '').trim());
         });
