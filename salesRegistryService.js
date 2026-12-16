@@ -349,8 +349,11 @@ function findAvailableSlot(platformName, allRows, targetEmail = null, options = 
                     }
                 }
 
-                const candidate = { rowData: row, index: i + 2, expRank, ispScore };
+                const realRowNumber = Number(row._rowNumber || row.rowNumber) || (i + 2);
+                const candidate = { rowData: row, index: realRowNumber, expRank, ispScore };
                 if (expRank === 0 && !useNetflixIspScoring) {
+                    const candidateStreaming = (candidate.rowData.Streaming || candidate.rowData.Plataforma || candidate.rowData.streaming || "").toString().trim();
+                    if (!isSamePlatformFamily(candidateStreaming, platformName)) continue;
                     return { rowData: candidate.rowData, index: candidate.index };
                 }
                 candidates.push(candidate);
@@ -370,11 +373,16 @@ function findAvailableSlot(platformName, allRows, targetEmail = null, options = 
         }
         return (a.expRank - b.expRank) || (b.ispScore - a.ispScore) || (a.index - b.index);
     });
-    if (useNetflixIspScoring) {
-        const best = candidates[0];
-        console.log(`[Sales Registry Netflix ISP] 🎯 Asignando fila ${best.index} (${best.rowData.correo || 'sin correo'}) para "${targetIspRaw}" (expRank=${best.expRank}, ispScore=${best.ispScore}).`);
+    const selected = candidates[0];
+    const selectedStreaming = (selected.rowData.Streaming || selected.rowData.Plataforma || selected.rowData.streaming || "").toString().trim();
+    if (!isSamePlatformFamily(selectedStreaming, platformName)) {
+        console.error(`[Sales Registry] ⛔ Bloqueado retorno de fila ${selected.index}: plataforma "${selectedStreaming}" no coincide con "${platformName}".`);
+        return null;
     }
-    return { rowData: candidates[0].rowData, index: candidates[0].index };
+    if (useNetflixIspScoring) {
+        console.log(`[Sales Registry Netflix ISP] 🎯 Asignando fila ${selected.index} (${selected.rowData.correo || 'sin correo'}) para "${targetIspRaw}" (expRank=${selected.expRank}, ispScore=${selected.ispScore}).`);
+    }
+    return { rowData: selected.rowData, index: selected.index };
 }
 
 /**
@@ -1357,15 +1365,15 @@ async function recordNewSale(userId, userState, paymentMethod, overrideMonths = 
                 }
 
                 await updateExcelData(slot.index, updates, { backgroundGraphSync: true });
-                // Marcar el row en nuestro array local como usado para evitar colisiones
-                if (allRows[slot.index - 2]) {
-                    allRows[slot.index - 2].whatsapp = phone;
-                    allRows[slot.index - 2].Nombre = firstName || name;
-                    allRows[slot.index - 2].deben = nextPaymentDate;
-                    allRows[slot.index - 2].Columna4 = nextPaymentDate;
+                // Marcar el row en nuestro array local como usado para evitar colisiones (mutando slot.rowData directamente)
+                if (slot.rowData) {
+                    slot.rowData.whatsapp = phone;
+                    slot.rowData.Nombre = firstName || name;
+                    slot.rowData.deben = nextPaymentDate;
+                    slot.rowData.Columna4 = nextPaymentDate;
                     if ((lowerName.includes('netflix') || lowerName.includes('disney')) && userState.netflixIsp) {
-                        allRows[slot.index - 2]['operador '] = userState.netflixIsp;
-                        allRows[slot.index - 2].operador = userState.netflixIsp;
+                        slot.rowData['operador '] = userState.netflixIsp;
+                        slot.rowData.operador = userState.netflixIsp;
                     }
                 }
 
