@@ -3148,6 +3148,14 @@ function findUserStateKeys(phone) {
     return Array.from(matchedKeys);
 }
 
+function resolveClaimedTimestamp(prevState) {
+    if (prevState && typeof prevState === 'object' && prevState.state !== 'resolved' && prevState.claimedAt) {
+        const ts = Number(prevState.claimedAt);
+        if (Number.isFinite(ts) && ts > 0) return ts;
+    }
+    return Date.now();
+}
+
 app.post('/api/admin/tickets/claim', async (req, res) => {
     try {
         const { phone, agent, password } = req.body;
@@ -3165,7 +3173,7 @@ app.post('/api/admin/tickets/claim', async (req, res) => {
                 if (typeof currentState === 'string') {
                     updatedState = { state: currentState, agent: agent || null, waiting_human_mode: newMode, claimedAt: agent ? Date.now() : null };
                 } else {
-                    updatedState = { ...currentState, agent: agent || null, waiting_human_mode: newMode, claimedAt: agent ? Date.now() : null };
+                    updatedState = { ...currentState, agent: agent || null, waiting_human_mode: newMode, claimedAt: agent ? resolveClaimedTimestamp(currentState) : null };
                 }
                 userStates.set(k, updatedState);
             }
@@ -3213,7 +3221,7 @@ app.post('/api/admin/tickets/update-mode', async (req, res) => {
                 if (typeof currentState === 'string') {
                     updatedState = { state: currentState, waiting_human_mode: mode, claimedAt: mode === 'advisor' ? Date.now() : null };
                 } else {
-                    updatedState = { ...currentState, waiting_human_mode: mode, claimedAt: mode === 'advisor' ? Date.now() : null };
+                    updatedState = { ...currentState, waiting_human_mode: mode, claimedAt: mode === 'advisor' ? resolveClaimedTimestamp(currentState) : null };
                 }
                 if (mode === 'advisor') {
                     updatedState.lastHumanInteraction = Date.now();
@@ -3613,13 +3621,29 @@ app.post('/api/admin/tickets/resolve', async (req, res) => {
             return 'Cliente WhatsApp';
         };
 
-        // Resolver el ticket actual
-        const stateData = userStates.get(userId) || {};
-        const agentName = bodyAgentName || stateData.agent || 'Bot / Sistema';
-        const customerName = await getRealCustomerName(cleanPhone, stateData.nombre);
-        const category = stateData.category || (stateData.churnPlatforms ? 'Corte / Churn' : (stateData.isRenewal ? 'Renovación / Cobro' : 'Atención General'));
-        const claimedAtDate = stateData.claimedAt ? new Date(stateData.claimedAt) : null;
-        const durationSeconds = stateData.claimedAt ? Math.round((Date.now() - stateData.claimedAt) / 1000) : 0;
+        // Resolver el ticket actual (fusionar metadatos de todas las claves asociadas, incluido @lid)
+        const canonicalKey = (canonicalPhone || normalized57 || cleanPhone) + '@c.us';
+        const directState = userStates.get(userId) || {};
+        const mergedMeta = Object.assign(
+            {},
+            ...matchedStates,
+            (typeof targetState === 'object' ? targetState : {}),
+            directState,
+            userStates.get(canonicalKey) || {}
+        );
+        const agentName = bodyAgentName || mergedMeta.agent || 'Bot / Sistema';
+        const customerName = await getRealCustomerName(cleanPhone, mergedMeta.nombre);
+        const category = mergedMeta.category || (mergedMeta.churnPlatforms ? 'Corte / Churn' : (mergedMeta.isRenewal ? 'Renovación / Cobro' : 'Atención General'));
+
+        // Buscar el claimedAt más temprano válido de esta sesión abierta (máx. 48h de antigüedad)
+        const maxClaimAgeMs = 48 * 3600 * 1000;
+        const candidateClaims = [targetState, directState, ...matchedStates]
+            .filter(s => s && typeof s === 'object' && s.state !== 'resolved' && s.claimedAt)
+            .map(s => Number(s.claimedAt))
+            .filter(ts => Number.isFinite(ts) && ts > 0 && (Date.now() - ts) <= maxClaimAgeMs);
+        const effectiveClaimedMs = candidateClaims.length > 0 ? Math.min(...candidateClaims) : null;
+        const claimedAtDate = effectiveClaimedMs ? new Date(effectiveClaimedMs) : null;
+        const durationSeconds = effectiveClaimedMs ? Math.max(0, Math.round((Date.now() - effectiveClaimedMs) / 1000)) : 0;
 
         // Log resolved ticket con categoría y tiempo de resolución (de-duplicado en ventana de 2 horas)
         try {
@@ -3635,9 +3659,13 @@ app.post('/api/admin/tickets/resolve', async (req, res) => {
             if (existingRows && existingRows.length > 0) {
                 await pool.query(
                     `UPDATE resolved_tickets_log 
-                     SET resolvedAt = NOW(), durationSeconds = ?, category = ?, customerName = ? 
+                     SET resolvedAt = NOW(),
+                         claimedAt = COALESCE(claimedAt, ?),
+                         durationSeconds = CASE WHEN ? > 0 THEN ? ELSE durationSeconds END,
+                         category = ?,
+                         customerName = ? 
                      WHERE id = ?`,
-                    [durationSeconds, category, customerName, existingRows[0].id]
+                    [claimedAtDate, durationSeconds, durationSeconds, category, customerName, existingRows[0].id]
                 );
             } else {
                 await pool.query(
@@ -3664,8 +3692,6 @@ app.post('/api/admin/tickets/resolve', async (req, res) => {
         }
 
         // Guardar UNA sola entrada canónica en resolved y eliminar todas las claves duplicadas/huérfanas (@lid, 10 dígitos, sin @c.us)
-        const canonicalKey = (canonicalPhone || normalized57 || cleanPhone) + '@c.us';
-        const mergedMeta = Object.assign({}, ...matchedStates, (typeof targetState === 'object' ? targetState : {}), userStates.get(canonicalKey) || {});
         const preservedChatJid = targetChatJid || (matchedStates.find(s => s.chatJid && String(s.chatJid).includes('@lid'))?.chatJid) || mergedMeta.chatJid || null;
 
         for (const k of keysToClean) {
@@ -3677,6 +3703,7 @@ app.post('/api/admin/tickets/resolve', async (req, res) => {
             ...mergedMeta,
             state: 'resolved',
             agent: agentName,
+            claimedAt: null,
             resolvedAt: Date.now(),
             botMuted: false,
             realPhone: canonicalPhone || normalized57 || cleanPhone,
@@ -4631,6 +4658,7 @@ app.post('/api/admin/chat-messages/send', async (req, res) => {
                 ...currentState,
                 state: 'waiting_human',
                 waitingCount: 0,
+                claimedAt: resolveClaimedTimestamp(currentState),
                 lastHumanInteraction: Date.now(),
                 waiting_human_mode: 'advisor',
                 sourceLine: '310',
@@ -4662,6 +4690,7 @@ app.post('/api/admin/chat-messages/send', async (req, res) => {
             ...currentState,
             state: 'waiting_human',
             waitingCount: 0,
+            claimedAt: resolveClaimedTimestamp(currentState),
             lastHumanInteraction: Date.now(),
             waiting_human_mode: 'advisor',
             sourceLine: '311',
@@ -4779,8 +4808,10 @@ app.post('/api/admin/chat-messages/send-audio', express.json({ limit: '10mb' }),
         // Silenciar bot para este usuario (modo advisor)
         const currentState = userStates.get(userId) || {};
         userStates.set(userId, {
+            ...currentState,
             state: 'waiting_human',
             waitingCount: 0,
+            claimedAt: resolveClaimedTimestamp(currentState),
             lastHumanInteraction: Date.now(),
             waiting_human_mode: 'advisor',
             agent: agentName || currentState.agent || null,
@@ -8226,6 +8257,7 @@ async function baseProcessIncomingMessage(messages) {
                 state: 'waiting_human',
                 nombre: foundName,
                 waitingCount: 0,
+                claimedAt: resolveClaimedTimestamp(existingData),
                 lastHumanInteraction: Date.now(),
                 waiting_human_mode: 'advisor',
                 clientWaitingSince: null,
