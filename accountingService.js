@@ -18,7 +18,7 @@ const SEED_STREAMING_COSTS = [
   { platform: 'YOUTUBE', email: 'Sheerstreaming@gmail.com', total_cost: 47900, profile_slots: 6, duration_days: 32, expiration_date: '2024-06-18' },
   { platform: 'APPLE ONE', email: '', total_cost: 83900, profile_slots: 5, duration_days: 30, expiration_date: null },
   { platform: 'MICROSOFT', email: '', total_cost: 46000, profile_slots: 5, duration_days: 31, expiration_date: null },
-  { platform: 'GEMINI', email: 'discoveryrelesbiana@gmail.com', total_cost: 79900, profile_slots: 5, duration_days: 32, expiration_date: null },
+  { platform: 'GEMINI', email: 'luisfernandochatgptplus@gmail.com', total_cost: 79900, profile_slots: 5, duration_days: 32, expiration_date: null },
   { platform: 'GEMINI ULTRA', email: 'nigadiagama@gmail.com', total_cost: 450000, profile_slots: 5, duration_days: 30, expiration_date: '2027-01-03' },
   { platform: 'PLATZI', email: '', total_cost: 1504000, profile_slots: 3, duration_days: 360, expiration_date: null },
   { platform: 'NETFLIX EXTRA', email: '', total_cost: 11900, profile_slots: 1, duration_days: 30, expiration_date: null },
@@ -1486,6 +1486,7 @@ async function calculateDailyAccounting() {
     'MICROSOFT COMPARTIDA': 'MICROSOFT (Normal + Compartida)',
     'GEMINI': 'GEMINI (Normal + Compartida)',
     'GEMINI COMPARTIDA': 'GEMINI (Normal + Compartida)',
+    'GEMINI ULTRA': 'GEMINI ULTRA',
     'CLAUDE PERSONAL': 'CLAUDE PERSONAL (Web / API)'
   };
 

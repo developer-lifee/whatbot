@@ -95,7 +95,9 @@ function dbRowToLegacyObject(row) {
 
 async function getAllInventorySlots() {
   await ensureInventorySlotsTable();
-  const [rows] = await pool.query('SELECT * FROM inventory_slots ORDER BY slot_row_num ASC');
+  const [rows] = await pool.query(
+    "SELECT * FROM inventory_slots WHERE TRIM(streaming) != '' AND TRIM(correo) != '' ORDER BY slot_row_num ASC"
+  );
   return rows.map(dbRowToLegacyObject);
 }
 
@@ -206,11 +208,12 @@ async function syncExcelRowsToMariaDb(excelRows = []) {
     if (rowNum > maxRowNum) maxRowNum = rowNum;
 
     const streaming = String(r.Streaming || r.streaming || '').trim();
+    const correo = String(r.correo || r.Correo || '');
+    if (!streaming || !correo.trim()) continue;
     const nombre = String(r.Nombre || r.nombre || '');
     const apellido = String(r.apellido || r.Apellido || '');
     const whatsapp = String(r.whatsapp || r.Whatsapp || '');
     const numero = String(r.numero || r.Numero || '');
-    const correo = String(r.correo || r.Correo || '');
     const contrasena = String(r['contraseña'] || r.contrasena || r.Clave || '');
     const vencimiento = normalizeDateField(r.vencimiento || r.Vencimiento || '');
     const metodoPago = String(r['Metodo de pago'] || r.metodo_pago || '');

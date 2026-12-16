@@ -1709,6 +1709,9 @@ async function adjustMasterAccountSlots({ pool, platform, email, delta, reason =
         "Metodo de pago": "",
         "observaciones": ""
       });
+      if (USE_MARIADB_INVENTORY) {
+        await deleteInventorySlot(freeMatches[i].rowNumber).catch(() => {});
+      }
     }
     newTotal = matching.length - toRemove;
   }

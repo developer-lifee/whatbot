@@ -2585,6 +2585,7 @@ app.post('/api/admin/master-accounts/update', express.json(), async (req, res) =
         let excelUpdatedRows = 0;
         if (syncToExcel) {
             const { fetchRawData, updateExcelData } = require('../apiService');
+        const { deleteInventorySlot } = require('../services/inventoryDbService');
             const allRows = await fetchRawData(3, 2000, true);
             const targetPlatUpper = cleanPlat.toUpperCase();
             const targetEmailLower = cleanEmail.toLowerCase();
@@ -2666,6 +2667,7 @@ app.delete('/api/admin/master-accounts', express.json(), async (req, res) => {
         }
 
         const { fetchRawData, updateExcelData } = require('../apiService');
+        const { deleteInventorySlot } = require('../services/inventoryDbService');
         const allRows = await fetchRawData(3, 2000, true);
         const targetPlatUpper = String(platform).trim().toUpperCase();
         const targetEmailLower = String(email).trim().toLowerCase();
@@ -2706,6 +2708,7 @@ app.delete('/api/admin/master-accounts', express.json(), async (req, res) => {
                     "Metodo de pago": "",
                     "observaciones": ""
                 });
+                await deleteInventorySlot(m.rowNumber).catch(() => {});
                 clearedRows++;
             }
         }
