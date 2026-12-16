@@ -693,6 +693,8 @@ function getPlatformPriceFromExcel(accountOrStreaming, platforms = [], inputToUs
         'claude': 20000,
         'gemini': 22000,
         'gemini_compartida': 10000,
+        'gemini_ultra': 100000,
+        'gemini_ultra_compartida': 80000,
         'platzi': 150000,
         'platzi_compartida': 20000,
         'iptv': 10000,

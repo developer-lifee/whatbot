@@ -106,6 +106,11 @@ function normalizeStreamingName(name) {
         return 'appleone';
     }
     if (normalized.includes('gemini')) {
+        const hasUltra = normalized.includes('ultra');
+        const hasCompartida = normalized.includes('compartida') || normalized.includes('nuestrocorreo');
+        if (hasUltra && hasCompartida) return 'gemini_ultra_compartida';
+        if (hasUltra) return 'gemini_ultra';
+        if (hasCompartida) return 'gemini_compartida';
         return 'gemini';
     }
     if (normalized.includes('paramount')) {

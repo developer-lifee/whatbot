@@ -478,8 +478,17 @@ function syncPlatformPrices(platforms, dbPrices) {
                 }
                 // Gemini
                 else if (nameUpper.includes('GEMINI')) {
-                    if ((planUpper.includes('CORREO PROPIO') || planUpper.includes('PERSONAL')) && priceMap['GEMINI'] !== undefined) plan.price = priceMap['GEMINI'];
-                    else if (priceMap['GEMINI COMPARTIDA'] !== undefined) plan.price = priceMap['GEMINI COMPARTIDA'];
+                    if (planUpper.includes('ULTRA')) {
+                        if ((planUpper.includes('COMPARTIDA') || planUpper.includes('NUESTRO CORREO')) && priceMap['GEMINI ULTRA COMPARTIDA'] !== undefined) {
+                            plan.price = priceMap['GEMINI ULTRA COMPARTIDA'];
+                        } else if (!planUpper.includes('COMPARTIDA') && !planUpper.includes('NUESTRO CORREO') && priceMap['GEMINI ULTRA'] !== undefined) {
+                            plan.price = priceMap['GEMINI ULTRA'];
+                        }
+                    } else if ((planUpper.includes('CORREO PROPIO') || planUpper.includes('PERSONAL')) && priceMap['GEMINI'] !== undefined) {
+                        plan.price = priceMap['GEMINI'];
+                    } else if (priceMap['GEMINI COMPARTIDA'] !== undefined) {
+                        plan.price = priceMap['GEMINI COMPARTIDA'];
+                    }
                 }
                 // Platzi
                 else if (nameUpper.includes('PLATZI')) {

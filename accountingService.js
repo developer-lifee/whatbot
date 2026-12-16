@@ -20,6 +20,7 @@ const SEED_STREAMING_COSTS = [
   { platform: 'MICROSOFT', email: '', total_cost: 46000, profile_slots: 5, duration_days: 31, expiration_date: null },
   { platform: 'GEMINI', email: 'luisfernandochatgptplus@gmail.com', total_cost: 79900, profile_slots: 5, duration_days: 32, expiration_date: null },
   { platform: 'GEMINI ULTRA', email: 'nigadiagama@gmail.com', total_cost: 450000, profile_slots: 5, duration_days: 30, expiration_date: '2027-01-03' },
+  { platform: 'GEMINI ULTRA COMPARTIDA', email: '', total_cost: 0, profile_slots: 1, duration_days: 30, expiration_date: null },
   { platform: 'PLATZI', email: '', total_cost: 1504000, profile_slots: 3, duration_days: 360, expiration_date: null },
   { platform: 'NETFLIX EXTRA', email: '', total_cost: 11900, profile_slots: 1, duration_days: 30, expiration_date: null },
   { platform: 'HBO PLATINO', email: '', total_cost: 40900, profile_slots: 5, duration_days: 30, expiration_date: null },
@@ -57,6 +58,7 @@ const SEED_STREAMING_PRICES = [
   { platform: 'CLAUDE MAX', normal_price: 130000 },
   { platform: 'GEMINI', normal_price: 22000 },
   { platform: 'GEMINI ULTRA', normal_price: 100000 },
+  { platform: 'GEMINI ULTRA COMPARTIDA', normal_price: 80000 },
   { platform: 'GEMINI COMPARTIDA', normal_price: 10000 },
   { platform: 'APPLE ONE', normal_price: 22000 },
   { platform: 'APPLE TV', normal_price: 8000 },
@@ -799,8 +801,11 @@ function normalizePlatformKey(raw) {
   }
   if (clean.includes('GAMMA')) return 'GAMMA';
   if (clean.includes('GEMINI')) {
-    if (clean.includes('ULTRA')) return 'GEMINI ULTRA';
-    if (clean.includes('COMPARTIDA')) return 'GEMINI COMPARTIDA';
+    const isUltra = clean.includes('ULTRA');
+    const isComp = clean.includes('COMPARTIDA') || clean.includes('NUESTRO CORREO');
+    if (isUltra && isComp) return 'GEMINI ULTRA COMPARTIDA';
+    if (isUltra) return 'GEMINI ULTRA';
+    if (isComp) return 'GEMINI COMPARTIDA';
     return 'GEMINI';
   }
   if (clean.includes('GPT') || clean.includes('CHATGPT')) {
@@ -1014,7 +1019,7 @@ async function calculateDailyAccounting() {
       let paymentSource = 'Catálogo Contabilidad';
 
       // Prioridad 1: En subplanes de Claude, ChatGPT y Gemini Ultra, cruzar con pago web reciente (<= 45 días), pagos validados o notas explícitas
-      const isAiSubplan = ['CLAUDE PRO', 'CLAUDE PRO X2', 'CLAUDE ULTRA', 'CLAUDE MAX', 'GPT', 'CHATGPT PLUS (4X A 6X)', 'CHATGPT PRO ($100 USD)', 'CHATGPT PRO SCALE ($200 USD)', 'GEMINI ULTRA'].includes(platKey);
+      const isAiSubplan = ['CLAUDE PRO', 'CLAUDE PRO X2', 'CLAUDE ULTRA', 'CLAUDE MAX', 'GPT', 'CHATGPT PLUS (4X A 6X)', 'CHATGPT PRO ($100 USD)', 'CHATGPT PRO SCALE ($200 USD)', 'GEMINI ULTRA', 'GEMINI ULTRA COMPARTIDA'].includes(platKey);
       if (price <= 0 && isAiSubplan) {
         const clientSales = phoneDigits.length >= 7 ? (webSalesByPhone[phoneDigits] || []) : [];
         const isClaudePlat = platKey.includes('CLAUDE');
@@ -1167,6 +1172,7 @@ async function calculateDailyAccounting() {
     'APPLE TV',
     'MICROSOFT COMPARTIDA',
     'GEMINI COMPARTIDA',
+    'GEMINI ULTRA COMPARTIDA',
     'PLATZI COMPARTIDA',
     'CLAUDE PERSONAL'
   ]);
@@ -1486,7 +1492,8 @@ async function calculateDailyAccounting() {
     'MICROSOFT COMPARTIDA': 'MICROSOFT (Normal + Compartida)',
     'GEMINI': 'GEMINI (Normal + Compartida)',
     'GEMINI COMPARTIDA': 'GEMINI (Normal + Compartida)',
-    'GEMINI ULTRA': 'GEMINI ULTRA',
+    'GEMINI ULTRA': 'GEMINI ULTRA (Familiar + Compartida)',
+    'GEMINI ULTRA COMPARTIDA': 'GEMINI ULTRA (Familiar + Compartida)',
     'CLAUDE PERSONAL': 'CLAUDE PERSONAL (Web / API)'
   };
 

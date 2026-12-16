@@ -64,9 +64,18 @@ function isSamePlatformFamily(name1, name2) {
     if (isExtra1 !== isExtra2) return false;
 
     // REGLA CRÍTICA 5: Compartida vs Personal/Correo Propio/Familiar NUNCA deben mezclarse
-    const isCompartida1 = n1.includes('compartida') || name1.toLowerCase().includes('compartida');
-    const isCompartida2 = n2.includes('compartida') || name2.toLowerCase().includes('compartida');
+    const low1 = name1.toLowerCase();
+    const low2 = name2.toLowerCase();
+    const isCompartida1 = n1.includes('compartida') || low1.includes('compartida') || low1.includes('nuestro correo');
+    const isCompartida2 = n2.includes('compartida') || low2.includes('compartida') || low2.includes('nuestro correo');
     if (isCompartida1 !== isCompartida2) {
+        return false;
+    }
+
+    // REGLA CRÍTICA GEMINI ULTRA vs NORMAL: Ultra y Estándar NUNCA deben mezclarse
+    const isUltra1 = n1.includes('ultra') || low1.includes('ultra');
+    const isUltra2 = n2.includes('ultra') || low2.includes('ultra');
+    if (isUltra1 !== isUltra2) {
         return false;
     }
 

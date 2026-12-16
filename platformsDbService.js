@@ -223,10 +223,14 @@ async function syncPriceToPublicCatalog(accountingPlatformName, newPrice) {
     targetPlan = plans.find(p => p.platform_name.toLowerCase().includes('microsoft') && p.plan_name.toLowerCase().includes('compartida'));
   } else if (rawKey === 'MICROSOFT') {
     targetPlan = plans.find(p => p.platform_name.toLowerCase().includes('microsoft') && p.plan_name.toLowerCase().includes('personal'));
+  } else if (rawKey === 'GEMINI ULTRA COMPARTIDA') {
+    targetPlan = plans.find(p => p.platform_name.toLowerCase().includes('gemini') && p.plan_name.toLowerCase().includes('ultra') && (p.plan_name.toLowerCase().includes('compartida') || p.plan_name.toLowerCase().includes('nuestro correo')));
+  } else if (rawKey === 'GEMINI ULTRA') {
+    targetPlan = plans.find(p => p.platform_name.toLowerCase().includes('gemini') && p.plan_name.toLowerCase().includes('ultra') && !p.plan_name.toLowerCase().includes('compartida') && !p.plan_name.toLowerCase().includes('nuestro correo'));
   } else if (rawKey === 'GEMINI COMPARTIDA') {
-    targetPlan = plans.find(p => p.platform_name.toLowerCase().includes('gemini') && p.plan_name.toLowerCase().includes('compartida'));
+    targetPlan = plans.find(p => p.platform_name.toLowerCase().includes('gemini') && p.plan_name.toLowerCase().includes('compartida') && !p.plan_name.toLowerCase().includes('ultra'));
   } else if (rawKey === 'GEMINI') {
-    targetPlan = plans.find(p => p.platform_name.toLowerCase().includes('gemini') && (p.plan_name.toLowerCase().includes('propio') || p.plan_name.toLowerCase().includes('personal')));
+    targetPlan = plans.find(p => p.platform_name.toLowerCase().includes('gemini') && !p.plan_name.toLowerCase().includes('ultra') && (p.plan_name.toLowerCase().includes('propio') || p.plan_name.toLowerCase().includes('personal')));
   } else if (rawKey === 'HBO PLATINO') {
     targetPlan = plans.find(p => p.platform_name.toLowerCase().includes('hbo') && p.plan_name.toLowerCase().includes('platino'));
   } else if (rawKey === 'HBO') {
