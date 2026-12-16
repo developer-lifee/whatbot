@@ -19,6 +19,7 @@ const SEED_STREAMING_COSTS = [
   { platform: 'APPLE ONE', email: '', total_cost: 83900, profile_slots: 5, duration_days: 30, expiration_date: null },
   { platform: 'MICROSOFT', email: '', total_cost: 46000, profile_slots: 5, duration_days: 31, expiration_date: null },
   { platform: 'GEMINI', email: 'discoveryrelesbiana@gmail.com', total_cost: 79900, profile_slots: 5, duration_days: 32, expiration_date: null },
+  { platform: 'GEMINI ULTRA', email: 'nigadiagama@gmail.com', total_cost: 450000, profile_slots: 5, duration_days: 30, expiration_date: '2027-01-03' },
   { platform: 'PLATZI', email: '', total_cost: 1504000, profile_slots: 3, duration_days: 360, expiration_date: null },
   { platform: 'NETFLIX EXTRA', email: '', total_cost: 11900, profile_slots: 1, duration_days: 30, expiration_date: null },
   { platform: 'HBO PLATINO', email: '', total_cost: 40900, profile_slots: 5, duration_days: 30, expiration_date: null },
@@ -55,6 +56,7 @@ const SEED_STREAMING_PRICES = [
   { platform: 'CLAUDE ULTRA', normal_price: 200000 },
   { platform: 'CLAUDE MAX', normal_price: 130000 },
   { platform: 'GEMINI', normal_price: 22000 },
+  { platform: 'GEMINI ULTRA', normal_price: 100000 },
   { platform: 'GEMINI COMPARTIDA', normal_price: 10000 },
   { platform: 'APPLE ONE', normal_price: 22000 },
   { platform: 'APPLE TV', normal_price: 8000 },
@@ -797,6 +799,7 @@ function normalizePlatformKey(raw) {
   }
   if (clean.includes('GAMMA')) return 'GAMMA';
   if (clean.includes('GEMINI')) {
+    if (clean.includes('ULTRA')) return 'GEMINI ULTRA';
     if (clean.includes('COMPARTIDA')) return 'GEMINI COMPARTIDA';
     return 'GEMINI';
   }
@@ -827,6 +830,8 @@ function normalizeWebSaleToPlanPrice(grossAmount) {
   if (amt >= 30000 && amt <= 34000) return 30000;
   if (amt >= 34500 && amt <= 39500) return 35000;
   if (amt >= 58000 && amt <= 66000) return 60000;
+  if (amt >= 85000 && amt <= 95000) return 88000;
+  if (amt >= 98000 && amt < 110000) return 100000;
   if (amt >= 115000 && amt < 127000) return 120000;
   if (amt >= 127000 && amt <= 145000) return 130000;
   if (amt >= 180000 && amt < 197000) return 190000;
@@ -850,7 +855,7 @@ async function calculateDailyAccounting() {
   const now = new Date();
   now.setHours(0, 0, 0, 0);
 
-  // Cargar historial de ventas web aprobadas para cruzar cuánto pagó realmente cada cliente en subplanes de Claude/GPT
+  // Cargar historial de ventas web aprobadas y pagos validados recientes (45d) para cruzar cuánto pagó realmente cada cliente en subplanes de IA
   const webSalesByPhone = {};
   try {
     const [webSales] = await pool.query(
@@ -865,6 +870,27 @@ async function calculateDailyAccounting() {
     });
   } catch (err) {
     console.warn('[Accounting] No se pudo consultar web_sales_approved para cruce de subplanes:', err.message);
+  }
+
+  const validatedPaymentsList = [];
+  const validatedPaymentsByPhone = {};
+  try {
+    const [valPayments] = await pool.query(
+      `SELECT phone, platform, excel_row, amount, duration_months, created_at
+       FROM validated_payments_log
+       WHERE amount > 0 AND created_at >= DATE_SUB(NOW(), INTERVAL 45 DAY)
+       ORDER BY id DESC`
+    );
+    valPayments.forEach(vp => {
+      validatedPaymentsList.push(vp);
+      const digits = String(vp.phone || '').replace(/\D/g, '').slice(-10);
+      if (digits.length >= 7) {
+        if (!validatedPaymentsByPhone[digits]) validatedPaymentsByPhone[digits] = [];
+        validatedPaymentsByPhone[digits].push(vp);
+      }
+    });
+  } catch (err) {
+    console.warn('[Accounting] No se pudo consultar validated_payments_log para cruce de subplanes:', err.message);
   }
 
   // Crear mapas rápidos para búsqueda
@@ -987,16 +1013,21 @@ async function calculateDailyAccounting() {
       let price = 0;
       let paymentSource = 'Catálogo Contabilidad';
 
-      // Prioridad 1: En subplanes de Claude y ChatGPT, cruzar con el pago web reciente del cliente (<= 45 días) o notas explícitas
-      const isAiSubplan = ['CLAUDE PRO', 'CLAUDE PRO X2', 'CLAUDE ULTRA', 'CLAUDE MAX', 'GPT', 'CHATGPT PLUS (4X A 6X)', 'CHATGPT PRO ($100 USD)', 'CHATGPT PRO SCALE ($200 USD)'].includes(platKey);
+      // Prioridad 1: En subplanes de Claude, ChatGPT y Gemini Ultra, cruzar con pago web reciente (<= 45 días), pagos validados o notas explícitas
+      const isAiSubplan = ['CLAUDE PRO', 'CLAUDE PRO X2', 'CLAUDE ULTRA', 'CLAUDE MAX', 'GPT', 'CHATGPT PLUS (4X A 6X)', 'CHATGPT PRO ($100 USD)', 'CHATGPT PRO SCALE ($200 USD)', 'GEMINI ULTRA'].includes(platKey);
       if (price <= 0 && isAiSubplan) {
         const clientSales = phoneDigits.length >= 7 ? (webSalesByPhone[phoneDigits] || []) : [];
         const isClaudePlat = platKey.includes('CLAUDE');
+        const isGeminiPlat = platKey.includes('GEMINI');
+        const matchesFamily = (rawPlatName) => {
+          const pName = String(rawPlatName || '').toUpperCase();
+          if (isClaudePlat) return pName.includes('CLAUDE');
+          if (isGeminiPlat) return pName.includes('GEMINI');
+          return pName.includes('GPT') || pName.includes('CHATGPT');
+        };
         const cutoffMs = Date.now() - 45 * 86400000;
         const matchingSale = clientSales.find(s => {
-          const pName = (s.platformName || '').toUpperCase();
-          const matchesPlat = isClaudePlat ? pName.includes('CLAUDE') : (pName.includes('GPT') || pName.includes('CHATGPT'));
-          if (!matchesPlat) return false;
+          if (!matchesFamily(s.platformName)) return false;
           const approvedMs = s.approvedAt ? new Date(s.approvedAt).getTime() : 0;
           return approvedMs >= cutoffMs;
         });
@@ -1011,9 +1042,34 @@ async function calculateDailyAccounting() {
             price = normalizeWebSaleToPlanPrice(matchingSale.amount);
           }
           paymentSource = `Pago Web ($${Number(matchingSale.amount).toLocaleString('es-CO')})`;
-        } else if (platKey === 'CLAUDE ULTRA' && /paga\s+(la\s+)?max\b/i.test(obsStr) && !/x5|5x/i.test(obsStr)) {
-          price = priceMap['CLAUDE MAX'] || 120000;
-          paymentSource = 'Catálogo por nota (Claude Max)';
+        } else {
+          const rowNumInt = Number(c._rowNumber || c.rowNumber || 0);
+          const phoneValPayments = phoneDigits.length >= 7 ? (validatedPaymentsByPhone[phoneDigits] || []) : [];
+          const matchedValPayment =
+            (rowNumInt > 0 && validatedPaymentsList.find(vp => Number(vp.excel_row) === rowNumInt && matchesFamily(vp.platform))) ||
+            phoneValPayments.find(vp => matchesFamily(vp.platform));
+
+          if (matchedValPayment && Number(matchedValPayment.amount) > 0) {
+            const monthlyAmt = Math.round(Number(matchedValPayment.amount) / Math.max(1, Number(matchedValPayment.duration_months || 1)));
+            if (monthlyAmt > 0) {
+              price = monthlyAmt;
+              paymentSource = `Pago Validado ($${monthlyAmt.toLocaleString('es-CO')})`;
+            }
+          }
+          if (price <= 0) {
+            const obsAmtMatch = obsStr.match(/\(\$\s*([\d.]{5,9})\)/);
+            if (obsAmtMatch) {
+              const parsedObsAmt = parseInt(obsAmtMatch[1].replace(/\./g, ''), 10);
+              if (Number.isFinite(parsedObsAmt) && parsedObsAmt >= 5000) {
+                price = parsedObsAmt;
+                paymentSource = `Nota Excel ($${parsedObsAmt.toLocaleString('es-CO')})`;
+              }
+            }
+          }
+          if (price <= 0 && platKey === 'CLAUDE ULTRA' && /paga\s+(la\s+)?max\b/i.test(obsStr) && !/x5|5x/i.test(obsStr)) {
+            price = priceMap['CLAUDE MAX'] || 120000;
+            paymentSource = 'Catálogo por nota (Claude Max)';
+          }
         }
       }
 
@@ -1161,7 +1217,7 @@ async function calculateDailyAccounting() {
   Object.values(masterAccountsInventory).forEach(inv => {
     if (IMPLICIT_COST_PLATFORMS.has(inv.platform) || inv.platform === 'NETFLIX EXTRA') return;
     if (inv.occupied_slots === 0 && (!inv.has_password || inv.latest_exp_ms < todayRedFlagMs)) return;
-    const isAiPlat = inv.platform.includes('CLAUDE') || inv.platform.includes('GPT') || inv.platform.includes('CHATGPT') || (inv.platform === 'GEMINI');
+    const isAiPlat = inv.platform.includes('CLAUDE') || inv.platform.includes('GPT') || inv.platform.includes('CHATGPT') || inv.platform.includes('GEMINI');
     const costInfo = costMap[inv.platform] || { total_cost: 85000, profile_slots: inv.total_slots || 5, duration_days: 30 };
     if (!costInfo.total_cost || costInfo.total_cost <= 0) return;
     const monthlyAccountCost = Math.round(costInfo.total_cost * (30 / (costInfo.duration_days || 30)));
