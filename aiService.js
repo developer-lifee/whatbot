@@ -1579,7 +1579,11 @@ async function isPaymentReceipt(mediaData, chatHistory = "") {
       const isNonOtpErrorOrPlanScreen = [
         'error', 'restricción', 'restriccion', 'no puedes unirte', 'unirte a este plan',
         'plan familiar', 'límite', 'limite', 'invitación', 'invitacion',
-        'cuenta suspendida', 'suspendida', 'bloqueada'
+        'cuenta suspendida', 'suspendida', 'bloqueada',
+        'quién anda ahí', 'quien anda ahi', 'quién está ahí', 'quien esta ahi',
+        'editar perfiles', 'añadir perfil', 'anadir perfil', 'agregar perfil',
+        'selección de perfil', 'seleccion de perfil', 'selecciona tu perfil',
+        'pantalla de perfiles', 'perfiles de usuario'
       ].some(t => descLower.includes(t));
       const hasExplicitOtpTerms = [
         'código de inicio', 'codigo de inicio', 'código de verificación', 'codigo de verificacion',
@@ -1787,8 +1791,9 @@ async function generateEmpatheticFallback(messageContent, isMedia, chatHistory =
     precomputedMediaDescription
   );
   const isOnlySymbols = trimmedMsg.length > 0 && /^[?¿!¡\s\-_.,*#@]+$/.test(trimmedMsg);
+  const hasPriorHistory = Boolean(chatHistory && chatHistory.trim().length > 20 && /(Cliente|Bot|Asesor Humano)/i.test(chatHistory));
 
-  if (isOnlySymbols && !hasVisualOrMedia) {
+  if (isOnlySymbols && !hasVisualOrMedia && !hasPriorHistory) {
     let namePrompt = "";
     if (userStates && userId) {
       const stateData = userStates.get(userId);

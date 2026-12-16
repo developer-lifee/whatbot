@@ -10767,7 +10767,14 @@ REGLAS:
             const rawCodeScreenCheck = checks.find(c => c && c.isCodeScreen === true) || null;
             const credentialErrorCheck = checks.find(c => c && c.isCredentialError === true) || null;
             const codeScreenPlatform = (rawCodeScreenCheck && rawCodeScreenCheck.inferredPlatform) || (credentialErrorCheck && credentialErrorCheck.inferredPlatform) || checks.map(c => c && c.inferredPlatform).find(Boolean) || check.inferredPlatform || '';
-            const isCredentialOrNonOtpScreen = Boolean(credentialErrorCheck) || ['iptv', 'magis'].includes(String(codeScreenPlatform || '').toLowerCase());
+            const combinedProfileOcrText = `${cleanBody || ''} ${rawCodeScreenCheck?.ocrDescription || ''} ${check?.ocrDescription || ''}`.toLowerCase();
+            const isProfileSelectionScreen = [
+                'quién anda ahí', 'quien anda ahi', 'quién está ahí', 'quien esta ahi',
+                'editar perfiles', 'añadir perfil', 'anadir perfil', 'agregar perfil',
+                'selecciona tu perfil', 'pantalla de perfiles', 'perfiles de usuario',
+                'cuál es el mío', 'cual es el mio', 'cuál es mi perfil', 'cual es mi perfil'
+            ].some(kw => combinedProfileOcrText.includes(kw));
+            const isCredentialOrNonOtpScreen = Boolean(credentialErrorCheck) || isProfileSelectionScreen || ['iptv', 'magis'].includes(String(codeScreenPlatform || '').toLowerCase());
             const codeScreenCheck = !isCredentialOrNonOtpScreen ? rawCodeScreenCheck : null;
             const confirmedStage = codeScreenCheck && (codeScreenCheck.screenStage === 'pre_otp_action' || codeScreenCheck.screenStage === 'awaiting_code_input') ? codeScreenCheck.screenStage : null;
             const hasCodeScreenImage = Boolean(codeScreenCheck && confirmedStage);
@@ -12009,7 +12016,14 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
                 'código de verificación', 'codigo de verificacion', 'código de inicio', 'codigo de inicio'
             ].some(kw => fullOcrContext.includes(kw));
 
-        if (isActive2faCodeEntry && !isExplicitlyNot2fa && !isBillingOrPaymentErrorScreen && !isGeoOrVpnOrAppErrorScreen && !isNegatedCodeInBody && !isIncorrectPassword && !isPreCodeOptionsScreen && !isSalesOrCatalogInquiry && !isExpiredOrRenewalScreen && !isDateOrAccountQuery) {
+        const isProfileSelectionOcr = [
+            'quién anda ahí', 'quien anda ahi', 'quién está ahí', 'quien esta ahi',
+            'editar perfiles', 'añadir perfil', 'anadir perfil', 'agregar perfil',
+            'selecciona tu perfil', 'pantalla de perfiles', 'perfiles de usuario',
+            'cuál es el mío', 'cual es el mio', 'cuál es mi perfil', 'cual es mi perfil'
+        ].some(kw => fullOcrContext.includes(kw));
+
+        if (isActive2faCodeEntry && !isExplicitlyNot2fa && !isProfileSelectionOcr && !isBillingOrPaymentErrorScreen && !isGeoOrVpnOrAppErrorScreen && !isNegatedCodeInBody && !isIncorrectPassword && !isPreCodeOptionsScreen && !isSalesOrCatalogInquiry && !isExpiredOrRenewalScreen && !isDateOrAccountQuery) {
             isCodeRequestFromImage = true;
             console.log(`[BOT MEDIA OCR DETECTED IN FLOW] Pantalla activa de ingreso de código 2FA detectada. Enrutando a extractor Gmail.`);
         }
