@@ -3578,72 +3578,27 @@ app.post('/api/admin/tickets/resolve', async (req, res) => {
         if (last10) probablyFinishedTickets.delete(last10);
         if (normalized57) probablyFinishedTickets.delete(normalized57);
 
-        // Si el ticket resuelto corresponde a un corte o el cliente tiene filas con 'cortar' en Excel:
-        // - Si la fecha ya venció (o vence hoy), guardar respaldo histórico y dejar la casilla virgen (sin 'cortado') para no bloquear stock.
-        // - Si aún tiene días pagos vigentes a futuro, marcar 'no renueva - cortar al vencer (agente fecha)' sin usar 'cortado' para que no se oculte al vencer.
+        // Si el ticket resuelto corresponde a un corte o el cliente tiene filas con 'cortar' en Excel,
+        // actualizar la observación a 'cortado (agente fecha)' para evitar re-aperturas automáticas futuras
         if (category === 'Corte / Churn' || (stateData.advisorReason && stateData.advisorReason.includes('Corte'))) {
             try {
-                const { fetchRawData, updateExcelData, getTodayInBogota, getJsDateFromExcel } = require('./apiService');
+                const { fetchRawData, updateExcelData, getTodayInBogota } = require('./apiService');
                 const allRows = await fetchRawData().catch(() => []);
                 const todayB = getTodayInBogota ? getTodayInBogota() : new Date();
-                const todayMidnight = new Date(todayB.getFullYear(), todayB.getMonth(), todayB.getDate());
                 const dStr = todayB.toLocaleDateString('es-CO');
 
                 const clientRowsToUpdate = allRows.filter(r => {
                     const rP = String(r.numero || r.Numero || r.whatsapp || '').replace(/\D/g, '');
                     const obs = String(r.observaciones || '').toLowerCase();
-                    return last10 && rP.includes(last10) && (obs.includes('cortar') || obs.includes('corte')) && !obs.includes('cortado') && !obs.includes('cortar al vencer');
+                    return last10 && rP.includes(last10) && (obs.includes('cortar') || obs.includes('corte')) && !obs.includes('cortado');
                 });
 
                 for (const cr of clientRowsToUpdate) {
                     const rowNum = cr.rowNumber || cr._rowNumber;
-                    if (!rowNum) continue;
-
-                    const rawExp = cr.deben || cr.Columna4 || '';
-                    const expDateObj = rawExp && getJsDateFromExcel ? getJsDateFromExcel(rawExp) : null;
-                    let isExpiredOrDueToday = !expDateObj || isNaN(expDateObj.getTime());
-                    if (!isExpiredOrDueToday) {
-                        const expMidnight = new Date(expDateObj.getFullYear(), expDateObj.getMonth(), expDateObj.getDate());
-                        isExpiredOrDueToday = expMidnight.getTime() <= todayMidnight.getTime();
-                    }
-
-                    if (isExpiredOrDueToday) {
-                        const prevPhone = String(cr.numero || cr.Numero || cr.whatsapp || cleanPhone || '').replace(/\D/g, '');
-                        const prevStreaming = cr.Streaming || cr.Plataforma || '';
-                        const rawCustMail = String(cr['customer mail'] || cr.customer_mail || '').trim();
-                        const prevEmail = cr.correo || cr.Correo || rawCustMail || '';
-                        const prevProfile = `${cr.Nombre || ''} ${cr.Apellido || cr.apellido || ''}`.trim();
-                        const prevPin = cr['pin perfil'] || cr['Pin perfil'] || cr.pin || '';
-                        const prevVenc = cr.deben || cr.vencimiento || null;
-
-                        if (prevPhone && pool) {
-                            pool.query(
-                                `INSERT INTO excel_historical_records
-                                    (customer_phone, streaming_platform, account_email, profile_name, profile_pin, fecha_corte, vencimiento, payment_method, amount_paid, raw_row_json)
-                                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                                 ON DUPLICATE KEY UPDATE
-                                    fecha_corte = VALUES(fecha_corte),
-                                    profile_name = VALUES(profile_name),
-                                    raw_row_json = VALUES(raw_row_json)`,
-                                [prevPhone, prevStreaming, prevEmail, prevProfile, prevPin, dStr, prevVenc, 'Corte Ticket', 0, JSON.stringify(cr)]
-                            ).catch(hErr => console.warn('[Tickets Resolve] Error guardando respaldo histórico de corte:', hErr.message));
-                        }
-
-                        updateExcelData(rowNum, {
-                            Nombre: '',
-                            apellido: '',
-                            numero: '',
-                            whatsapp: '',
-                            deben: '',
-                            'customer mail': '',
-                            observaciones: ''
-                        }, { backgroundGraphSync: true })
-                            .then(() => console.log(`[Tickets Resolve] Fila ${rowNum} (${cleanPhone}) vencida: casilla liberada virgen al resolver Corte / Churn.`))
-                            .catch(err => console.error(`[Tickets Resolve] Error liberando fila ${rowNum} en Excel:`, err.message));
-                    } else {
-                        const newObs = `no renueva - cortar al vencer (${agentName} ${dStr})`;
-                        updateExcelData(rowNum, { observaciones: newObs }, { backgroundGraphSync: true })
-                            .then(() => console.log(`[Tickets Resolve] Fila ${rowNum} (${cleanPhone}) vigente hasta futuro: marcada "${newObs}"`))
+                    if (rowNum) {
+                        const newObs = `cortado (${agentName} ${dStr})`;
+                        updateExcelData(rowNum, { "observaciones": newObs })
+                            .then(() => console.log(`[Tickets Resolve] Fila ${rowNum} (${cleanPhone}) actualizada en Excel a: "${newObs}"`))
                             .catch(err => console.error(`[Tickets Resolve] Error actualizando fila ${rowNum} en Excel:`, err.message));
                     }
                 }
