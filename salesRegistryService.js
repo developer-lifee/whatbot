@@ -1017,8 +1017,8 @@ async function recordNewSale(userId, userState, paymentMethod, overrideMonths = 
                             const whatsappDigits = whatsappVal.replace(/\D/g, '');
 
                             // Si el cliente tiene un teléfono real conocido y la fila tiene otro teléfono diferente, pertenece a otra persona
-                            const userHasKnownPhone = userPhoneLast10 && userPhoneLast10.length === 10 && !isLid;
-                            if (userHasKnownPhone && (rowPhone.length >= 10 || whatsappDigits.length >= 10) && !rowPhone.includes(userPhoneLast10)) {
+                            const userHasKnownPhone = Boolean(userPhoneLast10 && userPhoneLast10.length === 10 && (!isLid || realPhone));
+                            if (userHasKnownPhone && ((rowPhone.length >= 10 && !rowPhone.includes(userPhoneLast10)) || (whatsappDigits.length >= 10 && !whatsappDigits.includes(userPhoneLast10)))) {
                                 return false;
                             }
 
