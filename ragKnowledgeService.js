@@ -285,10 +285,15 @@ function loadSourceDocuments() {
     id: 'master_payment_methods',
     source: 'system',
     category: 'Pagos',
-    title: 'Medios de Pago Oficiales',
+    title: 'Medios de Pago Oficiales (Colombia e Internacional / Tarjetas)',
     content: `MEDIOS DE PAGO OFICIALES DE SHEERIT STORE:
-- Llave Bre-V: 0087387259 (Nequi, Daviplata, Bancolombia, dale!, Lulo, apps bancarias con Bre-V). Entrega y validación automática inmediata ⚡.
-- Transferencias Nequi / Bancolombia por QR.`
+1. Colombia (sin recargo):
+   - Llave Bre-V: 0087387259 (Nequi, Daviplata, Bancolombia, dale!, Lulo, apps bancarias con Bre-V). Entrega y validación automática inmediata ⚡.
+   - Transferencias Nequi / Bancolombia por QR.
+2. Pagos Online y desde el Extranjero (México, EE. UU., España, Chile, Perú, etc.) o con Tarjeta Crédito/Débito / PSE:
+   - Pasarela Web Oficial Bold: disponible directamente en https://sheerit.co/software (botón "Pagar en Línea (Tarjeta / PSE)" para planes del Bot WhatsApp IA) y en https://sheerit.co/ (para streaming e IA).
+   - Acepta Visa/Mastercard internacionales convirtiendo automáticamente desde moneda extranjera (MXN, USD, EUR, etc.) a COP con entrega automática ⚡.
+   - NUNCA ofrezcas Nequi, Daviplata ni Llave Bre-V a clientes fuera de Colombia cuando ya indicaron otro país, ni inventes transferencias SWIFT.`
   });
 
   chunks.push({
@@ -356,6 +361,26 @@ function loadSourceDocuments() {
 1. Actualmente las ventas nuevas de YouTube Premium están SUSPENDIDAS indefinidamente (no hay stock para clientes nuevos).
 2. Queda prohibido cotizar, prometer o enviar medios de pago para compras nuevas de YouTube Premium.
 3. Únicamente se brinda soporte técnico, garantías (reposición gratis si está vigente) y renovaciones a clientes antiguos que ya tengan YouTube Premium activo.`
+  });
+
+  chunks.push({
+    id: 'master_whatsapp_business_bot_saas',
+    source: 'system',
+    category: 'Software y Bots IA',
+    title: 'Bot WhatsApp IA para Negocios y Tiendas (sheerit.co/software): Planes, API/QR, CRM y Pago Internacional',
+    content: `BOT WHATSAPP IA PARA NEGOCIOS Y TIENDAS (https://sheerit.co/software):
+1. REGLA PRIORITARIA: Ante preguntas generales como "¿cómo funciona el bot?", "¿quién amarra la API?", "CRM", "riesgo de baneo" o ventas/tiendas, presenta SIEMPRE este Bot para Negocios (NO ofrezcas el Bot Personal de $10.000/$20.000 salvo que pidan solo recordatorios personales).
+2. PLANES MENSUALES FIJOS (sin costos ocultos de Meta por conversación):
+   - Negocio Esencial ($60.000 COP/mes): 500 mensajes IA/mes, detección de anuncios Clic a WhatsApp, Modo Semiautomático y Módulo Automejorable con IA.
+   - Pro Tiendas & Audios ($90.000 COP/mes - Más elegido): 1.200 mensajes IA/mes, Flujos Audio+Imagen (envía notas de voz humanas sin "Reenviado" + fotos de catálogo), transcripción de notas de voz de clientes y 1 módulo avanzado GRATIS a elección (Pagos OCR IA, Cobros Automáticos, Ticketera, CRM/Sheets, Contabilidad o RPA 2FA).
+   - Scale & Multiagente ($140.000 COP/mes): 3.000 mensajes IA/mes, panel multiagente y 3 módulos avanzados GRATIS a elección.
+   - Prueba gratis de 20 mensajes IA disponible en https://sheerit.co/software.
+3. FAQ TÉCNICA (API, AMARRE DE NÚMERO, BANEO, CRM):
+   - Conexión por QR o código de 8 dígitos sobre tu propio WhatsApp Web real. El número NUNCA queda amarrado a Meta Business API ni a ningún CRM: si cancelas, cierras sesión y sigues usando tu WhatsApp normal.
+   - Riesgo de baneo bajo porque responde conversaciones reales entrantes sin hacer spam masivo; además incluye soporte técnico y migración sin perder datos.
+   - Conectable a Google Sheets, Excel, catálogo web y CRM.
+4. COMPRA EN LÍNEA (COLOMBIA E INTERNACIONAL):
+   - En https://sheerit.co/software el cliente puede armar su plan y pagar directo con "Pagar en Línea (Tarjeta / PSE)" vía Bold (acepta tarjetas internacionales Visa/Mastercard de México y otros países) o activar con Llave Bre-V 0087387259 en Colombia.`
   });
 
   return chunks;

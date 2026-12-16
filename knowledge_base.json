@@ -22,7 +22,7 @@
   "general_policies": {
     "refunds": "Los reembolsos aprobados se efectuarán 24 horas después de la disponibilidad de los agentes, ya que el equipo prioriza resolver problemas de soporte técnico urgentes. No se reembolsa dinero en efectivo por no funcionamiento o demoras en la entrega de productos si estos ya han sido efectivamente entregados al cliente; en su lugar, la diferencia de valor o saldo restante se guarda en su totalidad como un saldo a favor en la cuenta del cliente para comprar o renovar cualquier otra plataforma en Sheerit Store.",
     "renewals": "Apreciamos que confirmes tu renovación con antelación para mantener tus perfiles y listas intactos.",
-    "payments": "El método preferido y más rápido es QR Negocios para validación automática 24/7.",
+    "payments": "En Colombia el método más rápido sin recargo es Llave Bre-V (0087387259) o QR Negocios. Para compras con tarjeta de crédito/débito, PSE o clientes internacionales (México, EE. UU., España, etc.) está habilitada la pasarela oficial Bold directamente en https://sheerit.co/ y https://sheerit.co/software (botón 'Pagar en Línea (Tarjeta / PSE)'), que convierte automáticamente desde moneda extranjera y activa en segundos.",
     "data_privacy": "Al comprar en Sheerit Store, el cliente autoriza el tratamiento de sus datos personales (nombre, apellido, WhatsApp, localidad y operador telefónico) bajo la Ley 1581 de 2012 de Habeas Data de Colombia, únicamente para la gestión de su compra, validación de pagos y soporte técnico."
   },
   "support_protocol": {

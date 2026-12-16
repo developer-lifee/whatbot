@@ -1828,15 +1828,128 @@ async function approveBoldOrder(orderId) {
 
     const { recordNewSale, suggestFreeSlotsForManualItems } = require('./salesRegistryService');
 
-    let formattedPhone = (customerData.whatsapp || '').replace(/\D/g, '');
-    // Si empieza por 52 pero sigue con numeración celular de Colombia (300-359 con 10 dígitos locales)
-    if (formattedPhone.startsWith('52') && /^523[0-5]\d{8}$/.test(formattedPhone)) {
+    const rawWaInput = String(customerData.whatsapp || '').trim();
+    let formattedPhone = rawWaInput.replace(/\D/g, '');
+    // Solo anteponer 57 si es un celular colombiano de 10 dígitos (3XX...) y no trae prefijo +52 explícito
+    if (formattedPhone.startsWith('52') && /^523[0-5]\d{8}$/.test(formattedPhone) && !rawWaInput.startsWith('+52')) {
         console.log(`[Bold Approve] 🇨🇴 Corrigiendo prefijo erróneo 52 a 57 para celular colombiano: ${formattedPhone}`);
         formattedPhone = '57' + formattedPhone.slice(2);
-    } else if (formattedPhone.length === 10 && !formattedPhone.startsWith('57') && !formattedPhone.startsWith('52')) {
+    } else if (/^3\d{9}$/.test(formattedPhone)) {
         formattedPhone = '57' + formattedPhone;
     }
     const numericPhone = parseInt(formattedPhone) || 0;
+
+    // Flujo dedicado para planes SaaS del Bot WhatsApp IA (sheerit.co/software y /modulos)
+    const isSaasBotOrder = /bot\s+whatsapp\s+ia/i.test(customerData.platformName || '') && !/bot\s+personal/i.test(customerData.platformName || '');
+    if (isSaasBotOrder) {
+        const saasBotManager = require('./services/saasBotManager');
+        await saasBotManager.ensureSaasBotTables();
+
+        const platText = String(customerData.platformName || 'Bot WhatsApp IA');
+        const platLowerSaas = platText.toLowerCase();
+        const monthlyLimit = platLowerSaas.includes('scale') ? 3000 : (platLowerSaas.includes('pro') ? 1200 : 500);
+        let saasDurationMonths = 1;
+        if (platLowerSaas.includes('12 meses') || platLowerSaas.includes('anual')) saasDurationMonths = 12;
+        else if (platLowerSaas.includes('6 meses') || platLowerSaas.includes('semestral')) saasDurationMonths = 6;
+        else if (platLowerSaas.includes('3 meses') || platLowerSaas.includes('trimestral')) saasDurationMonths = 3;
+        const durationDays = 30 * saasDurationMonths;
+
+        const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+        const pickBlock = (len) => Array.from(crypto.randomBytes(len), (b) => alphabet[b % alphabet.length]).join('');
+        let inviteCode = `SH-${pickBlock(4)}-${pickBlock(4)}`;
+        const [dupCode] = await pool.query('SELECT id FROM saas_bot_invite_codes WHERE code = ? LIMIT 1', [inviteCode]);
+        if (dupCode.length > 0) inviteCode = `SH-${pickBlock(4)}-${pickBlock(4)}`;
+
+        const amountPaid = Number(customerData.amount) || 0;
+        const clientFullName = `${customerData.firstName || ''} ${customerData.lastName || ''}`.trim() || 'Cliente Web';
+        const todayBogota = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Bogota' }).format(new Date());
+        let cashFlowEntryId = null;
+        if (amountPaid > 0) {
+            const desc = `Pago Web Bold Bot WhatsApp SaaS (${platText}) - ${clientFullName} (${formattedPhone || customerData.email || orderId}) [Código: ${inviteCode}]`;
+            const [cfRes] = await pool.query(
+                'INSERT INTO cash_flow_entries (type, platform, amount, description, entry_date, is_automated) VALUES (?, ?, ?, ?, ?, ?)',
+                ['income', 'BOT SAAS', amountPaid, desc, todayBogota, 1]
+            );
+            cashFlowEntryId = cfRes.insertId;
+        }
+
+        await pool.query(
+            `INSERT INTO saas_bot_invite_codes
+             (code, plan_name, amount_paid, monthly_message_limit, duration_days, client_hint, cash_flow_entry_id)
+             VALUES (?, ?, ?, ?, ?, ?, ?)`,
+            [inviteCode, platText.slice(0, 80), amountPaid, monthlyLimit, durationDays, `${clientFullName} (${formattedPhone || customerData.email || ''})`.slice(0, 150), cashFlowEntryId]
+        );
+
+        await pool.query(
+            'INSERT INTO web_sales_approved (order_id, firstName, lastName, email, whatsapp, platformName, amount, numbersStr, createdAt, payment_link) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            [
+                orderId,
+                customerData.firstName || '',
+                customerData.lastName || '',
+                customerData.email || '',
+                customerData.whatsapp || '',
+                customerData.platformName || '',
+                amountPaid,
+                customerData.numbersStr || '',
+                customerData.createdAt ? new Date(customerData.createdAt) : null,
+                customerData.payment_link || null
+            ]
+        );
+        await pool.query('DELETE FROM web_sales_pending WHERE order_id = ?', [orderId]);
+
+        try {
+            if (client && client.pupPage) {
+                await ensureWWebJSInjected(client);
+            }
+            const last10 = formattedPhone.slice(-10);
+            let targetJid = formattedPhone ? `${formattedPhone}@c.us` : null;
+            if (last10.length >= 10) {
+                const [lidRows] = await pool.query(
+                    "SELECT chat_id FROM chats WHERE (customer_phone = ? OR customer_phone LIKE ?) ORDER BY last_message_time DESC LIMIT 1",
+                    [formattedPhone, `%${last10}`]
+                ).catch(() => [[]]);
+                if (lidRows && lidRows[0]?.chat_id) {
+                    targetJid = lidRows[0].chat_id;
+                }
+            }
+            const welcomeMsg =
+                `¡Hola ${customerData.firstName || clientFullName}! 👋🎉\n\n` +
+                `Confirmamos tu pago exitoso por *${platText}*.\n\n` +
+                `🔑 *Tu Código de Activación:* \`${inviteCode}\`\n` +
+                `📅 *Vigencia:* ${durationDays} días (${monthlyLimit.toLocaleString('es-CO')} mensajes IA/mes)\n\n` +
+                `🚀 *Cómo activar tu bot ahora mismo:*\n` +
+                `1. Ingresa a 👉 https://sheerit.co/mi-bot\n` +
+                `2. Pulsa *"Crear Cuenta"* e introduce tu código \`${inviteCode}\`\n` +
+                `3. Escanea el código QR (o código de 8 dígitos) desde tu WhatsApp\n\n` +
+                `Si necesitas ayuda configurando tus flujos o instrucciones, escríbenos por aquí. ¡Bienvenido a Sheerit! 🤖✨`;
+
+            if (targetJid && client && client.sendMessage) {
+                await client.sendMessage(targetJid, welcomeMsg).catch(async (err) => {
+                    if (formattedPhone && targetJid !== `${formattedPhone}@c.us`) {
+                        await client.sendMessage(`${formattedPhone}@c.us`, welcomeMsg).catch(() => {});
+                    } else {
+                        console.warn(`[Bold Approve SaaS] No se pudo enviar WhatsApp a ${targetJid}:`, err.message);
+                    }
+                });
+            }
+            if (GROUP_ID && client && client.sendMessage) {
+                const adminMsg =
+                    `🎉 *NUEVA VENTA BOT WHATSAPP IA SAAS (BOLD)*\n` +
+                    `👤 Cliente: ${clientFullName}\n` +
+                    `📱 WhatsApp: +${formattedPhone || 'N/A'}\n` +
+                    `📧 Correo: ${customerData.email || 'N/A'}\n` +
+                    `📦 Plan: *${platText}*\n` +
+                    `💰 Total pagado: *$${amountPaid.toLocaleString('es-CO')} COP*\n` +
+                    `🔑 Código generado: \`${inviteCode}\` (${monthlyLimit} msgs / ${durationDays}d)\n` +
+                    `✅ Ya quedó registrado en Flujo de Caja y enviado para activación en https://sheerit.co/mi-bot.`;
+                await client.sendMessage(GROUP_ID, adminMsg).catch(() => {});
+            }
+        } catch (saasNotifyErr) {
+            console.warn(`[Bold Approve SaaS] Error notificando compra ${orderId}:`, saasNotifyErr.message);
+        }
+
+        return { status: 'APPROVED', sale: customerData, deliveryResults: [{ status: 'success', name: platText, inviteCode }] };
+    }
 
     const isRenewalOrder = Boolean(Number(customerData.is_renewal));
     const parsedTargetRow = parseInt(customerData.target_row, 10);
