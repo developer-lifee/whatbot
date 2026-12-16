@@ -1695,13 +1695,14 @@ app.post('/api/admin/client/cut-service', express.json(), async (req, res) => {
         if (leaveSlotVirgin) {
             updatePayload = {
                 "Nombre": "",
-                "Apellido": "",
+                "apellido": "",
                 "numero": "",
                 "whatsapp": "",
                 "deben": "",
+                "customer mail": "",
                 "observaciones": ""
             };
-            console.log(`[Admin Cut Service] Dejando casilla virgen en fila ${targetRow} (Nombre, teléfono y vencimiento completamente vacíos)`);
+            console.log(`[Admin Cut Service] Dejando casilla virgen en fila ${targetRow} (Nombre, apellido, teléfono, correo de cliente y vencimiento completamente vacíos)`);
         } else {
             updatePayload = { "observaciones": obsValue };
             console.log(`[Admin Cut Service] Marcando corte en fila ${targetRow}: "${obsValue}"`);
@@ -1947,7 +1948,7 @@ app.post('/api/admin/client/cut-services-batch', express.json(), async (req, res
                 }
 
                 const updatePayload = leaveSlotVirgin
-                    ? { Nombre: '', Apellido: '', numero: '', whatsapp: '', deben: '', observaciones: '' }
+                    ? { Nombre: '', apellido: '', numero: '', whatsapp: '', deben: '', 'customer mail': '', observaciones: '' }
                     : { observaciones: obsValue };
 
                 await updateExcelData(targetRow, updatePayload, { backgroundGraphSync: true });
