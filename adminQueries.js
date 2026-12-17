@@ -167,8 +167,8 @@ async function processAdminQuery(message, query, userStates, client, adminState 
 
         if (cleanQuery === 'haz los cobros' || cleanQuery === 'inicia cobranza' || cleanQuery === 'cobros automáticos') {
             const { handleAutoCobros } = require('./billingService');
-            const GROUP_ID = '120363102144405222@g.us'; // ID del grupo admin
-            await handleAutoCobros(message, GROUP_ID, userStates, {}, client);
+            const targetChat = message.from || '120363102144405222@g.us';
+            await handleAutoCobros(message, targetChat, userStates, global.pendingConfirmations || null, client);
             return;
         }
 
@@ -751,8 +751,8 @@ async function processAdminQuery(message, query, userStates, client, adminState 
 
             } else if (action === 'auto_cobros') {
                 const { handleAutoCobros } = require('./billingService');
-                const GROUP_ID = '120363102144405222@g.us';
-                await handleAutoCobros(message, GROUP_ID, userStates, {}, client);
+                const targetChat = message.from || '120363102144405222@g.us';
+                await handleAutoCobros(message, targetChat, userStates, global.pendingConfirmations || null, client);
                 return;
             } else if (action === 'list_functions' || action === 'explain_last_action') {
                 const { handleAdminSuggestions } = require('./adminService');

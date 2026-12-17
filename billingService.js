@@ -2482,7 +2482,7 @@ async function handleAutoCobros(message, userId, userStates, pendingConfirmation
     }
 
     const forceResend = /\b(forzar|force|repetir)\b/i.test(String(message?.body || ''));
-    if (!forceResend && !message?.isScheduledCron && toCharge.length > 0 && pendingConfirmations) {
+    if (!forceResend && !message?.isScheduledCron && toCharge.length > 0 && pendingConfirmations && typeof pendingConfirmations.set === 'function') {
       const todayIso = getBogotaTodayIso();
       const sentTodaySet = loadBillingSentTodaySet(todayIso);
       const alreadyBilledCount = toCharge.filter(r => hasClientBeenBilledToday(r.phone, userStates, todayIso, sentTodaySet)).length;
