@@ -8695,13 +8695,14 @@ REGLAS:
                                         ? (matchedPlan && matchedPlan.name && !String(matchedPlat.name).toLowerCase().includes(String(matchedPlan.name).toLowerCase()) ? `${matchedPlat.name} - ${matchedPlan.name}` : matchedPlat.name)
                                         : check.inferredPlatform;
                                     const durationMult = (Number(curState.durationMonths) > 1) ? Number(curState.durationMonths) : 1;
-                                    curState.isRenewal = false;
+                                    const hasExplicitRenewalIntent = /\b(renovar|renovaci[oó]n|saldo|restante|faltante)\b/i.test(receiptContextText) && !isExplicitAdditionalNew;
+                                    curState.isRenewal = Boolean(curState.isRenewal || (hasExplicitRenewalIntent && !curState.thirdPartyAccount));
                                     curState.fromOcrReconstruction = true;
                                     curState.explicitPlatformFromText = check.inferredPlatform;
                                     curState.items = [{ name: itemName, platform: matchedPlat || { name: check.inferredPlatform }, chosenPlan: matchedPlan || undefined, price: inferredPrice, quantity: 1 }];
                                     curState.total = inferredPrice > 0 ? (inferredPrice * durationMult) : (curState.total || 0);
                                     curState.realPhone = curState.realPhone || realPhone || String(lookupPhone).replace(/\D/g, '');
-                                    console.log(`[Payment Receipt Universal Bypass] 🛒 Contexto de compra nueva reconstruido desde OCR para @${userId}: ${itemName} (${durationMult} mes(es), Total esperado: ${curState.total})`);
+                                    console.log(`[Payment Receipt Universal Bypass] 🛒 Contexto de ${curState.isRenewal ? 'renovación' : 'compra nueva'} reconstruido desde OCR para @${userId}: ${itemName} (${durationMult} mes(es), Total esperado: ${curState.total})`);
                                     if (curState.thirdPartyAccount) {
                                         console.log(`[Payment Receipt Universal Bypass] 👤 Pago de cuenta de tercero o credenciales explícitas detectadas para @${userId} (${itemName}). Escalando a revisión manual para evitar renovación cruzada.`);
                                         const holdThirdParty = { ...curState, state: 'waiting_human', waiting_human_mode: 'advisor', lastPaymentReceiptAt: Date.now() };
@@ -15643,18 +15644,22 @@ async function handleAwaitingPaymentConfirmation(message, userId, isMedia = fals
                                 (stateData && (stateData.clientName || stateData.name)) ||
                                 (message && message._data && message._data.notifyName) ||
                                 null;
-                            gmailMatch = await findMatchingPayment(totalPaidSoFar, 60, userId, {
+                            const gmailSearchOpts = {
                                 reference: (receiptCheck && receiptCheck.ref) || check.transactionReference || null,
                                 receiptDateISO: (receiptCheck && receiptCheck.receiptDateISO) || check.receiptDate || null,
                                 bank: check.bank || null,
                                 payerName
-                            });
+                            };
+                            gmailMatch = await findMatchingPayment(currentAmount, 60, userId, gmailSearchOpts);
+                            if ((!gmailMatch || !gmailMatch.id) && previousPaid > 0 && totalPaidSoFar !== currentAmount) {
+                                gmailMatch = await findMatchingPayment(totalPaidSoFar, 60, userId, gmailSearchOpts);
+                            }
                         } catch (gmErr) {
                             console.warn('[AUTO-VALIDATE] Error consultando Gmail Match:', gmErr.message);
                         }
 
                         if (!gmailMatch || !gmailMatch.id) {
-                            console.log(`[AUTO-VALIDATE] ⚠️ Comprobante con llave/QR detectado por OCR ($${totalPaidSoFar}), pero SIN confirmación en Gmail. Pasando a revisión manual de asesores.`);
+                            console.log(`[AUTO-VALIDATE] ⚠️ Comprobante con llave/QR detectado por OCR (${currentAmount} / acumulado ${totalPaidSoFar}), pero SIN confirmación en Gmail. Pasando a revisión manual de asesores.`);
                         } else {
                             console.log(`[AUTO-VALIDATE] ✅ Llave, monto y Gmail Match válidos (ID: ${gmailMatch.id}). Ejecutando entrega automática...`);
                             await markPaymentReferenceUsed(receiptCheck.ref, userId, check.amount);
