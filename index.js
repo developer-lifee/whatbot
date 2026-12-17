@@ -8547,13 +8547,14 @@ REGLAS:
     // 0. BYPASS UNIVERSAL DE COMPROBANTE DE PAGO:
     // Si el cliente envía una imagen de comprobante bancario (ej: respondiendo a un cobro de corte manual de asesor),
     // el bot NUNCA debe silenciarse. Debe validar y procesar el pago de inmediato.
+    const isAllowedReceiptMsg = (m) => m && !['video', 'ptt', 'audio', 'sticker'].includes(m.type) && (m.type === 'image' || m.type === 'document' || m.hasMedia);
     let receiptMediaMessage = (isMedia || message.hasMedia)
-        ? (effectiveMessages.find(m => m.hasMedia || m.type === 'image' || m.type === 'document') || message)
+        ? (effectiveMessages.find(m => isAllowedReceiptMsg(m)) || (isAllowedReceiptMsg(message) ? message : null))
         : null;
     if (!receiptMediaMessage && message.hasQuotedMsg && /^[?¿!¡\s\-_.,*#@]+$/.test((message.body || '').trim())) {
         try {
             const quotedMsg = await message.getQuotedMessage();
-            if (quotedMsg && (quotedMsg.hasMedia || quotedMsg.type === 'image' || quotedMsg.type === 'document')) {
+            if (isAllowedReceiptMsg(quotedMsg)) {
                 receiptMediaMessage = quotedMsg;
             }
         } catch (_) {}
@@ -8562,9 +8563,10 @@ REGLAS:
         try {
             const media = await downloadMediaWithRetry(receiptMediaMessage);
             if (media && media.data && media.mimetype) {
-                const cleanMime = media.mimetype.split(';')[0].trim();
-                const isAudio = receiptMediaMessage.type === 'ptt' || receiptMediaMessage.type === 'audio' || cleanMime.startsWith('audio/');
-                if (!isAudio) {
+                const cleanMime = media.mimetype.split(';')[0].trim().toLowerCase();
+                const isExcludedType = ['video', 'ptt', 'audio', 'sticker'].includes(receiptMediaMessage.type);
+                const isAllowedReceiptMime = cleanMime.startsWith('image/') || cleanMime === 'application/pdf';
+                if (!isExcludedType && isAllowedReceiptMime) {
                     const { isPaymentReceipt } = require('./aiService');
                     const hist = await getChatHistoryText(message, 10);
                     const singleMediaObj = { data: media.data, mimeType: cleanMime };
@@ -15292,7 +15294,13 @@ async function handleAwaitingPaymentConfirmation(message, userId, isMedia = fals
         body === 'ya' || body.startsWith('ya ') ||
         body === 'hecho' || body === 'ok listo';
 
-    const hasReceiptMedia = Boolean(message.hasMedia || (isMedia && singleMediaData) || (precomputedCheck && precomputedCheck.isReceipt));
+    const isUnsupportedReceiptType = ['video', 'ptt', 'audio', 'sticker'].includes(message.type);
+    const singleMimeLower = String((singleMediaData && (singleMediaData.mimeType || singleMediaData.mimetype)) || '').split(';')[0].trim().toLowerCase();
+    const isSingleMediaReceiptMime = !singleMimeLower || singleMimeLower.startsWith('image/') || singleMimeLower === 'application/pdf';
+    let hasReceiptMedia = Boolean(
+        (precomputedCheck && precomputedCheck.isReceipt) ||
+        (!isUnsupportedReceiptType && ((message.hasMedia && (!singleMediaData || isSingleMediaReceiptMime)) || (isMedia && singleMediaData && isSingleMediaReceiptMime)))
+    );
 
     // Si el cliente afirma haber pagado pero NO envió imagen/comprobante, solicitar el comprobante de inmediato
     if (!hasReceiptMedia && isExplicitPaymentText) {
@@ -15306,16 +15314,26 @@ async function handleAwaitingPaymentConfirmation(message, userId, isMedia = fals
         if (!singleMediaData && message.hasMedia) {
             try {
                 const downloaded = await downloadMediaWithRetry(message);
-                if (downloaded && downloaded.data) {
+                const dlMime = String((downloaded && downloaded.mimetype) || '').split(';')[0].trim().toLowerCase();
+                if (downloaded && downloaded.data && (dlMime.startsWith('image/') || dlMime === 'application/pdf')) {
                     singleMediaData = {
                         data: downloaded.data,
-                        mimeType: downloaded.mimetype || 'image/jpeg',
-                        mimetype: downloaded.mimetype || 'image/jpeg'
+                        mimeType: dlMime,
+                        mimetype: dlMime
                     };
+                } else if (downloaded && dlMime) {
+                    console.log(`[AUTO-VALIDATE] Media ignorado por tipo no válido para comprobante (${dlMime}) en ${userId}.`);
+                    hasReceiptMedia = false;
                 }
             } catch (dlErr) {
                 console.warn(`[AUTO-VALIDATE] No se pudo descargar media en awaiting_payment_confirmation:`, dlErr.message);
             }
+        }
+        if (!hasReceiptMedia) {
+            const { getChatHistoryText } = require('./salesService');
+            const historyText = await getChatHistoryText(message);
+            await processFallbackWithEscalation(message, userId, isMedia, singleMediaData, historyText);
+            return;
         }
 
         // --- INTENTO DE VALIDACIÓN AUTOMÁTICA POR IMAGEN ---
