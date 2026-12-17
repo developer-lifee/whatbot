@@ -3770,7 +3770,7 @@ app.post('/api/admin/tickets/resolve', async (req, res) => {
 
         // Si el ticket resuelto corresponde a un corte o el cliente tiene filas con 'cortar' en Excel,
         // actualizar la observación a 'cortado (agente fecha)' para evitar re-aperturas automáticas futuras
-        if (category === 'Corte / Churn' || (stateData.advisorReason && stateData.advisorReason.includes('Corte'))) {
+        if (category === 'Corte / Churn' || (mergedMeta?.advisorReason && mergedMeta.advisorReason.includes('Corte'))) {
             try {
                 const { fetchRawData, updateExcelData, getTodayInBogota } = require('./apiService');
                 const allRows = await fetchRawData().catch(() => []);
@@ -3860,7 +3860,8 @@ app.post('/api/admin/tickets/resolve', async (req, res) => {
 
         res.json({ success: true, message });
     } catch (e) {
-        res.status(500).json({ error: e.message });
+        console.error('[Tickets Resolve] Error resolviendo ticket:', e);
+        res.status(500).json({ success: false, message: e.message || 'Error interno al resolver el ticket', error: e.message });
     }
 });
 
