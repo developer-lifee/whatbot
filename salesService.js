@@ -392,14 +392,41 @@ async function handleSubscriptionInterest(message, userId, userStates, client, G
   let nonImmediatePlats = [];
 
   for (const s of selectedItems) {
-    const planName = s.chosenPlan ? `${s.platform.name} ${s.chosenPlan.name}` : s.platform.name;
-    const avail = await getPlatformAvailability(planName);
-    if (avail.available === false && !isRenewalIntent) {
-      unavailableItems.push({ item: s, reason: avail.reason || 'Sin disponibilidad en este momento' });
+    if (!s.chosenPlan && Array.isArray(s.platform.plans) && s.platform.plans.length > 1) {
+      let hasAnyAvailablePlan = false;
+      let hasImmediatePlan = false;
+      let lastReason = 'Sin disponibilidad en este momento';
+
+      for (const pl of s.platform.plans) {
+        const plAvail = await getPlatformAvailability(`${s.platform.name} ${pl.name}`);
+        if (plAvail.available !== false) {
+          hasAnyAvailablePlan = true;
+          if (plAvail.immediate) {
+            hasImmediatePlan = true;
+          }
+        } else if (plAvail.reason) {
+          lastReason = plAvail.reason;
+        }
+      }
+
+      if (!hasAnyAvailablePlan && !isRenewalIntent) {
+        unavailableItems.push({ item: s, reason: lastReason });
+      } else {
+        availableItems.push(s);
+        if (!hasImmediatePlan && !isRenewalIntent) {
+          nonImmediatePlats.push(s.platform.name);
+        }
+      }
     } else {
-      availableItems.push(s);
-      if (!avail.immediate && !isRenewalIntent) {
-        nonImmediatePlats.push(s.platform.name);
+      const planName = s.chosenPlan ? `${s.platform.name} ${s.chosenPlan.name}` : s.platform.name;
+      const avail = await getPlatformAvailability(planName);
+      if (avail.available === false && !isRenewalIntent) {
+        unavailableItems.push({ item: s, reason: avail.reason || 'Sin disponibilidad en este momento' });
+      } else {
+        availableItems.push(s);
+        if (!avail.immediate && !isRenewalIntent) {
+          nonImmediatePlats.push(s.platform.name);
+        }
       }
     }
   }
@@ -418,43 +445,57 @@ async function handleSubscriptionInterest(message, userId, userStates, client, G
       return `${pName} ${plName}`;
     };
 
-    // Buscar si la plataforma tiene planes con stock disponible
-    const alternatives = [];
+    const allGenericQueries = unavailableItems.every(u => !u.item.chosenPlan);
+
+    // Separar los planes de cada plataforma en disponibles y agotados
+    const availablePlans = [];
+    const soldOutPlans = [];
     for (const u of unavailableItems) {
       if (u.item.platform && Array.isArray(u.item.platform.plans)) {
         for (const pl of u.item.platform.plans) {
           if (!u.item.chosenPlan || pl.id !== u.item.chosenPlan.id) {
             const plAvail = await getPlatformAvailability(`${u.item.platform.name} ${pl.name}`);
+            const numPrice = parseInt(pl.price) || 0;
+            const formatted = numPrice > 0 ? `$${numPrice.toLocaleString('es-CO')} COP` : `$${pl.price}`;
+            const cleanLabel = formatCleanPlanLabel(u.item.platform.name, pl.name);
+            const detailText = (pl.detalles || (Array.isArray(pl.characteristics) && pl.characteristics[0]) || '').trim();
+            const planEntry = { label: cleanLabel, price: formatted, details: detailText, platformName: u.item.platform.name };
+
             if (plAvail.available !== false) {
-              const numPrice = parseInt(pl.price) || 0;
-              const formatted = numPrice > 0 ? `$${numPrice.toLocaleString('es-CO')} COP` : `$${pl.price}`;
-              const cleanLabel = formatCleanPlanLabel(u.item.platform.name, pl.name);
-              const detailText = (pl.detalles || (Array.isArray(pl.characteristics) && pl.characteristics[0]) || '').trim();
-              alternatives.push({ label: cleanLabel, price: formatted, details: detailText, platformName: u.item.platform.name });
+              availablePlans.push(planEntry);
+            } else {
+              soldOutPlans.push(planEntry);
             }
           }
         }
       }
     }
 
-    const allGenericQueries = unavailableItems.every(u => !u.item.chosenPlan);
-
-    // Si el cliente preguntó en general (ej: "¿tienes Claude?") sin elegir un plan específico
-    // y SÍ hay planes disponibles de esa plataforma, responder positivamente listando los planes disponibles con explicación clara.
-    if (allGenericQueries && alternatives.length > 0) {
+    // Si el cliente preguntó en general (ej: "¿tienes Claude?" o "Gemini dime los planes") sin elegir un plan específico
+    // y SÍ hay planes disponibles o planes en catálogo, responder mostrando disponibles y también los agotados para informar todo el catálogo.
+    if (allGenericQueries && availablePlans.length > 0) {
       const platformNames = [...new Set(unavailableItems.map(u => u.item.platform.name))].join(', ');
       let availMsg = `🤖 ¡Sí! Hoy tenemos disponible *${platformNames}* en los siguientes planes:\n\n`;
-      for (const alt of alternatives) {
+      for (const alt of availablePlans) {
         availMsg += `• *${alt.label}* — ${alt.price}\n`;
         if (alt.details) {
           availMsg += `  _${alt.details}_\n`;
         }
       }
-      const hasMultiplierNames = alternatives.some(a => /\d+\s*x\b/i.test(a.label));
+      if (soldOutPlans.length > 0) {
+        availMsg += `\n⏳ *Planes temporalmente sin cupos (agotados hoy):*\n`;
+        for (const so of soldOutPlans) {
+          availMsg += `• *${so.label}* — ${so.price}\n`;
+          if (so.details) {
+            availMsg += `  _${so.details}_\n`;
+          }
+        }
+      }
+      const hasMultiplierNames = [...availablePlans, ...soldOutPlans].some(a => /\d+\s*x\b/i.test(a.label));
       if (hasMultiplierNames) {
         availMsg += `\n💡 _Nota: los valores como "5x", "20x" o "50x" indican cuántas veces más mensajes y capacidad de uso tienes frente a una cuenta gratuita._\n`;
       }
-      availMsg += `\n¿Cuál de estos planes te gustaría activar? 😊`;
+      availMsg += `\n¿Cuál de estos planes disponibles te gustaría activar? 😊`;
       await message.reply(availMsg);
       return;
     }
@@ -464,12 +505,18 @@ async function handleSubscriptionInterest(message, userId, userStates, client, G
       unavailMsg += `• *${u.item.platform.name}${u.item.chosenPlan ? ' (' + u.item.chosenPlan.name + ')' : ''}* - ${u.reason}\n`;
     }
 
-    if (alternatives.length > 0) {
+    if (availablePlans.length > 0) {
       unavailMsg += `\n💡 *Opciones alternativas disponibles hoy:*\n`;
-      for (const alt of alternatives) {
+      for (const alt of availablePlans) {
         unavailMsg += `• *${alt.label}* — ${alt.price}${alt.details ? ` _(${alt.details})_` : ''}\n`;
       }
-      unavailMsg += `\n¿Te gustaría activar alguna de estas?`;
+      if (soldOutPlans.length > 0) {
+        unavailMsg += `\n⏳ *Otros planes temporalmente sin cupos:*\n`;
+        for (const so of soldOutPlans) {
+          unavailMsg += `• *${so.label}* — ${so.price}${so.details ? ` _(${so.details})_` : ''}\n`;
+        }
+      }
+      unavailMsg += `\n¿Te gustaría activar alguna de las opciones disponibles?`;
     } else {
       unavailMsg += `\nTe avisaremos tan pronto tengamos nuevos cupos disponibles. 😊`;
     }
@@ -726,10 +773,11 @@ async function showPlanSelection(message, userId, userStates) {
   const current = selected[currentIndex];
   const platform = current.platform;
 
-  // Filtrar planes deshabilitados según platform_availability.json y stock
+  // Filtrar planes deshabilitados según platform_availability.json y stock, conservando los agotados para informar al cliente
   const { getAvailabilityConfig, getPlatformAvailability } = require('./availabilityService');
   const config = getAvailabilityConfig();
   const availablePlans = [];
+  const unavailablePlans = [];
   for (const plan of platform.plans) {
       const planFullName = `${platform.name} ${plan.name}`;
       const normalizedName = planFullName.toLowerCase().trim();
@@ -741,11 +789,14 @@ async function showPlanSelection(message, userId, userStates) {
           });
       }
       if (configKey && config[configKey].immediate === false) {
+          unavailablePlans.push(plan);
           continue;
       }
       const avail = await getPlatformAvailability(planFullName);
       if (avail.available !== false) {
           availablePlans.push(plan);
+      } else {
+          unavailablePlans.push(plan);
       }
   }
 
@@ -779,7 +830,7 @@ async function showPlanSelection(message, userId, userStates) {
     return;
   }
 
-  if (availablePlans.length === 1) {
+  if (availablePlans.length === 1 && unavailablePlans.length === 0) {
     selected[currentIndex].chosenPlan = availablePlans[0];
     state.currentIndex++;
     await showPlanSelection(message, userId, userStates);
@@ -802,6 +853,15 @@ async function showPlanSelection(message, userId, userStates) {
       const formattedPrice = numPrice > 0 ? `$${numPrice.toLocaleString('es-CO')} COP` : `$${plan.price}`;
       reply += `*${idx + 1}.* ${plan.name} - ${formattedPrice}\n`;
   });
+
+  if (unavailablePlans.length > 0) {
+      reply += `\n⏳ *Temporalmente sin cupos:*\n`;
+      unavailablePlans.forEach((plan) => {
+          const numPrice = parseInt(plan.price) || 0;
+          const formattedPrice = numPrice > 0 ? `$${numPrice.toLocaleString('es-CO')} COP` : `$${plan.price}`;
+          reply += `• ${plan.name} - ${formattedPrice} _(Agotado)_\n`;
+      });
+  }
   
   if (warnings.length > 0) {
       reply += `\n⚠️ *Nota:* Para el plan *${warnings.join(', ')}*, la entrega/activación tomará un poco más de lo habitual y no será de inmediato. 😊`;
