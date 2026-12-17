@@ -8271,7 +8271,7 @@ async function baseProcessIncomingMessage(messages) {
         if (isAdminCommand || cleanBodyText.toLowerCase() === "@bot" || hasBotMention) {
             console.log(`[Admin] Comando o mención detectada de la propia cuenta: ${cleanBodyText}`);
             // Reactivar si estaba en waiting_human
-            if (currentState === 'waiting_human') {
+            if (currentState === 'waiting_human' && !isAdminGroupChat && !hasPendingCobrosConfirmation && !message.body?.toLowerCase().includes('@bot')) {
                 console.log(`[BOT MUTE] Reactivado por comando administrativo @bot.`);
                 userStates.delete(userId);
                 if (cleanPhoneJid) userStates.delete(cleanPhoneJid);
@@ -8769,7 +8769,15 @@ REGLAS:
         console.log(`[BOT MUTE BYPASS - OFFLINE] Fuera de horario de asesores y última intervención humana hace ${minsSinceHumanRaw.toFixed(1)} min para @${userId}. Dejando que el bot atienda el chat.`);
     }
 
-    if (effectiveHasRecentHuman && !isAwaitingNetflixOperator && currentState !== 'awaiting_code_account_selection' && !message.body?.toLowerCase().includes('@bot') && message.body?.trim().toLowerCase() !== 'menu') {
+    const isAdminGroupChat = String(originalChatJid || userId || '').includes('@g.us');
+    const cobrosLookupKey = originalChatJid || userId;
+    const hasPendingCobrosConfirmation = Boolean(
+        (pendingConfirmations.has(cobrosLookupKey) && (Date.now() - (pendingConfirmations.get(cobrosLookupKey)?.timestamp || 0) < 2 * 60 * 60 * 1000)) ||
+        (pendingConfirmations.has(userId) && (Date.now() - (pendingConfirmations.get(userId)?.timestamp || 0) < 2 * 60 * 60 * 1000)) ||
+        currentState === 'awaiting_cobros_confirmation'
+    );
+
+    if (effectiveHasRecentHuman && !isAdminGroupChat && !hasPendingCobrosConfirmation && !isAwaitingNetflixOperator && currentState !== 'awaiting_code_account_selection' && !message.body?.toLowerCase().includes('@bot') && message.body?.trim().toLowerCase() !== 'menu') {
         // En lugar de una lista de keywords frágil, usamos la IA para decidir si el mensaje
         // es algo que el bot puede resolver solo (credenciales, código 2FA, etc.)
         // Si la intención es claramente resoluble, el bot responde aunque haya un asesor activo.
@@ -8820,7 +8828,7 @@ REGLAS:
         }
     }
 
-    if (currentState === 'waiting_human') {
+    if (currentState === 'waiting_human' && !isAdminGroupChat && !hasPendingCobrosConfirmation && !message.body?.toLowerCase().includes('@bot')) {
         const mode = (currentStateData && typeof currentStateData === 'object') ? (currentStateData.waiting_human_mode || 'bot') : 'bot';
         const cleanInput = (message.body || '').trim().toLowerCase();
 
