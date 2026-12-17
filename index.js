@@ -9294,7 +9294,8 @@ REGLAS:
                         platformLower.includes('youtube') ||
                         platformLower.includes('microsoft') ||
                         platformLower.includes('office') ||
-                        platformLower.includes('apple') ||
+                        platformLower.includes('apple one') ||
+                        platformLower.includes('appleone') ||
                         platformLower.includes('extra');
 
                     // Detección flexible de campos

@@ -136,7 +136,7 @@ function isFamilyPlan(streamingName) {
   if (!streamingName) return false;
   const name = streamingName.toLowerCase();
   const familyKeywords = [
-    'youtube', 'microsoft', 'office', 'apple', 'spotify',
+    'youtube', 'microsoft', 'office', 'appleone', 'spotify',
     'apple one', 'extra', 'familiar', 'personal (tu correo)',
     'correo propio', 'tu correo', 'canje', 'invitacion', 'invitación'
   ];
