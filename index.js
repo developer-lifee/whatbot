@@ -41,6 +41,55 @@ function writeLog(filePath, text) {
     }
 }
 
+const partialPaymentsByUser = new Map();
+const PARTIAL_PAYMENT_TTL_MS = 24 * 60 * 60 * 1000;
+
+function getPartialPaymentKeys(userId, realPhone) {
+    const keys = [];
+    if (userId) keys.push(String(userId).trim());
+    const cleanPhone = String(realPhone || '').replace(/\D/g, '');
+    if (cleanPhone.length >= 7) keys.push(cleanPhone);
+    return [...new Set(keys)];
+}
+
+function getPartialPaymentsTotal(userId, realPhone) {
+    const now = Date.now();
+    for (const key of getPartialPaymentKeys(userId, realPhone)) {
+        const list = partialPaymentsByUser.get(key);
+        if (!Array.isArray(list) || list.length === 0) continue;
+        const valid = list.filter(p => (now - p.ts) <= PARTIAL_PAYMENT_TTL_MS && Number(p.amount) > 0);
+        if (valid.length !== list.length) {
+            if (valid.length > 0) partialPaymentsByUser.set(key, valid);
+            else partialPaymentsByUser.delete(key);
+        }
+        if (valid.length > 0) {
+            return valid.reduce((sum, p) => sum + Number(p.amount), 0);
+        }
+    }
+    return 0;
+}
+
+function recordPartialPayment(userId, realPhone, amount, ref) {
+    const numAmount = Number(amount) || 0;
+    if (numAmount <= 0) return;
+    const now = Date.now();
+    const cleanRef = ref ? String(ref).trim().toUpperCase() : null;
+    for (const key of getPartialPaymentKeys(userId, realPhone)) {
+        const existing = (partialPaymentsByUser.get(key) || []).filter(p => (now - p.ts) <= PARTIAL_PAYMENT_TTL_MS);
+        const isDup = cleanRef && existing.some(p => p.ref && p.ref === cleanRef);
+        if (!isDup) {
+            existing.push({ amount: numAmount, ref: cleanRef, ts: now });
+            partialPaymentsByUser.set(key, existing);
+        }
+    }
+}
+
+function clearPartialPayments(userId, realPhone) {
+    for (const key of getPartialPaymentKeys(userId, realPhone)) {
+        partialPaymentsByUser.delete(key);
+    }
+}
+
 function parseReceiptDateISO(check) {
     if (!check) return null;
     if (check.receiptDate && /^\d{4}-\d{2}-\d{2}$/.test(String(check.receiptDate).trim())) {
@@ -8665,10 +8714,24 @@ REGLAS:
                                 console.warn('[Payment Receipt Universal Bypass] Error reconstruyendo renovación desde Excel:', accErr.message);
                             }
                         }
-                        const nextState = { ...curState, state: 'awaiting_payment_confirmation', timestamp: Date.now() };
+                        const persistedPartial = getPartialPaymentsTotal(userId, curState.realPhone || realPhone);
+                        const currentOcrAmt = Number(check && check.amount) || 0;
+                        const expectedTotalForPartial = Math.max(0, Number(curState.total || 0) - Number(curState.saldo || 0));
+                        const restoredCheckAmount = persistedPartial > 0 ? persistedPartial : (Number(curState.checkAmount) || 0);
+                        if (restoredCheckAmount > 0 && !curState.checkAmount) {
+                            curState.checkAmount = restoredCheckAmount;
+                        }
+                        const nextState = { ...curState, checkAmount: restoredCheckAmount || curState.checkAmount || 0, state: 'awaiting_payment_confirmation', timestamp: Date.now() };
                         userStates.set(userId, nextState);
                         if (cleanPhoneJid) userStates.set(cleanPhoneJid, nextState);
                         await handleAwaitingPaymentConfirmation(message, userId, true, singleMediaObj, check);
+                        if (expectedTotalForPartial > 0 && currentOcrAmt > 0) {
+                            if ((restoredCheckAmount + currentOcrAmt) < (expectedTotalForPartial - 500)) {
+                                recordPartialPayment(userId, curState.realPhone || realPhone, currentOcrAmt, check && check.transactionReference);
+                            } else {
+                                clearPartialPayments(userId, curState.realPhone || realPhone);
+                            }
+                        }
                         return;
                     }
                 }
@@ -11037,7 +11100,8 @@ REGLAS:
                 }
 
                 let currentCheckAmount = check.amount || 0;
-                let previousCheckPaid = (stateData.checkAmount && stateData.checkAmount !== currentCheckAmount) ? stateData.checkAmount : 0;
+                let persistedPartialPaid = getPartialPaymentsTotal(userId, realPhone);
+                let previousCheckPaid = Math.max(Number(stateData.checkAmount || 0), persistedPartialPaid);
                 let totalPaidSoFar = previousCheckPaid + currentCheckAmount;
                 let leftoverAmount = 0;
                 let walletCreditAvailable = 0;
