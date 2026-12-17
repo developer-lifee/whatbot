@@ -8745,7 +8745,7 @@ REGLAS:
     // Si el cliente pide la llave, número de cuenta o medios de pago (ej. "Me confirma porfa el número", "a qué cuenta pago")
     const cleanInputBody = (combinedBody || message.body || '').trim().toLowerCase();
     const isAlreadyPaidStatement = /\b(te\s+cancel[eé]|ya\s+pagu[eé]|ya\s+transfer[ií]|te\s+transfer[ií]|te\s+consign[eé]|ya\s+consign[eé]|ah[ií]\s+te\s+mand[eé]|ya\s+te\s+mand[eé]|listo\s+el\s+pago)\b/i.test(cleanInputBody);
-    const isPaymentAccountRequest = /me\s*confirma.*(n[uú]mero|cuenta|llave)|n[uú]mero\s*de\s*(cuenta|nequi|bancolombia|daviplata)|cu[aá]l\s*es\s*la\s*llave|donde\s*(te\s*)?(transfiero|pago)|p[aá]same\s*la\s*llave|datos?\s*de\s*pago|medios?\s*de\s*pago|\bnequi\b|\bdaviplata\b|\bbancolombia\b|\bllave\b|\bbre-v\b|\bbrev\b/i.test(cleanInputBody) && !cleanInputBody.includes('falla') && !cleanInputBody.includes('caida') && !cleanInputBody.includes('pantalla');
+    const isPaymentAccountRequest = /me\s*confirma.*(n[uú]mero|cuenta|llave)|n[uú]mero\s*de\s*(cuenta|nequi|bancolombia|daviplata)|cu[aá]l\s*es\s*la\s*llave|(a\s+)?d[oó]nde\s+(te\s+|se\s+)?(los\s+|las\s+|lo\s+|la\s+|el\s+dinero\s+|la\s+plata\s+)?(transfiero|pago|paso|env[ií]o|mando|consigno|deposito|giro)|a\s+qu[eé]\s+(n[uú]mero|llave|cuenta)(\s+(te\s+|se\s+)?(los\s+|las\s+|lo\s+|la\s+)?(transfiero|pago|paso|env[ií]o|mando|consigno|deposito))?|p[aá]same\s*la\s*llave|datos?\s*de\s*pago|medios?\s*de\s*pago|\bnequi\b|\bdaviplata\b|\bbancolombia\b|\bllave\b|\bbre-v\b|\bbrev\b/i.test(cleanInputBody) && !cleanInputBody.includes('falla') && !cleanInputBody.includes('caida') && !cleanInputBody.includes('pantalla');
     if (isPaymentAccountRequest && !isMedia && !message.hasMedia && !isAlreadyPaidStatement) {
         console.log(`[Payment Request Universal Bypass] @${userId} solicita llave o datos de pago ("${message.body}"). Entregando medios de pago de inmediato.`);
         await sendPaymentMethodDetails(message, userId, null);
@@ -15118,6 +15118,10 @@ async function processPaymentSelection(message, userId, text, isMedia = false, s
                 finalMsg += "\n\n💡 *Tip de Renovación:* Si pagas con un método automático (como el QR, la Llave Bre-V o Bancolombia), tu renovación se procesará al instante. **¡Así no se te volverá a repetir este recordatorio de cobro ni un solo día más, ya que tu fecha de vencimiento se actualiza de inmediato!** ⚡🤖";
             }
             await message.reply(finalMsg);
+            userStates.set(userId, typeof state === 'string' ? { state: 'awaiting_payment_confirmation' } : { ...state, state: 'awaiting_payment_confirmation' });
+        } else if (/(a\s+)?d[oó]nde\s+(te\s+|se\s+)?(los\s+|las\s+|lo\s+|la\s+|el\s+dinero\s+|la\s+plata\s+)?(transfiero|pago|paso|env[ií]o|mando|consigno|deposito|giro)|a\s+qu[eé]\s+(n[uú]mero|llave|cuenta)|medios?\s*de\s*pago|datos?\s*de\s*pago|c[oó]mo\s+(te\s+)?pago/i.test(lowerText)) {
+            const state = userStates.get(userId) || {};
+            await sendPaymentMethodDetails(message, userId, null);
             userStates.set(userId, typeof state === 'string' ? { state: 'awaiting_payment_confirmation' } : { ...state, state: 'awaiting_payment_confirmation' });
         } else {
             // Usar la IA en vez del mensaje genérico terco (esto responde precios exactos gracias a aiService)
