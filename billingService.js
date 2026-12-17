@@ -1440,17 +1440,7 @@ async function adjustDurationToMatchAmount(stateData, paidAmount, userId) {
             }
         }
 
-        // 3. Probar si paidAmount es $4.000 (NETFLIX EXTRA / Miembro Extra)
-        if (Math.abs(paidAmount - 4000) < 500) {
-            console.log(`[Duration Adjuster] 🎯 Monto pagado $${paidAmount} es $4.000 (NETFLIX EXTRA).`);
-            stateData.items = [{ Streaming: 'NETFLIX EXTRA', price: 4000, name: 'NETFLIX EXTRA' }];
-            stateData.total = paidAmount;
-            stateData.isRenewal = false;
-            stateData.leftoverAmount = 0;
-            return;
-        }
-
-        // 4. Si el monto NO coincide con ninguna renovación ni extra, NO marcar arbitrariamente como renovación.
+        // 3. Si el monto NO coincide con ninguna renovación ni plan del catálogo, NO marcar arbitrariamente como renovación ni asumir NETFLIX EXTRA.
         console.log(`[Duration Adjuster] ⚠️ Monto pagado $${paidAmount} no coincide con renovación exacta del usuario.`);
     } catch (e) {
         console.error('[Duration Adjuster] Error en ajuste de duración:', e.message);
