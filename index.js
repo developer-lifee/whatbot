@@ -12765,7 +12765,8 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
 
                 if (detection.recoveredState === 'awaiting_payment_method') {
                     if (['pagar', 'comprar', 'renovar'].includes(detection.intent) || (detection.metadata && detection.metadata.paymentMethod)) {
-                        await handleAwaitingPaymentMethod(message, userId, false, null, inputToUse);
+                        const recoveryMedia = (typeof mediaData !== 'undefined' && Array.isArray(mediaData) && mediaData.length > 0) ? mediaData[0] : null;
+                        await handleAwaitingPaymentMethod(message, userId, Boolean(message.hasMedia || recoveryMedia), recoveryMedia, inputToUse);
                     } else {
                         await message.reply(`🤖 ¡Hola${foundName ? ' ' + foundName : ''}! Veo que estábamos en proceso de pago. ¿Por cuál medio deseas realizar la transferencia? (Nequi, Daviplata, Bancolombia, etc.)`);
                     }
@@ -14957,7 +14958,42 @@ async function handleAwaitingPaymentMethod(message, userId, isMedia = false, sin
         /^(ya|listo|hecho|ok\s*listo)(\s|$)/i.test((textToUse || '').trim());
 
     if (hasMediaFlag) {
-        return await handleAwaitingPaymentConfirmation(message, userId, true, singleMediaData);
+        let mediaToVerify = singleMediaData;
+        if (!mediaToVerify && message.hasMedia) {
+            try {
+                const downloaded = await downloadMediaWithRetry(message);
+                if (downloaded && downloaded.data) {
+                    mediaToVerify = {
+                        data: downloaded.data,
+                        mimeType: downloaded.mimetype || 'image/jpeg',
+                        mimetype: downloaded.mimetype || 'image/jpeg'
+                    };
+                }
+            } catch (dlErr) {
+                console.warn(`[Awaiting Payment Method] Error descargando media para validar OCR:`, dlErr.message);
+            }
+        }
+
+        if (mediaToVerify && mediaToVerify.data) {
+            try {
+                const { isPaymentReceipt } = require('./aiService');
+                const ocrCheck = await isPaymentReceipt(mediaToVerify, `El usuario está en awaiting_payment_method. Texto: "${textToUse}". Carrito: ${JSON.stringify(stateData.items || [])}.`);
+                if (ocrCheck && !ocrCheck.isReceipt && !ocrCheck.ocrError) {
+                    console.log(`[Awaiting Payment Method] Imagen recibida NO es comprobante de pago (${ocrCheck.extractedDetails || 'sin detalles'}). Evitando flujo de comprobante.`);
+                    if (ocrCheck.isCodeScreen) {
+                        await message.reply("🤖 La imagen que enviaste corresponde a una pantalla de inicio de sesión o código de verificación, no a un comprobante de pago. Si deseas continuar con tu compra, indícanos por cuál medio deseas pagar (Nequi, Daviplata, Bancolombia o Llave Bre-V). 😊");
+                        return;
+                    }
+                } else {
+                    return await handleAwaitingPaymentConfirmation(message, userId, true, mediaToVerify);
+                }
+            } catch (ocrErr) {
+                console.warn(`[Awaiting Payment Method] Error en OCR previo, delegando a confirmación:`, ocrErr.message);
+                return await handleAwaitingPaymentConfirmation(message, userId, true, mediaToVerify);
+            }
+        } else {
+            return await handleAwaitingPaymentConfirmation(message, userId, true, singleMediaData);
+        }
     }
 
     if (isPaymentAffirmation) {
@@ -15266,9 +15302,23 @@ async function handleAwaitingPaymentConfirmation(message, userId, isMedia = fals
     }
 
     if (hasReceiptMedia) {
+        if (!singleMediaData && message.hasMedia) {
+            try {
+                const downloaded = await downloadMediaWithRetry(message);
+                if (downloaded && downloaded.data) {
+                    singleMediaData = {
+                        data: downloaded.data,
+                        mimeType: downloaded.mimetype || 'image/jpeg',
+                        mimetype: downloaded.mimetype || 'image/jpeg'
+                    };
+                }
+            } catch (dlErr) {
+                console.warn(`[AUTO-VALIDATE] No se pudo descargar media en awaiting_payment_confirmation:`, dlErr.message);
+            }
+        }
 
         // --- INTENTO DE VALIDACIÓN AUTOMÁTICA POR IMAGEN ---
-        if (hasReceiptMedia && singleMediaData) {
+        if (hasReceiptMedia && (singleMediaData || (precomputedCheck && precomputedCheck.isReceipt))) {
             console.log(`[AUTO-VALIDATE] Imagen recibida en awaiting_payment_confirmation para ${userId}. Intentando OCR automático...`);
             try {
                 const { isPaymentReceipt } = require('./aiService');
