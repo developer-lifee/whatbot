@@ -505,6 +505,54 @@ async function generateWorkspaceDocument({ userId, filename, format, title = '',
     downloadUrl: `${publicBase}/api/claude-workspace/files/${docId}?t=${encodeURIComponent(token)}`
   };
 }
+const TASK_ANTHROPIC_TOOLS = [
+  {
+    name: 'update_task_list',
+    description:
+      'Crea o actualiza la lista de tareas visible para el usuario en trabajos largos (3 o más pasos, investigación, varios archivos o entregables). ' +
+      'Envía SIEMPRE la lista completa. Marca una sola tarea in_progress a la vez y márcala completed apenas termine. La última tarea debe ser verificar el trabajo.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        tasks: {
+          type: 'array',
+          description: 'Lista completa de tareas en orden.',
+          items: {
+            type: 'object',
+            properties: {
+              title: { type: 'string', description: 'Tarea en imperativo, breve.' },
+              status: { type: 'string', enum: ['pending', 'in_progress', 'completed'] }
+            },
+            required: ['title', 'status']
+          }
+        }
+      },
+      required: ['tasks']
+    }
+  }
+];
+
+function normalizeTaskList(raw) {
+  const list = Array.isArray(raw) ? raw : [];
+  return list
+    .slice(0, 30)
+    .map((t) => ({
+      title: String(t?.title || '').trim().slice(0, 200),
+      status: ['pending', 'in_progress', 'completed'].includes(t?.status) ? t.status : 'pending'
+    }))
+    .filter((t) => t.title);
+}
+
+function formatSourcesMarkdown(citationsMap) {
+  if (!citationsMap || citationsMap.size === 0) return '';
+  const lines = [];
+  for (const [url, title] of citationsMap) {
+    const safeTitle = String(title || url).replace(/[\[\]]/g, '').slice(0, 140);
+    lines.push(`- [${safeTitle}](${url})`);
+  }
+  return `\n\n**Fuentes:**\n${lines.join('\n')}`;
+}
+
 const AVG_TURN_INPUT_TOKENS = 2000;
 const AVG_TURN_OUTPUT_TOKENS = 600;
 const MAX_SINGLE_TURN_COST_USD = 2.0;
@@ -1482,6 +1530,8 @@ function buildClaudeSystemPrompt({
     `Fecha actual (Colombia): ${todayBogota}.`,
     'Tienes acceso nativo a internet en tiempo real mediante `web_search` (búsqueda web actualizada) y `web_fetch` (leer el contenido de cualquier URL pública o documentación), incluso cuando el usuario escribe desde el celular sin PC conectado. Úsalos siempre que necesites información actualizada, precios, noticias o revisar enlaces que comparta el usuario.',
     'Responde siempre en el idioma en el que te escriba el usuario (por defecto español claro y natural).',
+    'Para trabajos largos (3 o más pasos, investigación, varios archivos o entregables), llama primero a `update_task_list` con el plan, avanza tarea por tarea actualizando la lista y termina verificando el trabajo. Para preguntas rápidas no uses lista de tareas.',
+    'Cuando uses `web_search` o `web_fetch`, basa cada dato en lo que encontraste; el sistema agrega automáticamente la lista de fuentes al final, así que no la repitas.',
     'Cuando entregues código fuente completo o componentes HTML/SVG, colócalos dentro de bloques Markdown con su lenguaje explícito (```html, ```svg, ```tsx, ```python, etc.) para que el usuario pueda previsualizarlos en Artifacts. Para texto normal, listas o tablas, respóndelos directamente en Markdown (usa tablas Markdown estándar con | y ---; NO encierres texto normal ni tablas dentro de bloques ```text o ```plaintext).',
     'Cuando el usuario te pida generar, crear, redactar o exportar un documento descargable (Word .docx, PDF .pdf, Excel .xlsx, CSV, HTML, Markdown o TXT), llama SIEMPRE a la herramienta `create_document` para construir el archivo real e incluye en tu respuesta final el enlace Markdown exacto de descarga que te devuelva la herramienta (ej. [📥 Descargar documento.pdf](https://sheerit.co/api/claude-workspace/files/...)).'
   ];
@@ -3078,6 +3128,7 @@ function registerClaudeWorkspaceRoutes(app) {
       const combinedTools = [
         ...MEMORY_ANTHROPIC_TOOLS,
         ...DOCUMENT_ANTHROPIC_TOOLS,
+        ...TASK_ANTHROPIC_TOOLS,
         ...(webToolsActive ? WEB_SERVER_TOOLS : []),
         ...(browserToolsActive ? BROWSER_EXTENSION_ANTHROPIC_TOOLS : []),
         ...(pcToolsActive ? PC_BRIDGE_ANTHROPIC_TOOLS : []),
@@ -3141,7 +3192,9 @@ function registerClaudeWorkspaceRoutes(app) {
       let cacheReadTokens = 0;
       let webSearchRequests = 0;
       let useWebToolsForRequest = webToolsActive;
-      const maxToolSteps = hasAnyTools ? 15 : 1;
+      const maxToolSteps = hasAnyTools ? Math.max(1, Number(process.env.CLAUDE_MAX_TOOL_STEPS || 40)) : 1;
+      const citationsMap = new Map();
+      let currentTaskList = [];
 
       let lastStopReason = '';
       for (let step = 0; step < maxToolSteps; step += 1) {
@@ -3395,6 +3448,14 @@ function registerClaudeWorkspaceRoutes(app) {
                   }
                   sawServerToolThisStep = false;
                   stepBlocks[idx] = { type: 'text', text: cb.text || '' };
+                  if (Array.isArray(cb.citations)) {
+                    for (const c of cb.citations) {
+                      if (c && c.url && !citationsMap.has(c.url)) {
+                        citationsMap.set(c.url, c.title || c.url);
+                        sendSse({ type: 'citation', url: c.url, title: c.title || c.url, citedText: String(c.cited_text || '').slice(0, 300) });
+                      }
+                    }
+                  }
                 }
               } else if (evt.type === 'content_block_delta' && evt.delta) {
                 const idx = Number(evt.index ?? Math.max(0, stepBlocks.length - 1));
@@ -3414,6 +3475,12 @@ function registerClaudeWorkspaceRoutes(app) {
                   if (blk && blk.type === 'text') blk.text += evt.delta.text;
                   assistantText += evt.delta.text;
                   sendSse({ type: 'token', delta: evt.delta.text });
+                } else if (evt.delta.type === 'citations_delta' && evt.delta.citation) {
+                  const c = evt.delta.citation;
+                  if (c.url && !citationsMap.has(c.url)) {
+                    citationsMap.set(c.url, c.title || c.url);
+                    sendSse({ type: 'citation', url: c.url, title: c.title || c.url, citedText: String(c.cited_text || '').slice(0, 300) });
+                  }
                 } else if (evt.delta.type === 'input_json_delta' && evt.delta.partial_json) {
                   if (blk && (blk.type === 'tool_use' || blk.type === 'server_tool_use')) {
                     blk.partialJson += evt.delta.partial_json;
@@ -3538,6 +3605,13 @@ function registerClaudeWorkspaceRoutes(app) {
             } catch (memErr) {
               toolRes = { ok: false, error: memErr.message || 'No se pudo eliminar la memoria.' };
             }
+          } else if (tu.name === 'update_task_list') {
+            currentTaskList = normalizeTaskList(tu.input?.tasks);
+            sendSse({ type: 'tasks', tasks: currentTaskList });
+            const doneCount = currentTaskList.filter((t) => t.status === 'completed').length;
+            toolRes = currentTaskList.length
+              ? { ok: true, output: `Lista de tareas actualizada (${doneCount}/${currentTaskList.length} completadas). Continúa con la siguiente tarea sin esperar al usuario.` }
+              : { ok: false, error: 'La lista de tareas llegó vacía.' };
           } else if (tu.name === 'create_document') {
             try {
               const generated = await generateWorkspaceDocument({
@@ -3658,6 +3732,12 @@ function registerClaudeWorkspaceRoutes(app) {
             : '⚠️ Se completaron las consultas de herramientas pero el modelo no devolvió texto final. Escribe **"continúa"** para generar el resultado ahora.';
         assistantText = fallbackMsg;
         sendSse({ type: 'token', delta: fallbackMsg });
+      }
+
+      const sourcesMd = formatSourcesMarkdown(citationsMap);
+      if (sourcesMd && assistantText.trim()) {
+        assistantText += sourcesMd;
+        sendSse({ type: 'token', delta: sourcesMd });
       }
 
       if (assistantText.trim() || assistantThinking.trim()) {
