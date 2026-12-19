@@ -136,7 +136,7 @@ function isFamilyPlan(streamingName) {
   if (!streamingName) return false;
   const name = streamingName.toLowerCase();
   const familyKeywords = [
-    'youtube', 'microsoft', 'office', 'apple', 'spotify',
+    'youtube', 'microsoft', 'office', 'appleone', 'spotify',
     'apple one', 'extra', 'familiar', 'personal (tu correo)',
     'correo propio', 'tu correo', 'canje', 'invitacion', 'invitación'
   ];
@@ -1503,9 +1503,9 @@ Salida esperada en formato JSON estricto:
  */
 async function isPaymentReceipt(mediaData, chatHistory = "") {
   if (!mediaData) return { isReceipt: false, amount: null, bank: null, destinationKey: null, destinationName: null };
-  const mime = (mediaData.mimeType || "").toLowerCase();
-  // Un archivo de audio no es un comprobante de pago visual
-  if (mime.startsWith('audio/')) {
+  const mime = String(mediaData.mimeType || mediaData.mimetype || "").split(';')[0].trim().toLowerCase();
+  // Solo se aceptan imágenes o documentos PDF como comprobantes de pago (excluye videos, audios, stickers, etc.)
+  if (!mime.startsWith('image/') && mime !== 'application/pdf') {
     return { isReceipt: false, amount: null, bank: null, destinationKey: null, destinationName: null };
   }
 
