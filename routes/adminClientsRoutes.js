@@ -1209,6 +1209,57 @@ app.get('/api/admin/account-history', async (req, res) => {
     }
 });
 
+// Búsqueda libre en histórico por nombre, correo, teléfono o alias en raw_row_json (incluye registros antiguos sin teléfono)
+app.get('/api/admin/historical-search', async (req, res) => {
+    const q = String(req.query.q || '').trim();
+    if (!q || q.length < 2) {
+        return res.json({ success: true, rows: [] });
+    }
+    try {
+        const cleanDigits = q.replace(/\D/g, '');
+        const likeQ = `%${q.toLowerCase()}%`;
+        const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 100, 1), 300);
+
+        const conditions = [
+            'LOWER(COALESCE(h.profile_name, "")) LIKE ?',
+            'LOWER(COALESCE(h.account_email, "")) LIKE ?',
+            'LOWER(COALESCE(h.streaming_platform, "")) LIKE ?',
+            'LOWER(COALESCE(h.raw_row_json, "")) LIKE ?'
+        ];
+        const params = [likeQ, likeQ, likeQ, likeQ];
+
+        if (cleanDigits.length >= 4) {
+            conditions.push('REPLACE(COALESCE(h.customer_phone, ""), " ", "") LIKE ?');
+            params.push(`%${cleanDigits.length >= 10 ? cleanDigits.slice(-10) : cleanDigits}%`);
+        }
+
+        const [rows] = await pool.query(
+            `SELECT h.id, h.customer_phone, h.streaming_platform AS streaming, h.account_email AS correo,
+                    h.profile_name, h.profile_pin, h.fecha_corte, h.vencimiento,
+                    h.payment_method, h.amount_paid AS deben, h.raw_row_json
+             FROM excel_historical_records h
+             WHERE ${conditions.join(' OR ')}
+             ORDER BY h.id DESC
+             LIMIT ?`,
+            [...params, limit]
+        );
+
+        res.json({
+            success: true,
+            count: rows.length,
+            rows: rows.map(r => {
+                let rowDetails = null;
+                try { rowDetails = r.raw_row_json ? JSON.parse(r.raw_row_json) : null; } catch (_) {}
+                const { raw_row_json, ...rest } = r;
+                return { ...rest, rowDetails };
+            })
+        });
+    } catch (e) {
+        console.error('[historical-search] Error:', e.message);
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
 // Endpoint to save/update customer notes (conocimientos)
 app.post('/api/admin/client-history/save-notes', express.json(), async (req, res) => {
     try {
