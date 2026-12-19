@@ -69,6 +69,32 @@ function getPartialPaymentsTotal(userId, realPhone) {
     return 0;
 }
 
+function isAutomatedOrBroadcastMessage(msg) {
+    if (!msg) return false;
+    const rawBody = String(msg.body || '');
+    const body = rawBody.toLowerCase();
+    const isTrackedBotMsg = Boolean(global.botSentMessageIds && msg.id && msg.id._serialized && global.botSentMessageIds.has(msg.id._serialized));
+    return (
+        isTrackedBotMsg ||
+        body.includes('¡he despertado, jefe!') ||
+        body.includes('modo dormido activado, jefe') ||
+        body.includes('bot reactivado') ||
+        rawBody.includes('🔐 *Tu código de acceso') ||
+        body.includes('este código cambia cada 30 segundos') ||
+        body.includes('código de verificación') ||
+        body.includes('enlace temporal de hogar') ||
+        body.includes('te informo que tu cuenta vence') ||
+        body.includes('sheerit te informa que tu cuenta vence') ||
+        body.includes('sheerit te informa realizar el pago') ||
+        body.includes('te recomiendo usar la llave') ||
+        body.includes('¿en qué plataforma o servicio estás interesad@ hoy?') ||
+        body.includes('estoy listo para ayudarte con tu servicio de streaming') ||
+        body.includes('qué plataforma te gustaría activar hoy') ||
+        body.includes('¿en qué plataforma estás interesad@ hoy?') ||
+        body.includes('¿por cuál medio deseas realizar la transferencia?')
+    );
+}
+
 function recordPartialPayment(userId, realPhone, amount, ref) {
     const numAmount = Number(amount) || 0;
     if (numAmount <= 0) return;
@@ -6767,23 +6793,7 @@ client.on('message_create', async (msg) => {
         const body = msg.body.toLowerCase();
         const isTestCommand = body === 'pruebas' || body.includes('prueba de escritura');
         const isBotCommand = body.includes('@bot');
-        const isTrackedBotMsg = Boolean(global.botSentMessageIds && msg.id && msg.id._serialized && global.botSentMessageIds.has(msg.id._serialized));
-        const isSystemResponse =
-            isTrackedBotMsg ||
-            body.includes('¡he despertado, jefe!') ||
-            body.includes('modo dormido activado, jefe') ||
-            body.includes('bot reactivado') ||
-            msg.body.includes('🔐 *Tu código de acceso') ||
-            body.includes('este código cambia cada 30 segundos') ||
-            body.includes('código de verificación') ||
-            body.includes('enlace temporal de hogar') ||
-            body.includes('sheerit te informa que tu cuenta vence') ||
-            body.includes('te recomiendo usar la llave') ||
-            body.includes('¿en qué plataforma o servicio estás interesad@ hoy?') ||
-            body.includes('estoy listo para ayudarte con tu servicio de streaming') ||
-            body.includes('qué plataforma te gustaría activar hoy') ||
-            body.includes('¿en qué plataforma estás interesad@ hoy?') ||
-            body.includes('¿por cuál medio deseas realizar la transferencia?');
+        const isSystemResponse = isAutomatedOrBroadcastMessage(msg);
 
         if (!msg.body.includes('🤖') && !isTestCommand && !isBotCommand && !isSystemResponse) {
             const cleanTargetJid = targetId.split('@')[0].split(':')[0].replace(/\D/g, '') + '@c.us';
@@ -8637,7 +8647,7 @@ REGLAS:
             ]);
             const nowSec = Math.floor(Date.now() / 1000);
             for (const m of recentMsgs) {
-                if (m.fromMe && m.body && !m.body.includes('🤖')) {
+                if (m.fromMe && m.body && !m.body.includes('🤖') && !isAutomatedOrBroadcastMessage(m)) {
                     const ageMinutes = (nowSec - m.timestamp) / 60;
                     if (ageMinutes <= 45) {
                         hasRecentHuman = true;
@@ -8911,7 +8921,7 @@ REGLAS:
                     new Promise((resolve) => setTimeout(() => resolve(''), 8000))
                 ]);
                 const quickDetection = await detectInitialIntent(message.body || '', quickHist, null, []);
-                const solvableByBot = ['credenciales', 'codigo', 'pagar', 'renovar'];
+                const solvableByBot = ['credenciales', 'codigo', 'pagar', 'renovar', 'cancelar'];
                 const isHogarSupport = quickDetection && quickDetection.intent === 'soporte' && /(hogar|household|\btv\b|televisor|pantalla|actualizar|vota|bota|saca|tu tv esta lista)/i.test(message.body || '');
                 if ((quickDetection && solvableByBot.includes(quickDetection.intent)) || isHogarSupport) {
                     isBotSolvable = true;
