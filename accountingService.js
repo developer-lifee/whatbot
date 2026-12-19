@@ -1591,9 +1591,42 @@ async function getEstimatedSalariesProjection() {
       'SELECT id, fullname, role FROM agents WHERE status = "active" AND exclude_from_payroll = 0'
     );
 
-    // Obtener las últimas semanas registradas en agent_schedules
+    const currentMonthStr = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Bogota' }).format(new Date()).slice(0, 7);
+    const [curYear, curMonth] = currentMonthStr.split('-').map(Number);
+    const daysInMonth = new Date(curYear, curMonth, 0).getDate();
+    const startDateStr = `${currentMonthStr}-01`;
+    const endDateStr = `${currentMonthStr}-${String(daysInMonth).padStart(2, '0')}`;
+
+    const getMondayStr = (year, month, dayNum) => {
+      const d = new Date(year, month - 1, dayNum);
+      const day = d.getDay();
+      const diff = d.getDate() - day + (day === 0 ? -6 : 1);
+      const monday = new Date(d.setDate(diff));
+      return `${monday.getFullYear()}-${String(monday.getMonth() + 1).padStart(2, '0')}-${String(monday.getDate()).padStart(2, '0')}`;
+    };
+
+    const weekStartsSet = new Set();
+    const daysMapping = [];
+    for (let dayNum = 1; dayNum <= daysInMonth; dayNum++) {
+      const d = new Date(curYear, curMonth - 1, dayNum);
+      const mondayStr = getMondayStr(curYear, curMonth, dayNum);
+      weekStartsSet.add(mondayStr);
+      daysMapping.push({ dayNum, dayOfWeek: d.getDay(), mondayStr });
+    }
+    const monthWeekStarts = Array.from(weekStartsSet);
+
+    // Horarios registrados para las semanas del mes en curso (+ default) y últimas semanas como respaldo
+    let monthSchedules = [];
+    if (monthWeekStarts.length > 0) {
+      const [rows] = await pool.query(
+        'SELECT agent_id, week_start, day_of_week, start_time, end_time, break_type FROM agent_schedules WHERE week_start IN (?) OR week_start = "default"',
+        [monthWeekStarts]
+      );
+      monthSchedules = rows;
+    }
+
     const [recentWeeks] = await pool.query(`
-      SELECT s.week_start, s.agent_id, a.fullname,
+      SELECT s.week_start, s.agent_id,
              SUM(TIME_TO_SEC(TIMEDIFF(s.end_time, s.start_time))/3600 - 
                  CASE WHEN s.break_type = "break_30" THEN 0.5 
                       WHEN s.break_type = "lunch_60" THEN 1 
@@ -1601,46 +1634,113 @@ async function getEstimatedSalariesProjection() {
                       ELSE 0 END) as weekly_hours
       FROM agent_schedules s 
       JOIN agents a ON s.agent_id = a.id 
-      WHERE a.status = "active" AND a.exclude_from_payroll = 0
-      GROUP BY s.week_start, s.agent_id, a.fullname
+      WHERE a.status = "active" AND a.exclude_from_payroll = 0 AND s.week_start != "default"
+      GROUP BY s.week_start, s.agent_id
       ORDER BY s.week_start DESC
       LIMIT 16
     `);
 
-    // Calcular promedio semanal por agente
-    const agentStats = {};
-    agents.forEach(a => {
-      agentStats[a.id] = { id: a.id, fullname: a.fullname, weekly_hours: [] };
+    // Bonos positivos del mes actual (los negativos son adelantos de caja ya descontados al liquidar)
+    const [monthBonuses] = await pool.query(
+      `SELECT agent_id, COALESCE(SUM(amount), 0) AS total_positive_bonuses
+       FROM agent_bonuses
+       WHERE amount > 0
+         AND (bonus_month = ? OR ((bonus_month IS NULL OR bonus_month = '') AND created_at >= ? AND created_at <= ?))
+       GROUP BY agent_id`,
+      [currentMonthStr, startDateStr + ' 00:00:00', endDateStr + ' 23:59:59']
+    );
+    const bonusesByAgent = {};
+    monthBonuses.forEach(b => {
+      bonusesByAgent[b.agent_id] = parseFloat(b.total_positive_bonuses || 0);
     });
 
+    const recentByAgent = {};
     recentWeeks.forEach(w => {
-      if (agentStats[w.agent_id]) {
-        agentStats[w.agent_id].weekly_hours.push(parseFloat(w.weekly_hours || 0));
-      }
+      if (!recentByAgent[w.agent_id]) recentByAgent[w.agent_id] = [];
+      recentByAgent[w.agent_id].push({
+        week_start: String(w.week_start).slice(0, 10),
+        weekly_hours: parseFloat(w.weekly_hours || 0)
+      });
     });
+
+    const calcSlotNetHours = (slot) => {
+      if (!slot.start_time || !slot.end_time) return 0;
+      const [sh, sm] = String(slot.start_time).split(':').map(Number);
+      const [eh, em] = String(slot.end_time).split(':').map(Number);
+      const diff = (eh * 60 + em) - (sh * 60 + sm);
+      if (diff <= 0) return 0;
+      let breakMin = 0;
+      if (slot.break_type === 'break_30') breakMin = 30;
+      else if (slot.break_type === 'lunch_60') breakMin = 60;
+      else if (slot.break_type === 'lunch_120') breakMin = 120;
+      return Math.max(0, diff - breakMin) / 60;
+    };
 
     let totalAvgWeeklyHours = 0;
+    let totalActualHoursSoFar = 0;
+    let totalProjectedRemainingHours = 0;
+    let totalBonusesCurrentMonth = 0;
     const breakdown = [];
 
-    Object.values(agentStats).forEach(ag => {
-      const avgWeekly = ag.weekly_hours.length > 0
-        ? ag.weekly_hours.reduce((sum, h) => sum + h, 0) / ag.weekly_hours.length
+    agents.forEach(ag => {
+      const agentScheds = monthSchedules.filter(s => s.agent_id === ag.id);
+      const customWeeksSet = new Set(agentScheds.filter(s => s.week_start !== 'default').map(s => String(s.week_start).slice(0, 10)));
+      const hasDefault = agentScheds.some(s => s.week_start === 'default');
+
+      let actualHoursSoFar = 0;
+      let coveredDays = 0;
+      let unscheduledDays = 0;
+
+      for (const day of daysMapping) {
+        if (customWeeksSet.has(day.mondayStr)) {
+          coveredDays++;
+          const daySlots = agentScheds.filter(s => String(s.week_start).slice(0, 10) === day.mondayStr && Number(s.day_of_week) === day.dayOfWeek);
+          for (const slot of daySlots) actualHoursSoFar += calcSlotNetHours(slot);
+        } else if (hasDefault) {
+          coveredDays++;
+          const daySlots = agentScheds.filter(s => s.week_start === 'default' && Number(s.day_of_week) === day.dayOfWeek);
+          for (const slot of daySlots) actualHoursSoFar += calcSlotNetHours(slot);
+        } else {
+          unscheduledDays++;
+        }
+      }
+
+      // Promedio semanal priorizando las semanas del mes actual (hasta 4 semanas más recientes)
+      const agRecent = recentByAgent[ag.id] || [];
+      const currentMonthWeeks = agRecent.filter(w => monthWeekStarts.includes(w.week_start));
+      const weeksSample = currentMonthWeeks.length > 0 ? currentMonthWeeks : agRecent.slice(0, 4);
+      const avgWeekly = weeksSample.length > 0
+        ? weeksSample.reduce((sum, w) => sum + w.weekly_hours, 0) / weeksSample.length
         : 31;
-      const monthlyHours = avgWeekly * 4.33;
-      const monthlyTotal = Math.round(monthlyHours * hourlyRate);
+
+      const projectedRemainingHours = unscheduledDays > 0 ? unscheduledDays * (avgWeekly / 7) : 0;
+      const monthlyHours = coveredDays > 0
+        ? (actualHoursSoFar + projectedRemainingHours)
+        : (avgWeekly * (daysInMonth / 7));
+
+      const agentBonuses = bonusesByAgent[ag.id] || 0;
+      const monthlyTotal = Math.round((monthlyHours * hourlyRate) + agentBonuses);
 
       totalAvgWeeklyHours += avgWeekly;
+      totalActualHoursSoFar += actualHoursSoFar;
+      totalProjectedRemainingHours += projectedRemainingHours;
+      totalBonusesCurrentMonth += agentBonuses;
+
       breakdown.push({
         agent_id: ag.id,
         fullname: ag.fullname,
         weekly_hours: Math.round(avgWeekly * 10) / 10,
+        actual_hours_so_far: Math.round(actualHoursSoFar * 10) / 10,
+        projected_remaining_hours: Math.round(projectedRemainingHours * 10) / 10,
+        covered_days: coveredDays,
+        unscheduled_days: unscheduledDays,
         monthly_hours: Math.round(monthlyHours * 10) / 10,
+        bonuses_current_month: Math.round(agentBonuses),
         monthly_total: monthlyTotal
       });
     });
 
     // Incluir liquidaciones pagadas y adelantos del mes actual para asesores retirados/inactivos (no incluidos arriba)
-    const currentMonthStr = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Bogota' }).format(new Date()).slice(0, 7);
     const activeAgentIds = new Set(agents.map(a => Number(a.id)));
     try {
       const [paidInactiveRows] = await pool.query(
@@ -1702,7 +1802,7 @@ async function getEstimatedSalariesProjection() {
       console.warn('[Accounting Service] Error al consultar liquidaciones/adelantos de inactivos:', inactErr.message);
     }
 
-    const projectedMonthlyHours = Math.round(totalAvgWeeklyHours * 4.33 * 10) / 10;
+    const projectedMonthlyHours = Math.round((totalActualHoursSoFar + totalProjectedRemainingHours) * 10) / 10;
     // Regla Horas: exclusivamente proyección del mes en curso con asesores activos actuales
     const byHoursRules = breakdown
       .filter(b => !b.is_settled)
@@ -1736,6 +1836,9 @@ async function getEstimatedSalariesProjection() {
       last_month_label: prevMonthStr,
       hourly_rate: hourlyRate,
       avg_weekly_hours: Math.round(totalAvgWeeklyHours * 10) / 10,
+      actual_hours_so_far: Math.round(totalActualHoursSoFar * 10) / 10,
+      projected_remaining_hours: Math.round(totalProjectedRemainingHours * 10) / 10,
+      bonuses_current_month: Math.round(totalBonusesCurrentMonth),
       projected_monthly_hours: projectedMonthlyHours,
       active_agents: agents.length,
       breakdown: breakdown.filter(b => !b.is_settled)
