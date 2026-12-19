@@ -624,6 +624,78 @@ async function handleIncomingBaileysMessage(msg, batchOverride = null) {
       }
     }
 
+    // C. Interceptor de comprobantes de pago (OCR IA: Nequi, Bancolombia claro/oscuro, Daviplata, Bre-V)
+    if (mediaKind === 'image' && mediaData && typeof aiService.isPaymentReceipt === 'function') {
+      try {
+        const ocrCheck = await aiService.isPaymentReceipt(mediaData, recentChatHistory);
+        if (ocrCheck && (ocrCheck.isReceipt || ocrCheck.ocrError)) {
+          const clientShim = createBaileysClientShim(remoteJid, cleanPhone, storageChatId, senderName);
+          if (ocrCheck.ocrError) {
+            const fallbackMsg = '🤖 Recibimos tu imagen, pero en este momento no pudimos leerla automáticamente por un fallo técnico. Ya la pasé a nuestro equipo en la ticketera para validarla manualmente en segundos. 😊';
+            await notifyWhatbotTicket({
+              phone: cleanPhone || remoteJid,
+              jid: storageChatId,
+              lastMessage: `[Imagen de pago - Fallback manual por error OCR] ${displayBody}`.slice(0, 300),
+              name: senderName,
+              state: 'waiting_human'
+            });
+            await clientShim.sendMessage(remoteJid, fallbackMsg);
+            return;
+          }
+
+          const refRaw = String(ocrCheck.reference || ocrCheck.transactionReference || '').trim();
+          const amountNum = Number(ocrCheck.amount || 0);
+          const amountStr = amountNum > 0 ? `$${amountNum.toLocaleString('es-CO')} COP` : 'no especificado';
+          const bankStr = String(ocrCheck.bank || ocrCheck.paymentMethod || 'Transferencia').trim();
+          const destStr = String(ocrCheck.destinationName || ocrCheck.destinationKey || '').trim();
+          const platStr = String(ocrCheck.inferredPlatform || ocrCheck.platform || '').trim();
+
+          let isDuplicateRef = false;
+          if (refRaw && refRaw.length >= 4) {
+            try {
+              const [dupRows] = await pool.query(
+                'SELECT id, user_id, amount FROM used_payment_references WHERE ref_code = ? LIMIT 1',
+                [refRaw]
+              );
+              isDuplicateRef = Boolean(dupRows && dupRows.length > 0);
+            } catch {}
+          }
+
+          const summaryParts = [
+            `[PAGO OCR 310${isDuplicateRef ? ' - ⚠️ REF DUPLICADA' : ''}]`,
+            `Monto: ${amountStr}`,
+            `Banco: ${bankStr}`,
+            refRaw ? `Ref: ${refRaw}` : null,
+            destStr ? `Destino: ${destStr}` : null,
+            platStr ? `Plat: ${platStr}` : null
+          ].filter(Boolean);
+          const ticketSummary = summaryParts.join(' | ');
+
+          await notifyWhatbotTicket({
+            phone: cleanPhone || remoteJid,
+            jid: storageChatId,
+            lastMessage: ticketSummary.slice(0, 300),
+            name: senderName,
+            state: 'waiting_human'
+          });
+
+          const replyMsg = isDuplicateRef
+            ? `⚠️ Recibimos tu comprobante (${amountStr}, ${bankStr}, Ref: *${refRaw}*), pero esa referencia ya aparece registrada anteriormente en nuestro sistema. Ya lo escalé a un asesor humano para revisarlo contigo. 😊`
+            : `🤖 ¡Comprobante recibido! ✅\n\n` +
+              `• *Valor:* ${amountStr}\n` +
+              `• *Medio:* ${bankStr}\n` +
+              (refRaw ? `• *Referencia:* ${refRaw}\n` : '') +
+              (platStr ? `• *Servicio detectado:* ${platStr}\n` : '') +
+              `\nYa lo pasé a validación prioritaria con un asesor en esta línea para activar/renovar tu servicio enseguida. ¡Gracias por tu pago! 😊`;
+
+          await clientShim.sendMessage(remoteJid, replyMsg);
+          return;
+        }
+      } catch (ocrErr) {
+        console.warn('[Baileys-310] Error en interceptor OCR de pago:', ocrErr.message);
+      }
+    }
+
     let replyText = '';
     let needsEscalation = false;
 
