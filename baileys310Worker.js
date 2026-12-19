@@ -25,6 +25,7 @@ const billingService = require('./billingService');
 const gmailService = require('./gmailService');
 const totpService = require('./totpService');
 const { logValidatedPayment } = require('./paymentLogService');
+const { recordNewSale } = require('./salesRegistryService');
 const { isAiLimitedPlatform, checkAndIncrementUsage, registerDeviceRequest } = require('./deviceLimitService');
 
 const baileysUserStates = new Map();
@@ -239,7 +240,7 @@ async function logToMariaDb({ msgId, chatId, fromMe, body, senderName }) {
 
 async function notifyWhatbotTicket({ phone, jid, lastMessage, name, state }) {
   try {
-    await fetch(`${WHATBOT_INTERNAL_URL}/internal/baileys-310/mark-ticket`, {
+    const resp = await fetch(`${WHATBOT_INTERNAL_URL}/internal/baileys-310/mark-ticket`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -252,8 +253,47 @@ async function notifyWhatbotTicket({ phone, jid, lastMessage, name, state }) {
       }),
       signal: AbortSignal.timeout(4000)
     });
+    if (resp.ok) return;
   } catch (err) {
-    console.warn('[Baileys-310] No se pudo marcar ticket en whatbot:', err.message);
+    console.warn('[Baileys-310] Puerto 3001 no disponible, guardando ticket directo en MariaDB:', err.message);
+  }
+
+  // FASE 5: Fallback autónomo directo a MariaDB si whatbot (311) está caído o detenido
+  try {
+    const chatId = String(jid || (phone ? `${String(phone).replace(/\D/g, '')}@c.us` : '')).trim();
+    if (!chatId) return;
+    const cleanP = String(phone || '').replace(/\D/g, '') || null;
+    const mappedChatStatus = state === 'waiting_human' ? 'waiting_human' : (state === 'resolved' ? 'bot' : 'bot');
+    await pool.query(
+      `INSERT INTO chats (chat_id, customer_phone, status, last_message_text, last_message_time, updated_at)
+       VALUES (?, ?, ?, ?, NOW(), NOW())
+       ON DUPLICATE KEY UPDATE
+         customer_phone = COALESCE(VALUES(customer_phone), customer_phone),
+         status = VALUES(status),
+         last_message_text = VALUES(last_message_text),
+         last_message_time = NOW(),
+         updated_at = NOW()`,
+      [chatId, cleanP, mappedChatStatus, String(lastMessage || '').slice(0, 500)]
+    );
+    if (state === 'waiting_human') {
+      const [openRows] = await pool.query(
+        'SELECT id FROM tickets WHERE chat_id = ? AND status IN ("open", "pending") LIMIT 1',
+        [chatId]
+      );
+      if (!openRows || openRows.length === 0) {
+        await pool.query(
+          'INSERT INTO tickets (chat_id, status, category, summary, created_at, updated_at) VALUES (?, "open", "Soporte 310", ?, NOW(), NOW())',
+          [chatId, String(lastMessage || 'Escalado desde Baileys 310').slice(0, 300)]
+        ).catch(() => {});
+      }
+    } else if (state === 'resolved') {
+      await pool.query(
+        'UPDATE tickets SET status = "resolved", updated_at = NOW() WHERE chat_id = ? AND status IN ("open", "pending")',
+        [chatId]
+      ).catch(() => {});
+    }
+  } catch (dbErr) {
+    console.warn('[Baileys-310] Error en fallback directo a MariaDB:', dbErr.message);
   }
 }
 
@@ -715,6 +755,65 @@ async function handleIncomingBaileysMessage(msg, batchOverride = null) {
             }
           }
 
+          // FASE 4: Auto-entrega / auto-renovación automática en Excel cuando el pago ya fue confirmado en Gmail/banco
+          let autoDeliveredRows = [];
+          if (isBankVerified && (platStr || (Array.isArray(userAccounts) && userAccounts.length === 1))) {
+            try {
+              const targetPlatformName = platStr || String(userAccounts[0].Streaming || userAccounts[0].plataforma || userAccounts[0].Plataforma || '').trim();
+              if (targetPlatformName) {
+                const saleState = {
+                  nombre: senderName || 'Cliente WhatsApp',
+                  realPhone: cleanPhone || null,
+                  items: [{ platform: { name: targetPlatformName }, name: targetPlatformName, quantity: 1, price: amountNum }],
+                  total: amountNum,
+                  durationMonths: 1,
+                  subscriptionType: 'mensual',
+                  isRenewal: Array.isArray(userAccounts) && userAccounts.some(a =>
+                    String(a.Streaming || a.plataforma || '').toLowerCase().includes(targetPlatformName.toLowerCase().split(' ')[0])
+                  )
+                };
+                const results = await recordNewSale(storageChatId, saleState, bankStr, 1, clientShim);
+                if (Array.isArray(results)) {
+                  autoDeliveredRows = results.filter(r => r && r.status === 'success' && !r.manualActivationRequired && r.correo);
+                }
+              }
+            } catch (autoErr) {
+              console.warn('[Baileys-310] Error en auto-entrega Fase 4 (fallback a ticketera):', autoErr.message);
+            }
+          }
+
+          if (autoDeliveredRows.length > 0) {
+            const credsBlocks = autoDeliveredRows.map(r => {
+              const lines = [
+                `📺 *${r.name || platStr || 'SERVICIO'}*`,
+                `📧 Correo: \`${r.correo}\``,
+                r['contraseña'] ? `🔑 Clave: \`${r['contraseña']}\`` : null,
+                r.pin ? `🔒 PIN: \`${r.pin}\`` : null,
+                r.vencimiento ? `📅 Vence: *${r.vencimiento}*` : null
+              ].filter(Boolean);
+              return lines.join('\n');
+            }).join('\n\n');
+
+            await notifyWhatbotTicket({
+              phone: cleanPhone || remoteJid,
+              jid: storageChatId,
+              lastMessage: `[PAGO OCR 310 - ✅ AUTO-ENTREGADO] ${amountStr} | ${bankStr} | Fila(s): ${autoDeliveredRows.map(r => r.rowNumber).join(',')}`.slice(0, 300),
+              name: senderName,
+              state: 'resolved'
+            });
+
+            const deliveredMsg =
+              `🤖 *¡Pago verificado en banco y servicio activado al instante! 🎉*\n\n` +
+              `• *Valor:* ${amountStr}\n` +
+              `• *Medio:* ${bankStr}\n` +
+              (refRaw ? `• *Referencia:* ${refRaw}\n` : '') +
+              `\nAquí tienes tus accesos actualizados:\n\n${credsBlocks}\n\n` +
+              `¡Gracias por tu compra! Si necesitas código de verificación o soporte, escríbenos por aquí. 😊`;
+
+            await clientShim.sendMessage(remoteJid, deliveredMsg);
+            return;
+          }
+
           const summaryParts = [
             `[PAGO OCR 310${isDuplicateRef ? ' - ⚠️ REF DUPLICADA' : isBankVerified ? ' - ✅ CONFIRMADO EN BANCO/GMAIL' : ' - PENDIENTE VERIF'}]`,
             `Monto: ${amountStr}`,
@@ -909,6 +1008,16 @@ async function handleBaileysGroupCommand(msg, groupJid, rawText) {
     const isCobrosConfirm = /^@bot\s+(confirmar|confirma|cancelar|cancela)\s+cobros?(\s+(forzar|force|repetir|pendientes))?$/i.test(lower);
     if (isCobrosConfirm && typeof billingService.handleAwaitingCobrosConfirmation === 'function') {
       await billingService.handleAwaitingCobrosConfirmation(fakeGroupMsg, groupJid, baileysUserStates, baileysPendingConfirmations, groupClientShim);
+      return;
+    }
+
+    // FASE 6: Fallback analítico a adminQueries.processAdminQuery para otras consultas @bot en grupos
+    if (lower.startsWith('@bot ')) {
+      const queryText = text.replace(/^@bot\s+/i, '').trim();
+      if (queryText) {
+        const { processAdminQuery } = require('./adminQueries');
+        await processAdminQuery(fakeGroupMsg, queryText, baileysUserStates, groupClientShim);
+      }
       return;
     }
   } catch (gErr) {
@@ -1117,6 +1226,71 @@ app.post('/send', async (req, res) => {
       sentFromPhone: connectedPhone || '573107946794',
       targetJid
     });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+// FASE 5: Envío de notas de voz (PTT) desde el panel por Línea 310
+app.post('/send-audio', async (req, res) => {
+  try {
+    const { phone, audio, mimetype, agentName } = req.body || {};
+    if (!phone || !audio) {
+      return res.status(400).json({ success: false, message: 'phone y audio son obligatorios' });
+    }
+    if (!sock || waStatus !== 'CONNECTED') {
+      return res.status(503).json({ success: false, message: 'Línea 310 (Baileys) aún no está conectada.' });
+    }
+    let targetJid = toBaileysJid(phone);
+    if (!targetJid) {
+      return res.status(400).json({ success: false, message: 'Número o JID inválido para enviar audio por Baileys 310.' });
+    }
+    const cleanBase64 = String(audio).includes(',') ? String(audio).split(',')[1] : String(audio);
+    const audioBuf = Buffer.from(cleanBase64, 'base64');
+    const cleanMime = String(mimetype || 'audio/ogg; codecs=opus').split(';')[0].trim() === 'audio/ogg'
+      ? 'audio/ogg; codecs=opus'
+      : String(mimetype || 'audio/ogg; codecs=opus');
+
+    await sock.sendMessage(targetJid, {
+      audio: audioBuf,
+      mimetype: cleanMime,
+      ptt: true
+    });
+
+    const storageChatId = toStorageChatId(targetJid);
+    await logToMariaDb({
+      msgId: `true_${storageChatId}_b310_aud_${Date.now()}`,
+      chatId: storageChatId,
+      fromMe: true,
+      body: '🎙️ Nota de voz',
+      senderName: agentName || connectedPushname || 'Asesor 310'
+    });
+    res.json({
+      success: true,
+      sentFromLine: '310',
+      sentFromPhone: connectedPhone || '573107946794',
+      targetJid
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+// FASE 6: Envío de alertas administrativas a grupos oficiales por Línea 310 cuando el 311 está offline
+app.post('/send-group', async (req, res) => {
+  try {
+    const { groupId, message } = req.body || {};
+    if (!groupId || !message) {
+      return res.status(400).json({ success: false, message: 'groupId y message son obligatorios' });
+    }
+    if (!ADMIN_GROUP_IDS.has(String(groupId))) {
+      return res.status(403).json({ success: false, message: 'Grupo no autorizado para alertas 310' });
+    }
+    if (!sock || waStatus !== 'CONNECTED') {
+      return res.status(503).json({ success: false, message: 'Línea 310 (Baileys) aún no está conectada.' });
+    }
+    await sock.sendMessage(String(groupId), { text: String(message) });
+    res.json({ success: true, sentFromLine: '310', groupId: String(groupId) });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
   }

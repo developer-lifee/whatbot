@@ -4769,11 +4769,52 @@ app.post('/api/admin/chat-messages/send', async (req, res) => {
 
 app.post('/api/admin/chat-messages/send-audio', express.json({ limit: '10mb' }), async (req, res) => {
     try {
-        const { phone, audio, mimetype, agentName, password } = req.body;
+        const { phone, audio, mimetype, agentName, password, fromLine } = req.body;
         if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
         if (!phone || !audio || !mimetype) return res.status(400).json({ success: false, message: 'Faltan campos obligatorios' });
 
         const userId = phone.includes('@') ? phone : phone + '@c.us';
+        const currentAudioState = userStates.get(userId) || userStates.get(phone) || {};
+        const use310Audio = fromLine === '310' || currentAudioState.sourceLine === '310' || (!client || !client.info);
+        if (use310Audio) {
+            const bRes = await fetch('http://127.0.0.1:3005/send-audio', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    phone: currentAudioState.realPhone || userId || phone,
+                    audio,
+                    mimetype,
+                    agentName
+                }),
+                signal: AbortSignal.timeout(15000)
+            });
+            const bData = await bRes.json().catch(() => null);
+            if (!bRes.ok || !bData?.success) {
+                return res.status(bRes.status || 503).json({
+                    success: false,
+                    message: bData?.message || 'Error enviando nota de voz por Línea 310 (Baileys).'
+                });
+            }
+            userStates.set(userId, {
+                ...currentAudioState,
+                state: 'waiting_human',
+                waitingCount: 0,
+                claimedAt: resolveClaimedTimestamp(currentAudioState),
+                lastHumanInteraction: Date.now(),
+                waiting_human_mode: 'advisor',
+                sourceLine: '310',
+                agent: agentName || currentAudioState.agent || null,
+                lastMessage: '🎙️ Nota de voz',
+                lastMessageTime: Date.now()
+            });
+            if (typeof saveUserStates === 'function') saveUserStates();
+            return res.json({
+                success: true,
+                message: 'Nota de voz enviada por Línea 310 (Baileys)',
+                sentFromLine: '310',
+                sentFromPhone: bData.sentFromPhone || '573107946794'
+            });
+        }
         if (!client || !client.info) {
             return res.status(503).json({ success: false, message: 'WhatsApp client is not ready' });
         }
