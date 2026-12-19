@@ -1277,6 +1277,24 @@ app.post('/send-audio', async (req, res) => {
 });
 
 // FASE 6: Envío de alertas administrativas a grupos oficiales por Línea 310 cuando el 311 está offline
+app.get('/groups', async (req, res) => {
+  try {
+    if (!sock || waStatus !== 'CONNECTED') {
+      return res.status(503).json({ success: false, message: 'Línea 310 (Baileys) aún no está conectada.' });
+    }
+    const groupsObj = await sock.groupFetchAllParticipating();
+    const groups = Object.values(groupsObj || {}).map(g => ({
+      id: g.id,
+      subject: g.subject,
+      size: Array.isArray(g.participants) ? g.participants.length : 0,
+      isAdminAllowed: ADMIN_GROUP_IDS.has(g.id)
+    }));
+    res.json({ success: true, count: groups.length, groups });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
 app.post('/send-group', async (req, res) => {
   try {
     const { groupId, message } = req.body || {};
@@ -1289,9 +1307,16 @@ app.post('/send-group', async (req, res) => {
     if (!sock || waStatus !== 'CONNECTED') {
       return res.status(503).json({ success: false, message: 'Línea 310 (Baileys) aún no está conectada.' });
     }
-    await sock.sendMessage(String(groupId), { text: String(message) });
-    res.json({ success: true, sentFromLine: '310', groupId: String(groupId) });
+    const gJid = String(groupId);
+    try {
+      await sock.groupMetadata(gJid);
+    } catch (metaErr) {
+      console.warn('[Baileys-310 /send-group] groupMetadata warning:', metaErr.message);
+    }
+    await sock.sendMessage(gJid, { text: String(message) });
+    res.json({ success: true, sentFromLine: '310', groupId: gJid });
   } catch (err) {
+    console.error('[Baileys-310 /send-group] Error:', err);
     res.status(500).json({ success: false, message: err.message });
   }
 });
