@@ -150,21 +150,23 @@ async function safeSend(message, text, userId = null, clientInstance = null) {
                     return res;
                 }
 
-                const chat = await activeClient.getChatById(jid).catch((err) => {
-                    console.error(`[safeSend getChatById error] for ${jid}:`, err ? err.message : 'null');
-                    return null;
-                });
-                if (chat && typeof chat.sendMessage === 'function') {
-                    const resChat = await chat.sendMessage(text, sendOpts).catch((err) => {
-                        console.error(`[safeSend chat.sendMessage error] for ${jid}:`, err ? err.message : 'null');
+                if (typeof activeClient.getChatById === 'function') {
+                    const chat = await activeClient.getChatById(jid).catch((err) => {
+                        console.error(`[safeSend getChatById error] for ${jid}:`, err ? err.message : 'null');
                         return null;
                     });
-                    if (resChat) {
-                        if (!message && jid && !String(jid).includes('@g.us')) {
-                            const { recordProactiveOutbound } = require('./services/contactDeliveryGuardService');
-                            recordProactiveOutbound(jid, resChat).catch(() => {});
+                    if (chat && typeof chat.sendMessage === 'function') {
+                        const resChat = await chat.sendMessage(text, sendOpts).catch((err) => {
+                            console.error(`[safeSend chat.sendMessage error] for ${jid}:`, err ? err.message : 'null');
+                            return null;
+                        });
+                        if (resChat) {
+                            if (!message && jid && !String(jid).includes('@g.us')) {
+                                const { recordProactiveOutbound } = require('./services/contactDeliveryGuardService');
+                                recordProactiveOutbound(jid, resChat).catch(() => {});
+                            }
+                            return resChat;
                         }
-                        return resChat;
                     }
                 }
             } catch (e) {
@@ -940,13 +942,15 @@ async function processCheckCredentials(userId, client, triggerMessage = "", hist
                         const activeClient = client || (typeof global !== 'undefined' ? global.client : null);
                         if (activeClient) {
                             const groupId = process.env.GROUP_ID || '120363102144405222@g.us';
-                            const groupChat = await activeClient.getChatById(groupId);
-                            if (groupChat) {
-                                const displayTarget = (phoneNumber || userId || '').replace('@c.us', '').replace('@lid', '');
-                                await groupChat.sendMessage(`🚨 *CLIENTE SOLICITA CREDENCIALES DE PAGO RECIENTE* (@${displayTarget})\n` +
-                                    `👤 Nombre: ${existingState.nombre || 'Cliente'}\n` +
-                                    `📺 Servicio solicitado: *${requestedPlatform}*\n` +
-                                    `⚠️ El cliente realizó un pago en las últimas 24 horas pero aún no tiene la cuenta entregada en Excel. Por favor entregar accesos a la brevedad.`);
+                            const groupMsg = `🚨 *CLIENTE SOLICITA CREDENCIALES DE PAGO RECIENTE* (@${(phoneNumber || userId || '').replace('@c.us', '').replace('@lid', '')})\n` +
+                                `👤 Nombre: ${existingState.nombre || 'Cliente'}\n` +
+                                `📺 Servicio solicitado: *${requestedPlatform}*\n` +
+                                `⚠️ El cliente realizó un pago en las últimas 24 horas pero aún no tiene la cuenta entregada en Excel. Por favor entregar accesos a la brevedad.`;
+                            if (typeof activeClient.getChatById === 'function') {
+                                const groupChat = await activeClient.getChatById(groupId);
+                                if (groupChat) await groupChat.sendMessage(groupMsg);
+                            } else if (typeof activeClient.sendMessage === 'function') {
+                                await activeClient.sendMessage(groupId, groupMsg);
                             }
                         }
                     } catch (groupErr) {
