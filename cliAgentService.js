@@ -21,8 +21,8 @@ const FRONTEND_REPO_DIR = fs.existsSync('/root/sheeritpage')
     ? '/root/sheeritpage'
     : (fs.existsSync(path.resolve(REPO_DIR, '../sheeritpage')) ? path.resolve(REPO_DIR, '../sheeritpage') : null);
 const FRONTEND_WEB_ROOT = '/var/www/sheerit.com.co';
-const AGY_MODEL = 'Gemini 4 Hydrogen (Medium)';
-const AGY_CLI_MODELS = ['gemini-4-hydrogen-medium', 'gemini-4-hydrogen-low', 'gemini-3.8-flash-medium'];
+const AGY_MODEL = 'Gemini Hydrogen (Medium)';
+const AGY_CLI_MODELS = ['Gemini Hydrogen (Medium)', 'Gemini Hydrogen (Low)', 'Gemini Helium (Medium)'];
 const GEMINI_MODEL = AGY_MODEL;
 
 let lastCliErrorDetails = null;
