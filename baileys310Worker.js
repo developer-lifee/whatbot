@@ -24,9 +24,16 @@ const aiService = require('./aiService');
 const billingService = require('./billingService');
 const gmailService = require('./gmailService');
 const totpService = require('./totpService');
+const { logValidatedPayment } = require('./paymentLogService');
 const { isAiLimitedPlatform, checkAndIncrementUsage, registerDeviceRequest } = require('./deviceLimitService');
 
 const baileysUserStates = new Map();
+const baileysPendingConfirmations = new Map();
+const ADMIN_GROUP_IDS = new Set([
+  '120363102144405222@g.us', // Sheer-it general
+  '120363161345379149@g.us', // Junta principal sheerit
+  '120363427163636523@g.us'  // Errors bot
+]);
 
 const PORT = Number(process.env.PORT || 3005);
 const WHATBOT_INTERNAL_URL = process.env.WA_WORKER_URL || 'http://127.0.0.1:3001';
@@ -661,8 +668,55 @@ async function handleIncomingBaileysMessage(msg, batchOverride = null) {
             } catch {}
           }
 
+          // FASE 2: Validación cruzada en vivo con notificaciones bancarias en Gmail (Bre-B, Bancolombia, DaviPlata/Redeban)
+          let gmailMatch = null;
+          if (!isDuplicateRef && amountNum > 0 && typeof gmailService.findMatchingPayment === 'function') {
+            try {
+              gmailMatch = await gmailService.findMatchingPayment(amountNum, 180, cleanPhone || null, {
+                reference: refRaw || null,
+                receiptDateISO: ocrCheck.receiptDateISO || ocrCheck.date || null
+              });
+            } catch (gmErr) {
+              console.warn('[Baileys-310] Error cruzando pago en Gmail:', gmErr.message);
+            }
+          }
+
+          const isBankVerified = Boolean(gmailMatch && !isDuplicateRef);
+          if (isBankVerified) {
+            if (refRaw && refRaw.length >= 4) {
+              try {
+                await pool.query(
+                  'INSERT IGNORE INTO used_payment_references (ref_code, user_id, amount) VALUES (?, ?, ?)',
+                  [refRaw, storageChatId, amountNum]
+                );
+              } catch {}
+            }
+            if (typeof logValidatedPayment === 'function') {
+              try {
+                await logValidatedPayment({
+                  phone: cleanPhone || remoteJid,
+                  userId: storageChatId,
+                  clientName: senderName || 'Cliente 310',
+                  paymentType: 'baileys_310_ocr_verified',
+                  platform: platStr || 'Por confirmar',
+                  amount: amountNum,
+                  paymentMethod: bankStr,
+                  bank: bankStr,
+                  destinationKey: ocrCheck.destinationKey || null,
+                  destinationName: destStr || null,
+                  transactionReference: refRaw || null,
+                  gmailMatchId: gmailMatch.id || gmailMatch.messageId || null,
+                  validationSource: 'baileys_310_gmail_match',
+                  details: `Verificado en Gmail (${gmailMatch.subject || gmailMatch.account || 'banco'})`
+                });
+              } catch (logErr) {
+                console.warn('[Baileys-310] Error registrando pago validado:', logErr.message);
+              }
+            }
+          }
+
           const summaryParts = [
-            `[PAGO OCR 310${isDuplicateRef ? ' - ⚠️ REF DUPLICADA' : ''}]`,
+            `[PAGO OCR 310${isDuplicateRef ? ' - ⚠️ REF DUPLICADA' : isBankVerified ? ' - ✅ CONFIRMADO EN BANCO/GMAIL' : ' - PENDIENTE VERIF'}]`,
             `Monto: ${amountStr}`,
             `Banco: ${bankStr}`,
             refRaw ? `Ref: ${refRaw}` : null,
@@ -681,12 +735,19 @@ async function handleIncomingBaileysMessage(msg, batchOverride = null) {
 
           const replyMsg = isDuplicateRef
             ? `⚠️ Recibimos tu comprobante (${amountStr}, ${bankStr}, Ref: *${refRaw}*), pero esa referencia ya aparece registrada anteriormente en nuestro sistema. Ya lo escalé a un asesor humano para revisarlo contigo. 😊`
-            : `🤖 ¡Comprobante recibido! ✅\n\n` +
-              `• *Valor:* ${amountStr}\n` +
-              `• *Medio:* ${bankStr}\n` +
-              (refRaw ? `• *Referencia:* ${refRaw}\n` : '') +
-              (platStr ? `• *Servicio detectado:* ${platStr}\n` : '') +
-              `\nYa lo pasé a validación prioritaria con un asesor en esta línea para activar/renovar tu servicio enseguida. ¡Gracias por tu pago! 😊`;
+            : isBankVerified
+              ? `🤖 *¡Pago confirmado en nuestro banco! ✅*\n\n` +
+                `• *Valor:* ${amountStr}\n` +
+                `• *Medio:* ${bankStr}\n` +
+                (refRaw ? `• *Referencia:* ${refRaw}\n` : '') +
+                (platStr ? `• *Servicio detectado:* ${platStr}\n` : '') +
+                `\nYa quedó registrado como *verificado* y un asesor prioritario en esta línea te activa/entrega tus accesos enseguida. ¡Gracias por tu compra! 🎉`
+              : `🤖 ¡Comprobante recibido! ✅\n\n` +
+                `• *Valor:* ${amountStr}\n` +
+                `• *Medio:* ${bankStr}\n` +
+                (refRaw ? `• *Referencia:* ${refRaw}\n` : '') +
+                (platStr ? `• *Servicio detectado:* ${platStr}\n` : '') +
+                `\nYa lo pasé a validación prioritaria con un asesor en esta línea para activar/renovar tu servicio enseguida. ¡Gracias por tu pago! 😊`;
 
           await clientShim.sendMessage(remoteJid, replyMsg);
           return;
@@ -768,10 +829,98 @@ async function flushBaileysBatch(remoteJid) {
   });
 }
 
+// FASE 3: Comandos administrativos @bot en grupos oficiales (cuando el 311 está offline)
+async function handleBaileysGroupCommand(msg, groupJid, rawText) {
+  const text = String(rawText || '').trim();
+  const lower = text.toLowerCase();
+  const sendGroup = async (body) => {
+    if (!sock || waStatus !== 'CONNECTED') return;
+    await sock.sendMessage(groupJid, { text: String(body) });
+  };
+
+  try {
+    if (lower === '@restart' || lower === '!restart' || lower.startsWith('@bot restart') || lower.startsWith('@bot reiniciar')) {
+      const { exec } = require('child_process');
+      await sendGroup('🔄 *Reiniciando servicios PM2 desde Línea 310...* En unos segundos vuelven en línea.');
+      setTimeout(() => {
+        exec('pm2 restart sheerit-api whatbot whatbot-310-baileys', (err) => {
+          if (err) console.error('[Baileys-310 Group Restart] Error:', err.message);
+        });
+      }, 1500);
+      return;
+    }
+
+    if (lower === '@bot estado' || lower === '@bot status') {
+      const odHealth = typeof apiService.getOneDriveHealth === 'function' ? apiService.getOneDriveHealth() : null;
+      let memTxt = 'N/D';
+      try {
+        const sysMon = require('./systemMonitorService');
+        const m = typeof sysMon.getMemorySnapshot === 'function' ? sysMon.getMemorySnapshot() : null;
+        if (m) memTxt = `RAM ${m.ramUsedPct}% | Swap ${m.swapUsedPct}%`;
+      } catch {}
+      await sendGroup(
+        `📊 *ESTADO DEL SISTEMA (Línea 310 - Baileys)*\n\n` +
+        `• *Línea 310:* ${waStatus} (${connectedPhone || '573107946794'})\n` +
+        `• *OneDrive:* ${odHealth ? (odHealth.ok ? '✅ OK' : `⚠️ ${odHealth.lastError || 'Con fallos'}`) : 'N/D'}\n` +
+        `• *Memoria VPS:* ${memTxt}\n` +
+        `• *OCR Pagos + Gmail:* ✅ Activo\n` +
+        `• *Grupos @bot:* ✅ Activo`
+      );
+      return;
+    }
+
+    if (lower === '@bot renovar-onedrive' || lower === '@bot renovar onedrive') {
+      const { startDeviceCodeAuth } = require('./oneDriveAuthService');
+      await sendGroup('⏳ Generando código de dispositivo de Microsoft OneDrive...');
+      startDeviceCodeAuth((info) => {
+        sendGroup(`🔐 *AUTORIZACIÓN ONEDRIVE*\n\n${info.message || `Abre ${info.verificationUri} e ingresa el código: *${info.userCode}*`}`).catch(() => {});
+      }).then(() => {
+        sendGroup('✅ *OneDrive renovado y sincronizado correctamente.*').catch(() => {});
+      }).catch((err) => {
+        sendGroup(`❌ Error renovando OneDrive: ${err.message}`).catch(() => {});
+      });
+      return;
+    }
+
+    const fakeGroupMsg = {
+      from: groupJid,
+      body: text,
+      reply: async (replyBody) => sendGroup(replyBody)
+    };
+    const groupClientShim = {
+      sendMessage: async (dest, content) => {
+        const jid = toBaileysJid(dest) || dest;
+        if (!jid) return;
+        const body = typeof content === 'string' ? content : String(content?.text || '');
+        return sock.sendMessage(jid, { text: body });
+      }
+    };
+
+    const isAutoCobros = [
+      '@bot cobros automáticos', '@bot cobros automaticos',
+      '@bot haz los cobros', '@bot porfa haz los cobros',
+      '@bot inicia cobranza', '@bot cobros'
+    ].includes(lower);
+    if (isAutoCobros && typeof billingService.handleAutoCobros === 'function') {
+      await billingService.handleAutoCobros(fakeGroupMsg, groupJid, baileysUserStates, baileysPendingConfirmations, groupClientShim);
+      return;
+    }
+
+    const isCobrosConfirm = /^@bot\s+(confirmar|confirma|cancelar|cancela)\s+cobros?(\s+(forzar|force|repetir|pendientes))?$/i.test(lower);
+    if (isCobrosConfirm && typeof billingService.handleAwaitingCobrosConfirmation === 'function') {
+      await billingService.handleAwaitingCobrosConfirmation(fakeGroupMsg, groupJid, baileysUserStates, baileysPendingConfirmations, groupClientShim);
+      return;
+    }
+  } catch (gErr) {
+    console.error('[Baileys-310 Group Cmd] Error:', gErr.message);
+    await sendGroup(`❌ Error ejecutando comando en 310: ${gErr.message}`).catch(() => {});
+  }
+}
+
 function enqueueBaileysIncomingMessage(msg) {
   if (!msg || !msg.key) return;
   const remoteJid = String(msg.key.remoteJid || '');
-  if (!remoteJid || remoteJid === 'status@broadcast' || remoteJid.endsWith('@g.us')) return;
+  if (!remoteJid || remoteJid === 'status@broadcast') return;
 
   const rawId = String(msg.key.id || '');
   if (rawId) {
@@ -781,6 +930,18 @@ function enqueueBaileysIncomingMessage(msg) {
       const first = processedMsgIds.values().next().value;
       processedMsgIds.delete(first);
     }
+  }
+
+  // FASE 3: Atender solo comandos explícitos @bot / @restart en grupos administrativos autorizados
+  if (remoteJid.endsWith('@g.us')) {
+    if (!ADMIN_GROUP_IDS.has(remoteJid)) return;
+    const { text } = extractMessageText(msg);
+    const trimmed = String(text || '').trim();
+    if (!trimmed) return;
+    if (/^(@bot\b|@restart\b|!restart\b)/i.test(trimmed)) {
+      handleBaileysGroupCommand(msg, remoteJid, trimmed).catch(() => {});
+    }
+    return;
   }
 
   if (msg.key.fromMe) {
