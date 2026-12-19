@@ -904,7 +904,7 @@ async function transcribeAudioWithAgyCli(mediaData, options = {}) {
     fs.writeFileSync(tmpFile, Buffer.from(mediaData.data, 'base64'));
 
     const cliPrompt = `Lee el archivo de audio en ${tmpFile} usando tu herramienta de lectura de archivos y devuelve UNICAMENTE la transcripción literal en español de lo que dice el cliente, sin comentarios, sin comillas y sin introducciones. Si no hay voz o solo hay silencio/ruido ininteligible, responde exactamente: [inaudible].`;
-    const cliModels = ['Gemini Hydrogen (Low)', 'Gemini Helium (Medium)'];
+    const cliModels = ['Gemini Hydrogen (Low)', 'Gemini Helium (Medium)', 'Claude Sonnet 5.5 (Low)'];
     const useNice = process.platform === 'linux' && fs.existsSync('/usr/bin/nice');
 
     for (const cliModel of cliModels) {
