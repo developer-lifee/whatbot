@@ -275,7 +275,7 @@ function isValidNetflixIspInput(rawText) {
     const words = normalized.replace(/[^a-z0-9\s]/g, ' ').split(/\s+/).filter(w => w.length >= 2);
     if (hasKnownIsp && words.length >= 2) return true;
     if (hasSeparator && words.length >= 2) return true;
-    return words.length >= 3;
+    return false;
 }
 const { pool } = require('./database');
 
@@ -12485,7 +12485,8 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
     }
 
     // --- NUEVO: INTERCEPTAR SUBINTENCIONES / FLUJOS DE PARÉNTESIS ---
-    if (detection.intent === 'duda_contexto') {
+    const bypassDudaForNetflixIsp = currentState === 'awaiting_netflix_operator_post_payment' && !isMedia && isValidNetflixIspInput(inputToUse);
+    if (detection.intent === 'duda_contexto' && !bypassDudaForNetflixIsp) {
         console.log(`[Sub-Intent / Parentesis] Duda de contexto detectada para @${userId.replace('@c.us', '')} en estado '${currentState || 'undefined'}'. Respondiendo con fallback sin alterar estado.`);
         const fallbackInput = quotedContextText ? `${quotedContextText}\n${inputToUse}` : inputToUse;
         const fallbackHist = quotedContextText ? `${hist}\n${quotedContextText}` : hist;
