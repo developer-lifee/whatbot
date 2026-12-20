@@ -13058,14 +13058,20 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
             if (detection.intent === 'cancelar') {
                 console.log(`[Cierre] Intent 'cancelar' detectado para ${userId}. Pidiendo razón de churn.`);
 
-                let rowNumberToCancel = null;
+                let rowsToCancel = [];
                 if (userAccounts && userAccounts.length > 0) {
-                    let targetAccount = null;
+                    let targetAccounts = [];
                     if (detection.detectedPlatform) {
-                        const targetSearch = detection.detectedPlatform.toLowerCase().replace(/[^a-z0-9]/g, '');
-                        targetAccount = userAccounts.find(a => (a.Streaming || "").toLowerCase().replace(/[^a-z0-9]/g, '').includes(targetSearch)) || null;
+                        const tokens = String(detection.detectedPlatform)
+                            .split(/\s*(?:,|\/|;|\by\b|\be\b)\s*/i)
+                            .map(t => t.toLowerCase().replace(/[^a-z0-9]/g, ''))
+                            .filter(Boolean);
+                        targetAccounts = userAccounts.filter(a => {
+                            const st = (a.Streaming || "").toLowerCase().replace(/[^a-z0-9]/g, '');
+                            return st && tokens.some(tok => st.includes(tok) || tok.includes(st));
+                        });
                     } else if (userAccounts.length === 1) {
-                        targetAccount = userAccounts[0];
+                        targetAccounts = [userAccounts[0]];
                     } else {
                         const parseExpMs = (acc) => {
                             const raw = String(acc.vencimiento || acc.Columna4 || acc.deben || '').trim();
@@ -13084,28 +13090,48 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
                         const threeDaysMs = 3 * 24 * 60 * 60 * 1000;
                         const dueAccounts = userAccounts.filter(acc => (parseExpMs(acc) - nowMs) <= threeDaysMs);
                         if (dueAccounts.length === 1) {
-                            targetAccount = dueAccounts[0];
+                            targetAccounts = [dueAccounts[0]];
+                        } else if (dueAccounts.length > 1) {
+                            const duePlatList = Array.from(new Set(dueAccounts.map(a => a.Streaming || 'Servicio').filter(Boolean))).join(', ');
+                            userStates.set(userId, {
+                                state: 'awaiting_churn_account_selection',
+                                nombre: foundName,
+                                candidateAccounts: dueAccounts
+                            });
+                            await message.reply(`🤖 Veo que tienes varias cuentas próximas a vencer o vencidas (*${duePlatList}*). ¿Me confirmas por favor cuál o cuáles de ellas no deseas renovar? 😊`);
+                            return;
                         }
                     }
-                    if (!targetAccount && userAccounts.length > 1) {
+                    if (targetAccounts.length === 0 && userAccounts.length > 1) {
                         const platList = Array.from(new Set(userAccounts.map(a => a.Streaming || 'Servicio').filter(Boolean))).join(', ');
-                        await message.reply(`🤖 Veo que tienes varias cuentas registradas (*${platList}*). ¿Me confirmas por favor cuál de ellas es la que no deseas renovar o deseas cancelar? 😊`);
+                        userStates.set(userId, {
+                            state: 'awaiting_churn_account_selection',
+                            nombre: foundName,
+                            candidateAccounts: userAccounts
+                        });
+                        await message.reply(`🤖 Veo que tienes varias cuentas registradas (*${platList}*). ¿Me confirmas por favor cuál o cuáles de ellas no deseas renovar o deseas cancelar? 😊`);
                         return;
                     }
-                    rowNumberToCancel = (targetAccount || userAccounts[0])._rowNumber;
+                    if (targetAccounts.length === 0) {
+                        targetAccounts = [userAccounts[0]];
+                    }
+                    rowsToCancel = Array.from(new Set(targetAccounts.map(a => a._rowNumber).filter(Boolean)));
                 }
 
-                if (rowNumberToCancel) {
+                if (rowsToCancel.length > 0) {
                     await message.reply("🤖 Oh, entiendo perfectamente. Lamento mucho que hoy no podamos continuar con tu servicio. 😔\n\nEn Sheerit siempre buscamos mejorar: ¿podrías contarnos brevemente la razón de tu decisión? Tu opinión nos ayuda mucho a ser mejores.");
                     userStates.set(userId, {
                         state: 'awaiting_churn_reason',
                         nombre: foundName,
-                        rowNumber: rowNumberToCancel
+                        rowNumber: rowsToCancel[0],
+                        churnPlatforms: rowsToCancel
                     });
                     // Guardado inmediato preventivo ("no renueva - cortar") en caso de que el cliente no responda a la pregunta.
                     const { updateExcelData } = require('./apiService');
                     const dateStr = new Date().toLocaleDateString('es-CO');
-                    updateExcelData(rowNumberToCancel, { "observaciones": `no renueva - cortar (bot ${dateStr})` }).catch(e => console.error("[Churn] Error guardado preventivo:", e.message));
+                    for (const rowNum of rowsToCancel) {
+                        updateExcelData(rowNum, { "observaciones": `no renueva - cortar (bot ${dateStr})` }).catch(e => console.error("[Churn] Error guardado preventivo:", e.message));
+                    }
 
                 } else {
                     await message.reply("🤖 Entiendo. ¡Aquí tienes tu casa para cuando decidas volver! 👋");
@@ -14521,15 +14547,20 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
                 break;
             }
 
-            if (cState.rowNumber) {
+            const churnRows = Array.isArray(cState.churnPlatforms) && cState.churnPlatforms.length > 0
+                ? cState.churnPlatforms
+                : (cState.rowNumber ? [cState.rowNumber] : []);
+            if (churnRows.length > 0) {
                 const { updateExcelData } = require('./apiService');
-                try {
-                    const dateStr = new Date().toLocaleDateString('es-CO');
-                    const finalReason = `cortar ${reason} (bot ${dateStr})`;
-                    await updateExcelData(cState.rowNumber, { "observaciones": finalReason });
-                    console.log(`[Churn] Razón guardada en fila ${cState.rowNumber}: ${finalReason}`);
-                } catch (e) {
-                    console.error("[Churn] Error guardando razón en Excel:", e.message);
+                const dateStr = new Date().toLocaleDateString('es-CO');
+                const finalReason = `cortar ${reason} (bot ${dateStr})`;
+                for (const rowNum of churnRows) {
+                    try {
+                        await updateExcelData(rowNum, { "observaciones": finalReason });
+                        console.log(`[Churn] Razón guardada en fila ${rowNum}: ${finalReason}`);
+                    } catch (e) {
+                        console.error(`[Churn] Error guardando razón en Excel (fila ${rowNum}):`, e.message);
+                    }
                 }
             }
             await message.reply("🤖 ¡Muchas gracias por tu comentario! Lo tendré muy en cuenta. ¡Aquí tienes tu casa para cuando decidas volver! 👋");
