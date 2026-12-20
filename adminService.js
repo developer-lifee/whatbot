@@ -634,6 +634,36 @@ async function executePaymentValidation(userId, userState, client, userStates, a
         }
     }
 
+    try {
+        const { checkPendingWebSaleForPhone } = require('./billingService');
+        const pendingSale = await checkPendingWebSaleForPhone(userState.realPhone || userId, userState.nombre || '');
+        if (pendingSale && pendingSale.order_id) {
+            const { pool } = require('./database');
+            const [existingApproved] = await pool.query('SELECT order_id FROM web_sales_approved WHERE order_id = ? LIMIT 1', [pendingSale.order_id]);
+            if (existingApproved.length === 0) {
+                await pool.query(
+                    'INSERT INTO web_sales_approved (order_id, firstName, lastName, email, whatsapp, platformName, amount, numbersStr, createdAt, payment_link) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                    [
+                        pendingSale.order_id,
+                        pendingSale.firstName || '',
+                        pendingSale.lastName || '',
+                        pendingSale.email || '',
+                        pendingSale.whatsapp || '',
+                        pendingSale.platformName || '',
+                        pendingSale.amount || amount || 0,
+                        pendingSale.numbersStr || '',
+                        pendingSale.createdAt ? new Date(pendingSale.createdAt) : null,
+                        pendingSale.payment_link || null
+                    ]
+                );
+            }
+            await pool.query('DELETE FROM web_sales_pending WHERE order_id = ?', [pendingSale.order_id]);
+            console.log(`[Payment Auto-Validate] 🌐 Orden web pendiente ${pendingSale.order_id} sincronizada a web_sales_approved.`);
+        }
+    } catch (webSyncErr) {
+        console.warn('[Payment Auto-Validate] Error sincronizando web_sales_pending -> web_sales_approved:', webSyncErr.message);
+    }
+
     let report = `✅ *PAGO VALIDADO AUTOMÁTICAMENTE*\n\n`;
     results.forEach(res => {
         report += `- *${res.name || 'Sin plataforma'}*: ${res.status === 'success' ? 'Asignada ✅' : 'Manual ⚠️'}\n`;
@@ -1196,6 +1226,25 @@ async function handleAdminPaymentConfirmation(message, command, client, userStat
 
     let activeStateData = stateData;
 
+    if (activeStateData && !activeStateData.webOrderId) {
+        try {
+            const { checkPendingWebSaleForPhone } = require('./billingService');
+            const pendingWebSale = await checkPendingWebSaleForPhone(realPhoneResolved || phone, activeStateData.nombre || '');
+            if (pendingWebSale && pendingWebSale.order_id) {
+                const { pool } = require('./database');
+                const [alreadyApproved] = await pool.query('SELECT order_id FROM web_sales_approved WHERE order_id = ? LIMIT 1', [pendingWebSale.order_id]);
+                if (alreadyApproved.length === 0) {
+                    activeStateData.webOrderId = pendingWebSale.order_id;
+                    activeStateData.webSaleData = pendingWebSale;
+                } else {
+                    await pool.query('DELETE FROM web_sales_pending WHERE order_id = ?', [pendingWebSale.order_id]);
+                }
+            }
+        } catch (webLookupErr) {
+            console.warn('[Admin Confirm] Error verificando web_sales_pending:', webLookupErr.message);
+        }
+    }
+
     if (!activeStateData || !activeStateData.items || activeStateData.items.length === 0) {
         if (mentionedPlatform) {
             const newItem = { Streaming: mentionedPlatform, platform: { name: mentionedPlatform } };
@@ -1203,6 +1252,24 @@ async function handleAdminPaymentConfirmation(message, command, client, userStat
                 activeStateData = { state: 'awaiting_payment_confirmation', nombre: "Cliente", items: [newItem] };
             } else {
                 activeStateData.items = [newItem];
+            }
+            if (!activeStateData.webOrderId) {
+                try {
+                    const { checkPendingWebSaleForPhone } = require('./billingService');
+                    const pendingWebSale = await checkPendingWebSaleForPhone(realPhoneResolved || phone, activeStateData.nombre || '');
+                    if (pendingWebSale && pendingWebSale.order_id) {
+                        const { pool } = require('./database');
+                        const [alreadyApproved] = await pool.query('SELECT order_id FROM web_sales_approved WHERE order_id = ? LIMIT 1', [pendingWebSale.order_id]);
+                        if (alreadyApproved.length === 0) {
+                            activeStateData.webOrderId = pendingWebSale.order_id;
+                            activeStateData.webSaleData = pendingWebSale;
+                        } else {
+                            await pool.query('DELETE FROM web_sales_pending WHERE order_id = ?', [pendingWebSale.order_id]);
+                        }
+                    }
+                } catch (webLookupErr) {
+                    console.warn('[Admin Confirm] Error verificando web_sales_pending (con plataforma):', webLookupErr.message);
+                }
             }
             userStates.set(userId, activeStateData);
         } else {
