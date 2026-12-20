@@ -713,12 +713,13 @@ async function recordNewSale(userId, userState, paymentMethod, overrideMonths = 
             }
 
             // 1. CASO RENOVACIÓN: Ya tenemos la fila
+            const processedRowsInBatch = userState._processedRowsInBatch || (userState._processedRowsInBatch = new Set());
             let targetRow = null;
             let excelRow = null;
             const itemRow = item.rowNumber || item._rowNumber || item.index;
             if (userState.isRenewal && itemRow) {
                 const tempRow = itemRow;
-                const tempRowData = allRows[tempRow - 2];
+                const tempRowData = allRows.find(r => Number(r._rowNumber || r.rowNumber) === Number(tempRow)) || allRows[tempRow - 2];
                 if (tempRowData) {
                     const rowPhone = (tempRowData.numero || tempRowData.Numero || "").toString().replace(/\D/g, '');
                     const whatsappVal = (tempRowData.whatsapp || "").toString().trim();
@@ -762,6 +763,8 @@ async function recordNewSale(userId, userState, paymentMethod, overrideMonths = 
                 const phoneLast10 = phoneDigits.length >= 10 ? phoneDigits.slice(-10) : phoneDigits;
                 if (phoneLast10 && phoneLast10.length >= 7) {
                     const matchedByPhone = allRows.find(r => {
+                        const rowNum = Number(r._rowNumber || r.rowNumber || (allRows.indexOf(r) + 2));
+                        if (processedRowsInBatch.has(rowNum)) return false;
                         const rowStreaming = r.Streaming || r.Plataforma || '';
                         if (!rowStreaming) return false;
                         const rowPhone = (r.numero || r.Numero || "").toString().replace(/\D/g, '');
@@ -779,6 +782,7 @@ async function recordNewSale(userId, userState, paymentMethod, overrideMonths = 
             }
 
             if (targetRow && excelRow) {
+                processedRowsInBatch.add(Number(targetRow));
                 const baseDate = item.deben || excelRow.deben || excelRow.Deben || null;
                 const realStreamingName = excelRow.Streaming || excelRow.Plataforma || platformName;
                 let fixedDay = null;
