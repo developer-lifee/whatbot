@@ -14722,6 +14722,13 @@ client.on('message', async (message) => {
 
     // --- MECANISMO DE BATCHING PARA MENSAJES INDIVIDUALES ---
     const userId = message.from;
+    const rawMsgType = String(message.type || '').toLowerCase();
+    const rawMsgText = String(message.body || (message._data && (message._data.body || message._data.caption)) || message.caption || '').trim();
+    const nonActionableTypes = new Set(['ciphertext', 'e2e_notification', 'notification', 'notification_template', 'protocol', 'disappearing_mode', 'revoked', 'call_log', 'reaction', 'gp2', 'broadcast_notification', 'group_notification']);
+    if (nonActionableTypes.has(rawMsgType) && !rawMsgText && !message.hasMedia) {
+        return;
+    }
+
     const msgIdSerialized = message.id && message.id._serialized ? String(message.id._serialized) : null;
     if (msgIdSerialized) {
         if (!global.__recentBatchMsgIds) global.__recentBatchMsgIds = new Map();
@@ -14746,8 +14753,11 @@ client.on('message', async (message) => {
     const queue = messageQueues.get(userId);
     if (queue.timer) clearTimeout(queue.timer);
 
-    if (!msgIdSerialized || !queue.messages.some(m => m.id && m.id._serialized === msgIdSerialized)) {
+    const existingIdx = msgIdSerialized ? queue.messages.findIndex(m => m.id && m.id._serialized === msgIdSerialized) : -1;
+    if (existingIdx === -1) {
         queue.messages.push(message);
+    } else if (queue.messages[existingIdx] && String(queue.messages[existingIdx].type || '').toLowerCase() === 'ciphertext' && (rawMsgText || message.hasMedia)) {
+        queue.messages[existingIdx] = message;
     }
 
     const hasAnyMedia = queue.messages.some(m => m.hasMedia || m.type === 'image' || m.type === 'document');
