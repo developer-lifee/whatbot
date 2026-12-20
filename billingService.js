@@ -760,20 +760,48 @@ function extractPlatformFromText(text) {
     return null;
 }
 
-async function checkPendingWebSaleForPhone(phone, name = '') {
-    if (!phone) return null;
+async function checkPendingWebSaleForPhone(phone, name = '', options = {}) {
     const clean = (phone || '').replace(/\D/g, '');
     const last10 = clean.length >= 10 ? clean.slice(-10) : clean;
-    if (!last10 || last10.length !== 10) return null;
+    const email = options && options.email ? String(options.email).trim().toLowerCase() : '';
+    const paymentLink = options && options.paymentLink ? String(options.paymentLink).trim() : '';
+
+    if ((!last10 || last10.length !== 10) && !email && !paymentLink) return null;
 
     const { pool } = require('./database');
     try {
-        // Solo buscar ventas web pendientes de las últimas 4 horas y por coincidencia estricta de teléfono
-        const [rows] = await pool.query(
-            "SELECT * FROM web_sales_pending WHERE (whatsapp LIKE ? OR whatsapp = ?) AND createdAt IS NOT NULL AND createdAt >= NOW() - INTERVAL 4 HOUR ORDER BY createdAt DESC LIMIT 1",
-            [`%${last10}`, clean]
-        );
-        if (rows.length > 0) return rows[0];
+        if (paymentLink) {
+            const [linkRows] = await pool.query(
+                "SELECT * FROM web_sales_pending WHERE payment_link = ? ORDER BY createdAt DESC LIMIT 1",
+                [paymentLink]
+            );
+            if (linkRows.length > 0) return linkRows[0];
+        }
+
+        if (last10 && last10.length === 10) {
+            // Priorizar ventas web pendientes recientes (últimas 4 horas)
+            const [recentRows] = await pool.query(
+                "SELECT * FROM web_sales_pending WHERE (whatsapp LIKE ? OR whatsapp = ?) AND createdAt IS NOT NULL AND createdAt >= NOW() - INTERVAL 4 HOUR ORDER BY createdAt DESC LIMIT 1",
+                [`%${last10}`, clean]
+            );
+            if (recentRows.length > 0) return recentRows[0];
+
+            // Fallback para órdenes Bold con payment_link que no recibieron webhook (hasta 30 días)
+            const [olderBoldRows] = await pool.query(
+                "SELECT * FROM web_sales_pending WHERE (whatsapp LIKE ? OR whatsapp = ?) AND payment_link IS NOT NULL AND payment_link != '' AND createdAt IS NOT NULL AND createdAt >= NOW() - INTERVAL 30 DAY ORDER BY createdAt DESC LIMIT 1",
+                [`%${last10}`, clean]
+            );
+            if (olderBoldRows.length > 0) return olderBoldRows[0];
+        }
+
+        if (email) {
+            const [emailRows] = await pool.query(
+                "SELECT * FROM web_sales_pending WHERE LOWER(email) = ? AND createdAt IS NOT NULL AND createdAt >= NOW() - INTERVAL 30 DAY ORDER BY createdAt DESC LIMIT 1",
+                [email]
+            );
+            if (emailRows.length > 0) return emailRows[0];
+        }
+
         return null;
     } catch (e) {
         console.error('[checkPendingWebSaleForPhone] Error:', e.message);

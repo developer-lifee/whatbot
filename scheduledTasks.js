@@ -190,6 +190,42 @@ async function scheduleDailyCobros(client, userStates, pendingConfirmations, gro
 }
 
 /**
+ * Concilia órdenes web pendientes en Bold API que no recibieron webhook ni redirección.
+ */
+async function reconcilePendingBoldOrders() {
+    if (!process.env.BOLD_IDENTITY_KEY) return;
+    try {
+        const { pool } = require('./database');
+        const [pendingRows] = await pool.query(
+            "SELECT order_id, payment_link FROM web_sales_pending WHERE payment_link IS NOT NULL AND payment_link != '' AND createdAt >= NOW() - INTERVAL 48 HOUR ORDER BY createdAt DESC LIMIT 20"
+        );
+        if (!pendingRows || pendingRows.length === 0) return;
+
+        const port = process.env.PORT || 3000;
+        const fetch = (...args) => import('node-fetch').then(({ default: fetch }) => fetch(...args));
+
+        for (const row of pendingRows) {
+            try {
+                const res = await fetch(`http://127.0.0.1:${port}/api/bold/check-status/${encodeURIComponent(row.order_id)}`, {
+                    method: 'GET',
+                    headers: { 'Content-Type': 'application/json' }
+                });
+                if (res.ok) {
+                    const data = await res.json();
+                    if (data && data.status === 'APPROVED') {
+                        console.log(`✅ [Bold Reconciler] Orden web pendiente ${row.order_id} (${row.payment_link}) conciliada y aprobada automáticamente.`);
+                    }
+                }
+            } catch (orderErr) {
+                console.warn(`[Bold Reconciler] Error conciliando orden ${row.order_id}:`, orderErr.message);
+            }
+        }
+    } catch (err) {
+        console.error('❌ [Bold Reconciler] Error consultando web_sales_pending:', err.message);
+    }
+}
+
+/**
  * Inicializa las tareas automáticas del día.
  * @param {object} client - El cliente de WhatsApp.
  * @param {Map} userStates - Los estados actuales de los usuarios.
@@ -270,10 +306,16 @@ function initDailyAutomation(client, userStates, pendingConfirmations, groupId, 
         }
     });
 
+    // 6. CONCILIACIÓN PERIÓDICA DE ÓRDENES WEB BOLD PENDIENTES (cada 5 minutos)
+    schedule.scheduleJob('*/5 * * * *', async () => {
+        await reconcilePendingBoldOrders();
+    });
+
     console.log('✅ [AUTOMATION] Tareas programadas con éxito.');
 }
 
 module.exports = {
     initDailyAutomation,
-    scheduleDailyCobros
+    scheduleDailyCobros,
+    reconcilePendingBoldOrders
 };

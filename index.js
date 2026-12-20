@@ -177,6 +177,35 @@ async function validatePaymentReceiptFreshnessAndRef(check, userId) {
         const receiptDay = new Date(y, m - 1, d);
         const diffDays = Math.floor((todayStart.getTime() - receiptDay.getTime()) / (1000 * 60 * 60 * 24));
         if (diffDays > MAX_RECEIPT_AGE_DAYS) {
+            const boldLink = String(check.destinationKey || '').trim();
+            let boldPendingApproved = false;
+            if (/^LNK_[A-Z0-9]+$/i.test(boldLink)) {
+                try {
+                    const { pool } = require('./database');
+                    const [pendingBold] = await pool.query('SELECT order_id, payment_link FROM web_sales_pending WHERE payment_link = ? LIMIT 1', [boldLink]);
+                    if (pendingBold && pendingBold.length > 0 && process.env.BOLD_IDENTITY_KEY) {
+                        const fetch = (...args) => import('node-fetch').then(({ default: fetch }) => fetch(...args));
+                        const boldRes = await fetch(`https://integrations.api.bold.co/online/link/v1/${boldLink}`, {
+                            method: 'GET',
+                            headers: { 'Authorization': `x-api-key ${process.env.BOLD_IDENTITY_KEY}`, 'Content-Type': 'application/json' }
+                        });
+                        if (boldRes.ok) {
+                            const boldData = await boldRes.json();
+                            const bState = (boldData.status || boldData.data?.status || '').toUpperCase();
+                            if (bState === 'PAID' || bState === 'APPROVED' || bState === 'SUCCESS') {
+                                console.log(`[PAYMENT VALIDATION] ✅ Link Bold antiguo ${boldLink} confirmado como ${bState} en Bold API. Aprobando orden ${pendingBold[0].order_id}...`);
+                                await approveBoldOrder(pendingBold[0].order_id);
+                                boldPendingApproved = true;
+                            }
+                        }
+                    }
+                } catch (boldCheckErr) {
+                    console.warn('[PAYMENT VALIDATION] Error verificando link Bold pendiente:', boldCheckErr.message);
+                }
+            }
+            if (boldPendingApproved) {
+                return { valid: false, reason: 'already_received_same_user', receiptDateISO, ref: boldLink };
+            }
             console.log(`[PAYMENT VALIDATION] ❌ Comprobante antiguo rechazado para @${userId}: fecha=${receiptDateISO} (${diffDays} días de antigüedad)`);
             return { valid: false, reason: 'expired_date', receiptDateISO, diffDays, ref };
         }
@@ -2308,6 +2337,42 @@ async function approveBoldOrder(orderId) {
     }
     return { status: 'APPROVED', sale: customerData, deliveryResults: results };
 }
+
+async function reconcilePendingBoldOrders() {
+    const apiKey = process.env.BOLD_IDENTITY_KEY;
+    if (!apiKey) return;
+    try {
+        const { pool } = require('./database');
+        const [pendingRows] = await pool.query(
+            "SELECT order_id, payment_link FROM web_sales_pending WHERE payment_link IS NOT NULL AND payment_link != '' AND createdAt >= NOW() - INTERVAL 48 HOUR ORDER BY createdAt DESC LIMIT 20"
+        );
+        if (!pendingRows || pendingRows.length === 0) return;
+        const fetch = (...args) => import('node-fetch').then(({ default: fetch }) => fetch(...args));
+        for (const row of pendingRows) {
+            try {
+                const boldRes = await fetch(`https://integrations.api.bold.co/online/link/v1/${row.payment_link}`, {
+                    method: 'GET',
+                    headers: { 'Authorization': `x-api-key ${apiKey}`, 'Content-Type': 'application/json' }
+                });
+                if (!boldRes.ok) continue;
+                const boldData = await boldRes.json();
+                const bState = (boldData.status || boldData.data?.status || '').toUpperCase();
+                if (bState === 'PAID' || bState === 'APPROVED' || bState === 'SUCCESS') {
+                    console.log(`[Bold Reconciler] 🚀 Orden pendiente ${row.order_id} (${row.payment_link}) confirmada en Bold API (${bState}). Aprobando...`);
+                    await approveBoldOrder(row.order_id);
+                }
+            } catch (itemErr) {
+                console.warn(`[Bold Reconciler] Error consultando orden ${row.order_id}:`, itemErr.message);
+            }
+        }
+    } catch (e) {
+        console.error('[Bold Reconciler] Error general:', e.message);
+    }
+}
+
+setInterval(() => {
+    reconcilePendingBoldOrders().catch(() => {});
+}, 5 * 60 * 1000);
 
 app.get('/api/bold/check-status/:orderId', async (req, res) => {
     try {
