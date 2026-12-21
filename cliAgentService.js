@@ -409,12 +409,20 @@ async function applyCodeModifications(ticket) {
         targetEntries = fallbackNames.map(n => resolveTargetFileEntry(n)).filter(Boolean);
     }
 
-    // Si hay archivos frontend, sincronizar /root/sheeritpage antes de editar (best-effort)
+    // Sincronizar repos antes de editar (best-effort) para evitar divergencia silenciosa en el VPS
     if (FRONTEND_REPO_DIR && targetEntries.some(e => e.isFrontend)) {
         try {
-            execSync('git pull --ff-only origin main', { cwd: FRONTEND_REPO_DIR, encoding: 'utf8', timeout: 30000 });
+            execSync('git checkout -- dist/ 2>/dev/null || true', { cwd: FRONTEND_REPO_DIR, encoding: 'utf8', timeout: 15000 });
+            execSync('git pull --rebase --autostash origin main', { cwd: FRONTEND_REPO_DIR, encoding: 'utf8', timeout: 30000 });
         } catch (pullErr) {
             console.warn('[Antigravity CLI] ⚠️ No se pudo hacer git pull previo en sheeritpage:', pullErr.message);
+        }
+    }
+    if (targetEntries.some(e => !e.isFrontend)) {
+        try {
+            execSync('git pull --rebase --autostash origin main', { cwd: REPO_DIR, encoding: 'utf8', timeout: 30000 });
+        } catch (pullErr) {
+            console.warn('[Antigravity CLI] ⚠️ No se pudo hacer git pull previo en whatbot:', pullErr.message);
         }
     }
 
@@ -789,7 +797,7 @@ async function executeFixAndCommit(ticket) {
             } catch (pushErr) {
                 console.error(`[Antigravity CLI] ⚠️ Error en git push (${label}):`, pushErr.message);
                 try {
-                    execSync('git pull --rebase origin main && git push origin main', { cwd: repoDir, encoding: 'utf8' });
+                    execSync('git pull --rebase --autostash origin main && git push origin main', { cwd: repoDir, encoding: 'utf8' });
                     didPush = true;
                     console.log(`[Antigravity CLI] 🚀 git push origin main exitoso tras rebase (${label}).`);
                 } catch (rebaseErr) {
@@ -827,6 +835,10 @@ async function executeFixAndCommit(ticket) {
                     frontendDeployed = true;
                     console.log(`[Antigravity CLI] 🌐 Frontend desplegado en ${FRONTEND_WEB_ROOT}/`);
                 }
+                // Limpiar dist/ trackeado tras copiar a Nginx para que no bloquee rebase/push en sheeritpage
+                try {
+                    execSync('git checkout -- dist/ 2>/dev/null || true', { cwd: FRONTEND_REPO_DIR, encoding: 'utf8', timeout: 15000 });
+                } catch (_) {}
                 const feCommit = commitAndPushRepo(FRONTEND_REPO_DIR, frontendFiles, 'sheeritpage');
                 if (feCommit.hash) {
                     commitHashes.push(`sheeritpage:${feCommit.hash}`);

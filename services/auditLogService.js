@@ -43,8 +43,31 @@ async function queryActivityLogs({ search = '', actionType = '', agent = '', lim
   const cleanSearch = String(search || '').trim();
   if (cleanSearch) {
     const like = `%${cleanSearch}%`;
-    clauses.push('(description LIKE ? OR CAST(metadata AS CHAR) LIKE ? OR agent_name LIKE ? OR agent_email LIKE ? OR action_type LIKE ?)');
+    const subClauses = [
+      'description LIKE ?',
+      'CAST(metadata AS CHAR) LIKE ?',
+      'agent_name LIKE ?',
+      'agent_email LIKE ?',
+      'action_type LIKE ?'
+    ];
     params.push(like, like, like, like, like);
+
+    const digitsOnly = cleanSearch.replace(/\D/g, '');
+    if (digitsOnly.length >= 7) {
+      const normExpr = (col) => `REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(${col}, ' ', ''), '-', ''), '+', ''), '(', ''), ')', '')`;
+      const normDesc = normExpr('description');
+      const normMeta = normExpr('CAST(metadata AS CHAR)');
+      subClauses.push(`${normDesc} LIKE ?`, `${normMeta} LIKE ?`);
+      params.push(`%${digitsOnly}%`, `%${digitsOnly}%`);
+
+      if (digitsOnly.length > 10) {
+        const last10 = digitsOnly.slice(-10);
+        subClauses.push(`${normDesc} LIKE ?`, `${normMeta} LIKE ?`);
+        params.push(`%${last10}%`, `%${last10}%`);
+      }
+    }
+
+    clauses.push(`(${subClauses.join(' OR ')})`);
   }
 
   const cleanAction = String(actionType || '').trim();
