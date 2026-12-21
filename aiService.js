@@ -1843,8 +1843,9 @@ async function generateEmpatheticFallback(messageContent, isMedia, chatHistory =
 
   const isCommercialReactivation = ['tienen', 'disponible', 'precios', 'precio', 'catalogo', 'catálogo', 'comprar', 'netflix', 'disney', 'cuanto vale', 'cuánto vale'].some(kw => lowerMsg.includes(kw));
   const isPaymentMethodInquiry = /(a\s+)?d[oó]nde\s+(te\s+|se\s+)?(los\s+|las\s+|lo\s+|la\s+|el\s+dinero\s+|la\s+plata\s+)?(transfiero|pago|paso|env[ií]o|mando|consigno|deposito|giro)|a\s+qu[eé]\s+(n[uú]mero|llave|cuenta)|medios?\s*de\s*pago|datos?\s*de\s*pago|\bllave\b|\bbre-?v\b|\bbre-?b\b/i.test(lowerMsg);
+  const isPaymentPromiseOrRenewal = /\b(m[aá]s\s+tarde|en\s+la\s+(tarde|noche)|ma[nñ]ana|luego|despu[eé]s|quincena|fin\s+de\s+mes)\b/i.test(lowerMsg) && /\b(renovar|renovaci[oó]n|pagar|pago|transfiero|consigno|env[ií]o|hago)\b/i.test(lowerMsg);
 
-  if (!isForced && !isCommercialReactivation && !isPaymentMethodInquiry && chatHistory && chatHistory.includes('Asesor Humano (Atención Manual)')) {
+  if (!isForced && !isCommercialReactivation && !isPaymentMethodInquiry && !isPaymentPromiseOrRenewal && chatHistory && chatHistory.includes('Asesor Humano (Atención Manual)')) {
     const lines = chatHistory.split('\n').filter(l => l.trim().length > 0);
     const lastLinesArr = lines.slice(-5);
     const advisorLines = lastLinesArr.filter(l => l.includes('Asesor Humano (Atención Manual)'));

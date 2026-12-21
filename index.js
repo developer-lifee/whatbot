@@ -7147,6 +7147,7 @@ async function processFallbackWithEscalation(message, userId, isMedia, mediaData
 
                 // Validar límite máximo de 14 días
                 let withinLimit = true;
+                let promiseDiffDays = 0;
                 let formattedNoteDate = promiseResult.dateStr;
                 try {
                     const promiseDate = new Date(promiseResult.dateStr + 'T12:00:00');
@@ -7160,6 +7161,7 @@ async function processFallbackWithEscalation(message, userId, isMedia, mediaData
                         withinLimit = false;
                         console.log(`[Promesa de Pago] Ignorada para fila ${targetAccount._rowNumber} por superar el límite de 14 días: ${diffDays} días.`);
                     } else {
+                        promiseDiffDays = diffDays;
                         // Formatear a DD/MM para que sea más legible y estético en el Excel
                         const day = String(promiseDate.getDate()).padStart(2, '0');
                         const month = String(promiseDate.getMonth() + 1).padStart(2, '0');
@@ -7173,6 +7175,21 @@ async function processFallbackWithEscalation(message, userId, isMedia, mediaData
                     const finalObservation = `paga el ${formattedNoteDate} (bot)`;
                     await updateExcelData(targetAccount._rowNumber, { "observaciones": finalObservation });
                     console.log(`[Promesa de Pago] Auto-guardada en Excel fila ${targetAccount._rowNumber}: ${finalObservation}`);
+                    const hasExplicitHour = /\b\d{1,2}(:\d{2})?\s*(am|pm|a\.m\.|p\.m\.)\b|\ba\s+las\s+\d{1,2}\b/i.test(message.body || '');
+                    if (!message.hasMedia && !hasExplicitHour) {
+                        const existingState = userStates.get(userId) || {};
+                        userStates.set(userId, {
+                            ...existingState,
+                            state: 'awaiting_payment_schedule',
+                            scheduleRowNumber: targetAccount._rowNumber,
+                            scheduleDateStr: formattedNoteDate,
+                            schedulePlatform: targetAccount.Streaming || 'tu servicio',
+                            timestamp: Date.now()
+                        });
+                        const dateLabel = promiseDiffDays === 0 ? 'de hoy' : `del ${formattedNoteDate}`;
+                        await message.reply(`🤖 ¡Listo! ¿A qué hora deseas agendar el pago ${dateLabel} para tenerlo en cuenta? 😊`);
+                        return;
+                    }
                 }
             }
         }
@@ -12910,7 +12927,7 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
     // delegar al enrutador contextual (case undefined) preservando nombre, realPhone y lastPaymentValidated.
     if (currentState === 'main_menu' && !['1', '2', '3', '4', '5'].includes(inputToUse.trim())) {
         currentState = undefined;
-    } else if (currentState === 'awaiting_support_details' || currentState === 'authenticated') {
+    } else if (currentState === 'awaiting_support_details' || currentState === 'authenticated' || currentState === 'bot_active' || currentState === 'resolved') {
         if (currentStateData && currentStateData.state === 'awaiting_support_details') {
             const preservedState = { ...currentStateData };
             delete preservedState.state;
@@ -13077,6 +13094,11 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
                 userStates.set(userId, { ...preservedCartData, ...prevAdvisorMeta, state: detection.recoveredState, nombre: recoveredName, ...metadata });
 
                 if (detection.recoveredState === 'waiting_human') {
+                    if (['renovar', 'pagar'].includes(detection.intent) && !message.hasMedia) {
+                        if (await tryHandlePaymentPromise(message, userId, userStates, inputToUse || message.body, userAccounts)) {
+                            return;
+                        }
+                    }
                     // Si la intención es soporte o compra con frustración y NO hay asesor humano activo reciente, NO nos quedamos callados.
                     // Esto evita que el bot ignore fallas reales si un humano habló hace días, pero respeta si un asesor atiende ahora mismo.
                     const isCritical = ['soporte', 'comprar', 'pagar'].includes(detection.intent);
