@@ -60,7 +60,16 @@ const NOISE_PATTERNS = [
   /new sign-?in/i,
   /tu c[oó]digo de acceso/i,
   /confirm your email/i,
-  /confirma tu correo/i
+  /confirma tu correo/i,
+  /\bextracto\b/i,
+  /\bcitaci[oó]n\b/i,
+  /\baudiencia\b/i,
+  /\btutela\b/i,
+  /\bradica(?:do|ci[oó]n)\b/i,
+  /\bdefensor[ií]a\b/i,
+  /\bicbf\b/i,
+  /\breclamaci[oó]n\b/i,
+  /efectividad de garant[ií]a/i
 ];
 
 let schemaReady = false;
@@ -277,7 +286,9 @@ function isNoiseEmail(subject, snippet) {
 function classifyReceipt({ gmailAccount, subject, sender, text, attachments, personalAccounts }) {
   const fullText = `${subject}\n${sender}\n${text}`;
   const isPersonalAccount = personalAccounts.has(String(gmailAccount || '').toLowerCase());
-  const detectedPlatform = detectBusinessPlatform(`${subject}\n${sender}\n${text.slice(0, 1500)}`);
+  // Buscar plataforma de negocio solo en asunto/remitente (o marca explícita en el encabezado) para evitar falsos positivos de firmas ("Microsoft"/"Apple")
+  const headerText = `${subject}\n${sender}`;
+  const detectedPlatform = detectBusinessPlatform(headerText) || detectBusinessPlatform(text.slice(0, 350));
   const electronic = isElectronicInvoice(fullText, attachments);
   const pdf = hasPdfAttachment(attachments);
   const { amount, currency } = extractAmountAndCurrency(`${subject}\n${text.slice(0, 3000)}`);
@@ -352,7 +363,7 @@ async function collectReceiptsFromGmail(options = {}) {
     preview: []
   };
 
-  const gmailQuery = `(subject:(factura OR recibo OR comprobante OR invoice OR receipt OR pago OR "order confirmation" OR "tu factura" OR "orden de compra" OR "electronic invoice") OR has:attachment filename:pdf OR filename:xml) newer_than:${daysBack}d -subject:"Detalle de tu venta por Bre-B"`;
+  const gmailQuery = `subject:(factura OR recibo OR comprobante OR invoice OR receipt OR "order confirmation" OR "tu factura" OR "orden de compra" OR "electronic invoice" OR "gracias por tu pedido" OR "resumen de pago" OR "comprobante de pago") newer_than:${daysBack}d -subject:"Detalle de tu venta por Bre-B" -subject:extracto -subject:citacion -subject:tutela -subject:radicado -subject:reclamacion -subject:garantia`;
 
   try {
     await ensureReceiptCollectorSchema();
