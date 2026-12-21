@@ -27,7 +27,7 @@ async function ensureActiveMatrixTable() {
   if (tableReady) return;
   await pool.query(`
     CREATE TABLE IF NOT EXISTS excel_active_matrix (
-      row_number INT NOT NULL PRIMARY KEY,
+      excel_row_num INT NOT NULL PRIMARY KEY,
       streaming VARCHAR(120) NULL,
       nombre VARCHAR(160) NULL,
       apellido VARCHAR(160) NULL,
@@ -73,7 +73,7 @@ async function syncRowsToActiveMatrix(rows = []) {
 
   const sql = `
     INSERT INTO excel_active_matrix (
-      row_number, streaming, nombre, apellido, whatsapp, numero, phone_normalized,
+      excel_row_num, streaming, nombre, apellido, whatsapp, numero, phone_normalized,
       correo, contrasena, vencimiento, metodo_de_pago, customer_mail, operador,
       pin_perfil, deben, columna4, observaciones, is_free, raw_json
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -137,7 +137,7 @@ async function syncRowsToActiveMatrix(rows = []) {
   let deleted = 0;
   if (activeRowNumbers.length > 0) {
     const [delRes] = await pool.query(
-      'DELETE FROM excel_active_matrix WHERE row_number NOT IN (?)',
+      'DELETE FROM excel_active_matrix WHERE excel_row_num NOT IN (?)',
       [activeRowNumbers]
     );
     deleted = Number(delRes?.affectedRows || 0);
