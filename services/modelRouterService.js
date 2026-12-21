@@ -24,8 +24,9 @@ function classifyComplexity(text, context = {}) {
     return {
       tier: 'complex',
       reason: 'cascade_escalation',
-      preferredModels: ['gemini-4-hydrogen', 'deepseek-flash', 'gemini-3.8-flash'],
+      primaryProvider: 'deepseek',
       deepseekModel: process.env.DEEPSEEK_VISION_MODEL || 'deepseek-flash',
+      fallbackGeminiModels: ['gemini-4-hydrogen', 'gemini-3.8-flash'],
       shouldFlagForCli: true
     };
   }
@@ -34,8 +35,9 @@ function classifyComplexity(text, context = {}) {
     return {
       tier: 'complex',
       reason: COMPLEX_REGEX.test(raw) ? 'high_stakes_keyword' : 'long_or_multimodal',
-      preferredModels: ['gemini-4-hydrogen', 'deepseek-flash', 'gemini-3.8-flash'],
+      primaryProvider: 'deepseek',
       deepseekModel: process.env.DEEPSEEK_VISION_MODEL || 'deepseek-flash',
+      fallbackGeminiModels: ['gemini-4-hydrogen', 'gemini-3.8-flash'],
       shouldFlagForCli: COMPLEX_REGEX.test(raw) || len >= 360
     };
   }
@@ -44,8 +46,9 @@ function classifyComplexity(text, context = {}) {
     return {
       tier: 'simple',
       reason: 'short_or_greeting',
-      preferredModels: ['gemini-flash-lite-latest', 'gemini-4-hydrogen', 'gemini-3.8-flash'],
+      primaryProvider: 'deepseek',
       deepseekModel: process.env.DEEPSEEK_MODEL || 'deepseek-chat',
+      fallbackGeminiModels: ['gemini-flash-lite-latest', 'gemini-4-hydrogen'],
       shouldFlagForCli: false
     };
   }
@@ -53,8 +56,9 @@ function classifyComplexity(text, context = {}) {
   return {
     tier: 'medium',
     reason: 'standard_query',
-    preferredModels: ['gemini-4-hydrogen', 'gemini-flash-lite-latest', 'gemini-3.8-flash'],
+    primaryProvider: 'deepseek',
     deepseekModel: process.env.DEEPSEEK_MODEL || 'deepseek-chat',
+    fallbackGeminiModels: ['gemini-flash-lite-latest', 'gemini-4-hydrogen'],
     shouldFlagForCli: false
   };
 }
