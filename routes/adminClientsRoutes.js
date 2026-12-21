@@ -717,9 +717,27 @@ const { isAdminAuthorized } = require('../middleware/requireAdminAuth');
 app.get('/api/admin/analytics/free-profiles', async (req, res) => {
     try {
         const { fetchCustomersData } = require('../apiService');
+        const { getActiveMatrixAsExcelRows } = require('../services/activeMatrixDbService');
         const { getAccountFamilyInfoMap } = require('../services/adminAssistantModuleActions');
+
+        let dataSource = 'mariadb';
+        const loadRows = async () => {
+            if (process.env.USE_DB_ACTIVE_MATRIX !== '0') {
+                try {
+                    const dbRows = await getActiveMatrixAsExcelRows();
+                    if (Array.isArray(dbRows) && dbRows.length > 0) {
+                        return dbRows;
+                    }
+                } catch (dbErr) {
+                    console.warn('[FreeProfiles] Fallback a Excel por error en MariaDB:', dbErr.message);
+                }
+            }
+            dataSource = 'excel_fallback';
+            return fetchCustomersData(1, 500, false);
+        };
+
         const [rows, familyMap] = await Promise.all([
-            fetchCustomersData(1, 500, false),
+            loadRows(),
             getAccountFamilyInfoMap().catch(() => null)
         ]);
 

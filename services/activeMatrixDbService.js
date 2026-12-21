@@ -234,10 +234,37 @@ async function upsertRowToActiveMatrix(row) {
   return { upserted: true, excelRowNum: rn };
 }
 
+/**
+ * Fase 3 (Lectura desde MariaDB): devuelve las filas en el mismo formato que fetchCustomersData()
+ * usando raw_json para compatibilidad total. Rollback instantáneo con USE_DB_ACTIVE_MATRIX=0.
+ */
+async function getActiveMatrixAsExcelRows() {
+  if (process.env.USE_DB_ACTIVE_MATRIX === '0') {
+    return null;
+  }
+  await ensureActiveMatrixTable();
+  const [rows] = await pool.query('SELECT excel_row_num, raw_json FROM excel_active_matrix ORDER BY excel_row_num ASC');
+  if (!rows || rows.length === 0) return null;
+  const parsed = [];
+  for (const r of rows) {
+    if (!r.raw_json) continue;
+    try {
+      const obj = JSON.parse(r.raw_json);
+      if (obj && typeof obj === 'object') {
+        if (!obj.rowNumber) obj.rowNumber = r.excel_row_num;
+        if (!obj._rowNumber) obj._rowNumber = r.excel_row_num;
+        parsed.push(obj);
+      }
+    } catch (_) {}
+  }
+  return parsed.length > 0 ? parsed : null;
+}
+
 module.exports = {
   ensureActiveMatrixTable,
   syncRowsToActiveMatrix,
   upsertRowToActiveMatrix,
+  getActiveMatrixAsExcelRows,
   getParityReport,
   isRowFree
 };
