@@ -8950,6 +8950,10 @@ REGLAS:
                         const hasThirdPartyIndicators = /(?:correo\s*:|contrase[nñ]a\s*:|perfil\s*:|\bes\s+de\s+[a-záéíóúñ]+|\bpara\s+otra\s+persona\b)/i.test(receiptContextText);
                         if (hasThirdPartyIndicators) curState.thirdPartyAccount = true;
                         if (check.inferredPlatform) curState.explicitPlatformFromText = check.inferredPlatform;
+                        curState.lastMessage = receiptContextText;
+                        if (/\b(otra\s+cuenta|cuenta\s+nueva|cuenta\s+adicional|nueva\s+cuenta|la\s+otra\s+cuenta|quiero\s+comprar)\b/i.test(receiptContextText)) {
+                            curState.isMixedPaymentIntent = true;
+                        }
                         if (!curState.items || curState.items.length === 0 || !curState.isRenewal) {
                             try {
                                 const { getAccountsByPhone } = require('./apiService');

@@ -1364,11 +1364,19 @@ async function adjustDurationToMatchAmount(stateData, paidAmount, userId) {
         const platMentionPatterns = ['netflix', 'disney', 'max', 'hbo', 'prime', 'amazon', 'spotify', 'youtube', 'apple', 'crunchyroll', 'vix', 'paramount', 'canva', 'chatgpt', 'gpt', 'claude', 'gemini', 'microsoft', 'platzi'];
         const mentionedPlatsCount = platMentionPatterns.filter(kw => contextText.includes(kw)).length;
         const mentionedMultiOrAll = mentionedPlatsCount >= 2 || /\b(todas|todos|ambas|ambos|todo|completa|completas|juntas|juntos|renovar\s+todo)\b/i.test(contextText);
+        const isMixedOrAdditionalIntent = /\b(otra\s+cuenta|cuenta\s+nueva|cuenta\s+adicional|nueva\s+cuenta|para\s+otra\s+persona|la\s+otra\s+cuenta|quiero\s+comprar)\b/i.test(contextText);
         const exceedsSingleAccountOneMonth = maxSingleUnitPrice > 0 && paidAmount > maxSingleUnitPrice + 500;
-        const blockSingleAccountMultiMonth = userAccounts.length >= 2 && (hasMultipleExpiring || exceedsSingleAccountOneMonth || mentionedMultiOrAll);
+        const blockSingleAccountMultiMonth = isMixedOrAdditionalIntent || (userAccounts.length >= 2 && (hasMultipleExpiring || exceedsSingleAccountOneMonth || mentionedMultiOrAll));
+        const candidateSingleAccounts = (explicitBase && explicitBase.length >= 3)
+            ? userAccounts.filter(acc => {
+                const st = String(acc.Streaming || '').toLowerCase().trim();
+                const stBase = st.split(/[\s+(]/)[0].replace(/[^a-z0-9]/g, '');
+                return st.includes(explicitBase) || (stBase.length >= 3 && explicitBase.includes(stBase));
+            })
+            : userAccounts;
 
         if (!blockSingleAccountMultiMonth) {
-            for (const acc of userAccounts) {
+            for (const acc of candidateSingleAccounts) {
                 const accStream = (acc.Streaming || "").toUpperCase();
                 const isPlatziPersonal = accStream.includes('PLATZI') && !accStream.includes('COMPARTIDA');
                 if (isPlatziPersonal && Math.abs(paidAmount - 150000) < 500) {
@@ -1414,8 +1422,9 @@ async function adjustDurationToMatchAmount(stateData, paidAmount, userId) {
 
         // 1.4 DETECCIÓN MIXTA: 1 Renovación + 1 Compra Nueva (ej. Caso Julian Rodríguez: Amazon + Netflix = $22.000)
         // Solo permitir detección mixta si la plataforma nueva aparece explícitamente en inferredPlatform o en el historial reciente del chat.
-        if (userAccounts.length === 1 && platforms && platforms.length > 0) {
-            const singleAcc = userAccounts[0];
+        const mixedBaseAccounts = candidateSingleAccounts.length === 1 ? candidateSingleAccounts : userAccounts;
+        if (mixedBaseAccounts.length === 1 && platforms && platforms.length > 0) {
+            const singleAcc = mixedBaseAccounts[0];
             const singlePrice = getPlatformPriceFromExcel(singleAcc, platforms);
             if (paidAmount > singlePrice * 1.3) {
                 let recentChatContext = `${(stateData._lastOcrCheck && stateData._lastOcrCheck.inferredPlatform) || ''} ${stateData.inferredPlatform || ''} ${stateData.platform || ''} ${stateData.lastMessage || ''}`.toLowerCase();
