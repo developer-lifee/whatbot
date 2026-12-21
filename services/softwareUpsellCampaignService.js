@@ -1,4 +1,4 @@
-const { pool } = require('../database');
+const { pool, saveLidPhoneMapping, getLidByPhone } = require('../database');
 const { fetchRawData } = require('../apiService');
 
 let tablesReady = false;
@@ -228,13 +228,22 @@ async function ensureSoftwareUpsellTables() {
       template_variant VARCHAR(16) NULL,
       sent_message TEXT NULL,
       wa_message_id VARCHAR(128) NULL,
+      wa_chat_id VARCHAR(120) NULL,
       error_message VARCHAR(255) NULL,
       processed_at DATETIME NULL,
       created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
       INDEX idx_status (status),
-      INDEX idx_processed_at (processed_at)
+      INDEX idx_processed_at (processed_at),
+      INDEX idx_wa_chat_id (wa_chat_id)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
   `);
+
+  try {
+    const [qCols] = await pool.query('SHOW COLUMNS FROM software_upsell_queue');
+    if (!qCols.some(c => c.Field === 'wa_chat_id')) {
+      await pool.query('ALTER TABLE software_upsell_queue ADD COLUMN wa_chat_id VARCHAR(120) NULL AFTER wa_message_id, ADD INDEX idx_wa_chat_id (wa_chat_id)');
+    }
+  } catch (_) {}
 
   await pool.query(`
     INSERT IGNORE INTO software_upsell_config (id, enabled, agent_name, daily_limit, min_interval_minutes, max_interval_minutes)
@@ -500,23 +509,29 @@ async function processNextSoftwareUpsellItem(client) {
     }
   }
 
-  // 2. Reutilizar chat_id (@lid / @c.us) existente en la tabla chats antes de llamar a getNumberId()
+  // 2. Reutilizar @lid persistido en lid_phone_map o chat_id (@lid / @c.us) en chats antes de llamar a getNumberId()
   const tail10 = normalizeTail10(item.phone);
   let targetChatId = null;
   if (tail10.length === 10) {
-    try {
-      const [existingChats] = await pool.query(
-        `SELECT chat_id FROM chats
-         WHERE (chat_id LIKE '%@lid' OR chat_id LIKE '%@c.us')
-           AND REPLACE(REPLACE(REPLACE(COALESCE(customer_phone, ''), '+', ''), ' ', ''), '-', '') LIKE ?
-         ORDER BY last_message_time DESC
-         LIMIT 1`,
-        [`%${tail10}`]
-      );
-      if (existingChats && existingChats.length > 0 && existingChats[0].chat_id) {
-        targetChatId = existingChats[0].chat_id;
-      }
-    } catch (_) {}
+    targetChatId = await getLidByPhone(item.phone).catch(() => null);
+    if (!targetChatId) {
+      try {
+        const [existingChats] = await pool.query(
+          `SELECT chat_id FROM chats
+           WHERE (chat_id LIKE '%@lid' OR chat_id LIKE '%@c.us')
+             AND REPLACE(REPLACE(REPLACE(COALESCE(customer_phone, ''), '+', ''), ' ', ''), '-', '') LIKE ?
+           ORDER BY last_message_time DESC
+           LIMIT 1`,
+          [`%${tail10}`]
+        );
+        if (existingChats && existingChats.length > 0 && existingChats[0].chat_id) {
+          targetChatId = existingChats[0].chat_id;
+          if (targetChatId.endsWith('@lid')) {
+            await saveLidPhoneMapping(targetChatId, normalized, 'chats_table');
+          }
+        }
+      } catch (_) {}
+    }
   }
 
   if (!targetChatId) {
@@ -556,6 +571,9 @@ async function processNextSoftwareUpsellItem(client) {
     targetChatId = numberId._serialized;
   }
 
+  if (targetChatId && targetChatId.endsWith('@lid')) {
+    await saveLidPhoneMapping(targetChatId, normalized, 'getNumberId');
+  }
   consecutiveNumberLookupFailures = 0;
 
   const variant = TEMPLATE_VARIANTS[Math.floor(Math.random() * TEMPLATE_VARIANTS.length)];
@@ -572,9 +590,9 @@ async function processNextSoftwareUpsellItem(client) {
 
     await pool.query(
       `UPDATE software_upsell_queue
-       SET status = 'sent', template_variant = ?, sent_message = ?, wa_message_id = ?, error_message = NULL, processed_at = NOW()
+       SET status = 'sent', template_variant = ?, sent_message = ?, wa_message_id = ?, wa_chat_id = ?, error_message = NULL, processed_at = NOW()
        WHERE id = ?`,
-      [variant.id, msg, waMessageId, item.id]
+      [variant.id, msg, waMessageId, targetChatId, item.id]
     );
     await pool.query(
       'UPDATE software_upsell_config SET next_run_at = ?, last_sent_at = NOW() WHERE id = 1',

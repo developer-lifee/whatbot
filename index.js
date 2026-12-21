@@ -2948,6 +2948,10 @@ app.get('/api/admin/tickets', async (req, res) => {
                 // E. Guardar en base de datos para futuras consultas
                 if (resolvedPhoneFromLid) {
                     pool.query('UPDATE chats SET customer_phone = ? WHERE chat_id = ?', [resolvedPhoneFromLid, userId]).catch(() => {});
+                    if (userId && userId.endsWith('@lid')) {
+                        const { saveLidPhoneMapping } = require('./database');
+                        saveLidPhoneMapping(userId, resolvedPhoneFromLid, 'index_tickets').catch(() => {});
+                    }
                 }
 
                 const botNum = (client && client.info && client.info.wid) ? client.info.wid.user : '3118587974';
@@ -8052,13 +8056,16 @@ async function baseProcessIncomingMessage(messages) {
         if (cleanResolved.length >= 7 && cleanResolved !== '573118587974') {
             realPhone = cleanResolved;
 
-            // Persistir mapeo en DB chats y userStates
+            // Persistir mapeo en DB chats, lid_phone_map y userStates
             try {
-                const { pool } = require('./database');
+                const { pool, saveLidPhoneMapping } = require('./database');
                 await pool.query(
                     'UPDATE chats SET customer_phone = ? WHERE chat_id = ?',
                     [realPhone, userId]
                 );
+                if (userId && userId.endsWith('@lid')) {
+                    await saveLidPhoneMapping(userId, realPhone, 'index_msg_resolve');
+                }
             } catch (e) { }
 
             const targetState = userStates.get(userId);
