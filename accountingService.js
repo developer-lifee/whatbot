@@ -689,6 +689,87 @@ async function getTransactions(startDate, endDate) {
   return rows;
 }
 
+/**
+ * Reclasifica la plataforma (y opcionalmente el tipo) de una transacción de flujo de caja
+ * preservando intacto el Gmail Match bancario en cash_flow_entries y validated_payments_log
+ */
+async function reclassifyTransaction(id, newPlatform, newPaymentType = null) {
+  const txId = Number(id);
+  const cleanPlat = String(newPlatform || '').trim().toUpperCase();
+  if (!txId || !cleanPlat) {
+    throw new Error('ID de movimiento y plataforma destino son requeridos.');
+  }
+
+  const [rows] = await pool.query('SELECT * FROM cash_flow_entries WHERE id = ? LIMIT 1', [txId]);
+  if (rows.length === 0) {
+    throw new Error('Movimiento no encontrado en flujo de caja.');
+  }
+
+  const entry = rows[0];
+  const oldPlat = String(entry.platform || 'OTROS').trim().toUpperCase();
+  let updatedDesc = String(entry.description || '');
+  if (newPaymentType === 'new_sale') {
+    updatedDesc = updatedDesc.replace(/^Renovación confirmada/i, 'Venta confirmada');
+  } else if (newPaymentType === 'renewal') {
+    updatedDesc = updatedDesc.replace(/^Venta confirmada/i, 'Renovación confirmada');
+  }
+  const tag = `[Reclasificado: ${oldPlat} -> ${cleanPlat}]`;
+  if (!updatedDesc.includes(tag)) {
+    updatedDesc = `${updatedDesc} ${tag}`.trim();
+  }
+
+  await pool.query(
+    'UPDATE cash_flow_entries SET platform = ?, description = ? WHERE id = ?',
+    [cleanPlat, updatedDesc, txId]
+  );
+
+  const gmailMatch = String(entry.description || '').match(/Gmail Match\s*\(([a-zA-Z0-9_-]+)\)/i);
+  const validType = ['renewal', 'new_sale', 'mixed'].includes(newPaymentType) ? newPaymentType : null;
+  if (gmailMatch && gmailMatch[1]) {
+    await pool.query(
+      'UPDATE validated_payments_log SET platform = ?, payment_type = COALESCE(?, payment_type) WHERE gmail_match_id = ?',
+      [cleanPlat, validType, gmailMatch[1]]
+    );
+  }
+
+  return {
+    success: true,
+    id: txId,
+    old_platform: oldPlat,
+    new_platform: cleanPlat,
+    gmail_match_id: gmailMatch ? gmailMatch[1] : null
+  };
+}
+
+/**
+ * Elimina una transacción errónea de flujo de caja y su registro asociado en validated_payments_log si aplica
+ */
+async function deleteTransaction(id) {
+  const txId = Number(id);
+  if (!txId) {
+    throw new Error('ID de movimiento inválido.');
+  }
+
+  const [rows] = await pool.query('SELECT * FROM cash_flow_entries WHERE id = ? LIMIT 1', [txId]);
+  if (rows.length === 0) {
+    throw new Error('Movimiento no encontrado en flujo de caja.');
+  }
+
+  const entry = rows[0];
+  const gmailMatch = String(entry.description || '').match(/Gmail Match\s*\(([a-zA-Z0-9_-]+)\)/i);
+  await pool.query('DELETE FROM cash_flow_entries WHERE id = ?', [txId]);
+
+  if (gmailMatch && gmailMatch[1]) {
+    await pool.query('DELETE FROM validated_payments_log WHERE gmail_match_id = ?', [gmailMatch[1]]);
+  }
+
+  return {
+    success: true,
+    deleted_id: txId,
+    gmail_match_id: gmailMatch ? gmailMatch[1] : null
+  };
+}
+
 async function recordRefund(data, waClient = null) {
   await ensureRefundsTable();
   const customerName = String(data.customer_name || '').trim();

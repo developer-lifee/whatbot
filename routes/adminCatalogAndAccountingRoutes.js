@@ -672,6 +672,40 @@ app.post('/api/public/track-click', async (req, res) => {
     }
 });
 
+app.get('/api/admin/accounting/transactions', async (req, res) => {
+    try {
+        const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Bogota' }).format(new Date());
+        const startDate = req.query.startDate || today;
+        const endDate = req.query.endDate || today;
+        const rows = await accountingService.getTransactions(startDate, endDate);
+        res.json(rows);
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+
+app.post('/api/admin/accounting/transaction/reclassify', async (req, res) => {
+    try {
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
+        const { id, platform, paymentType } = req.body;
+        const result = await accountingService.reclassifyTransaction(id, platform, paymentType || null);
+        res.json(result);
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.post('/api/admin/accounting/transaction/delete', async (req, res) => {
+    try {
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
+        const { id } = req.body;
+        const result = await accountingService.deleteTransaction(id);
+        res.json(result);
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
 // --- VIDEO EXAMPLES A/B TRACKING & CONVERSION ENDPOINTS ---
 
 let videoExampleTableReady = false;
