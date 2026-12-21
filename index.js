@@ -4261,6 +4261,61 @@ async function getEngineeringActivityMetrics() {
     return payload;
 }
 
+let coachingMetricsCache = { expiresAt: 0, data: null };
+async function getCoachingActivityMetrics() {
+    if (coachingMetricsCache.data && Date.now() < coachingMetricsCache.expiresAt) {
+        return coachingMetricsCache.data;
+    }
+    const GROUP_LABELS = {
+        '120363161345379149@g.us': 'Junta / Operación',
+        '120363427163636523@g.us': 'Errors bot',
+        '120363102144405222@g.us': 'Admin Sheerit',
+        '120363427611461110@g.us': 'Reembolsos'
+    };
+    const ownerFilter = `(
+        sender_id = '267091416482023@lid'
+        OR LOWER(COALESCE(sender_name, '')) LIKE '%esteban%'
+        OR LOWER(COALESCE(sender_name, '')) LIKE '%david avila%'
+        OR LOWER(COALESCE(sender_name, '')) LIKE '%homopasivo%'
+    )`;
+    const [totalsRows] = await pool.query(`
+        SELECT
+            SUM(DATE(DATE_SUB(created_at, INTERVAL 5 HOUR)) = DATE(DATE_SUB(NOW(), INTERVAL 5 HOUR))) AS today_cnt,
+            SUM(created_at >= DATE_SUB(NOW(), INTERVAL 7 DAY)) AS d7_cnt,
+            SUM(created_at >= DATE_SUB(NOW(), INTERVAL 30 DAY)) AS d30_cnt,
+            SUM(DATE_FORMAT(DATE_SUB(created_at, INTERVAL 5 HOUR), '%Y-%m') = DATE_FORMAT(DATE_SUB(NOW(), INTERVAL 5 HOUR), '%Y-%m')) AS month_cnt
+        FROM messages
+        WHERE chat_id LIKE '%@g.us'
+          AND ${ownerFilter}
+    `);
+    const [groupRows] = await pool.query(`
+        SELECT chat_id, COUNT(*) AS month_cnt,
+               SUM(DATE(DATE_SUB(created_at, INTERVAL 5 HOUR)) = DATE(DATE_SUB(NOW(), INTERVAL 5 HOUR))) AS today_cnt
+        FROM messages
+        WHERE chat_id LIKE '%@g.us'
+          AND ${ownerFilter}
+          AND created_at >= DATE_SUB(NOW(), INTERVAL 30 DAY)
+        GROUP BY chat_id
+        ORDER BY month_cnt DESC
+    `);
+    const t = (totalsRows && totalsRows[0]) || {};
+    const payload = {
+        owner: 'Esteban',
+        messagesToday: Number(t.today_cnt || 0),
+        messages7d: Number(t.d7_cnt || 0),
+        messages30d: Number(t.d30_cnt || 0),
+        messagesMonth: Number(t.month_cnt || 0),
+        byGroup: (groupRows || []).map(g => ({
+            chatId: g.chat_id,
+            label: GROUP_LABELS[g.chat_id] || g.chat_id,
+            today: Number(g.today_cnt || 0),
+            last30d: Number(g.month_cnt || 0)
+        }))
+    };
+    coachingMetricsCache = { expiresAt: Date.now() + 5 * 60 * 1000, data: payload };
+    return payload;
+}
+
 app.get('/api/admin/tickets/metrics', async (req, res) => {
     try {
         const [summary] = await pool.query(`
@@ -4348,6 +4403,15 @@ app.get('/api/admin/tickets/metrics', async (req, res) => {
             commitsMonth: 0,
             byRepo: { whatbotToday: 0, sheeritpageToday: 0, whatbot7d: 0, sheeritpage7d: 0, whatbotMonth: 0, sheeritpageMonth: 0 },
             recentCommits: []
+        }));
+
+        const coachingActivity = await getCoachingActivityMetrics().catch(() => ({
+            owner: 'Esteban',
+            messagesToday: 0,
+            messages7d: 0,
+            messages30d: 0,
+            messagesMonth: 0,
+            byGroup: []
         }));
 
         const { getContentActivityMetrics } = require('./services/contentTrackingService');
@@ -4537,6 +4601,7 @@ app.get('/api/admin/tickets/metrics', async (req, res) => {
             realActivityToday,
             dbActivity7d: normalizedDbActivity7d,
             engineeringActivity,
+            coachingActivity,
             contentActivity
         });
     } catch (e) {
