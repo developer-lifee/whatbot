@@ -6567,14 +6567,10 @@ client.on('message_create', async (msg) => {
     // Ignorar si el mensaje es antiguo
     if (msg.timestamp < BOT_START_TIME) return;
 
-    // Persistir mensaje en base de datos (chats directos + grupos internos de operación/Errors bot/reembolsos)
+    // Persistir mensaje en base de datos (chats directos y todos los grupos de la línea oficial de Sheerit)
     const targetChatId = msg.fromMe ? msg.to : msg.from;
     if (targetChatId && (targetChatId.includes('3118587974') || targetChatId.includes('573118587974'))) return;
-    const isInternalGroupToPersist = Boolean(targetChatId && targetChatId.includes('@g.us') && (
-        ADMIN_GROUP_IDS.includes(targetChatId) ||
-        targetChatId === '120363427611461110@g.us' // Grupo reembolsos
-    ));
-    if (targetChatId && (!targetChatId.includes('@g.us') || isInternalGroupToPersist) && !targetChatId.includes('status@broadcast')) {
+    if (targetChatId && !targetChatId.includes('status@broadcast')) {
         const msgType = typeof msg.type === 'string' ? msg.type.toLowerCase() : '';
         const ignoredTypes = new Set(['e2e_notification', 'notification_template', 'ciphertext', 'protocol', 'revoked', 'reaction', 'call_log', 'gp2']);
         const hasContent = (typeof msg.body === 'string' && msg.body.trim() !== '') || !!msg.hasMedia;
