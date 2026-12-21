@@ -1756,8 +1756,18 @@ app.post('/api/admin/client/cut-service', express.json(), async (req, res) => {
             }
         }
 
-        if (!targetRow || isNaN(targetRow)) {
+        if (!targetRow || isNaN(targetRow) || !targetData) {
             return res.status(404).json({ success: false, message: 'No se encontró la fila del cliente en Excel' });
+        }
+
+        const slotName = `${targetData.Nombre || ''} ${targetData.Apellido || targetData.apellido || ''}`.trim();
+        const slotPhone = (targetData.numero || targetData.Numero || targetData.whatsapp || '').toString().replace(/\D/g, '');
+        const expectedPhone = (phone || '').toString().replace(/\D/g, '');
+        if (!slotName && !slotPhone) {
+            return res.status(409).json({ success: false, code: 'SLOT_ALREADY_EMPTY', message: `La casilla #${targetRow} ya se encuentra vacía. Recarga la tabla para ver el estado actual.` });
+        }
+        if (expectedPhone.length >= 7 && slotPhone.length >= 7 && slotPhone.slice(-10) !== expectedPhone.slice(-10)) {
+            return res.status(409).json({ success: false, code: 'SLOT_REASSIGNED', message: `La fila #${targetRow} ahora pertenece a otro cliente (${slotName || slotPhone}). Recarga la tabla antes de cortar.` });
         }
 
         const today = getTodayInBogota ? getTodayInBogota() : new Date();
@@ -1949,7 +1959,9 @@ const { isAdminAuthorized } = require('../middleware/requireAdminAuth');
         for (const item of items) {
             try {
                 let targetRow = parseInt(item.rowNumber, 10);
-                let targetData = (targetRow && !isNaN(targetRow)) ? allRows[targetRow - 2] : null;
+                let targetData = (targetRow && !isNaN(targetRow))
+                    ? (allRows.find(r => (r._rowNumber || (allRows.indexOf(r) + 2)) === targetRow) || null)
+                    : null;
                 if (!targetRow || isNaN(targetRow) || !targetData) {
                     const cleanPhone = String(item.phone || '').replace(/\D/g, '');
                     const found = allRows.find(r => {
@@ -1962,8 +1974,19 @@ const { isAdminAuthorized } = require('../middleware/requireAdminAuth');
                         targetData = found;
                     }
                 }
-                if (!targetRow || isNaN(targetRow)) {
+                if (!targetRow || isNaN(targetRow) || !targetData) {
                     errors.push({ item, error: 'Fila no encontrada' });
+                    continue;
+                }
+                const batchSlotName = `${targetData.Nombre || ''} ${targetData.Apellido || targetData.apellido || ''}`.trim();
+                const batchSlotPhone = String(targetData.numero || targetData.Numero || targetData.whatsapp || '').replace(/\D/g, '');
+                const batchExpectedPhone = String(item.phone || '').replace(/\D/g, '');
+                if (!batchSlotName && !batchSlotPhone) {
+                    errors.push({ item, error: `La casilla #${targetRow} ya se encuentra vacía` });
+                    continue;
+                }
+                if (batchExpectedPhone.length >= 7 && batchSlotPhone.length >= 7 && batchSlotPhone.slice(-10) !== batchExpectedPhone.slice(-10)) {
+                    errors.push({ item, error: `La fila #${targetRow} ahora pertenece a otro cliente (${batchSlotName || batchSlotPhone})` });
                     continue;
                 }
 
