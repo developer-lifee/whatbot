@@ -681,7 +681,7 @@ async function getTodayAutoCobrosTime() {
 
   const [h, m] = openingStr.split(':').map(Number);
   const totalOpeningMinutes = h * 60 + m;
-  const targetCobrosMinutes = totalOpeningMinutes + 45; // Exactamente 45 minutos después
+  const targetCobrosMinutes = totalOpeningMinutes; // Inicia justo a la hora de entrada de soporte (en rondas de ~30 min)
 
   const cobroH = Math.floor(targetCobrosMinutes / 60) % 24;
   const cobroM = targetCobrosMinutes % 60;

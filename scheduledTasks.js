@@ -97,7 +97,7 @@ async function executeDailyCobros({ client, userStates, pendingConfirmations, gr
 
     const triggerLabel = reason === 'catch-up'
         ? `CATCH-UP tras reinicio (hora programada ${cobrosInfo.timeStr})`
-        : `${cobrosInfo.timeStr} (45 min después de entrada ${cobrosInfo.openingTimeStr})`;
+        : `${cobrosInfo.timeStr} (hora exacta de entrada ${cobrosInfo.openingTimeStr})`;
     console.log(`🚀 [${triggerLabel}] Iniciando proceso automático de cobros...`);
 
     try {
@@ -132,7 +132,7 @@ async function scheduleDailyCobros(client, userStates, pendingConfirmations, gro
         const { getTodayAutoCobrosTime, getNowInBogota } = require('./supportScheduleService');
         const cobrosInfo = await getTodayAutoCobrosTime();
         
-        console.log(`⏰ [AUTOMATION] Cobros automáticos para hoy calculados: ${cobrosInfo.timeStr} (Hora de entrada soporte: ${cobrosInfo.openingTimeStr} + 45 min)`);
+        console.log(`⏰ [AUTOMATION] Cobros automáticos para hoy calculados: ${cobrosInfo.timeStr} (Hora de entrada soporte: ${cobrosInfo.openingTimeStr}, rondas de ~30 min)`);
 
         if (cobrosJob) {
             cobrosJob.cancel();

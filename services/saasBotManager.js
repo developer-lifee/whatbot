@@ -3897,6 +3897,44 @@ async function createSaasBugTicket(tenantId, payload = {}, waClient = null) {
         await waClient.sendMessage(ERRORS_BOT_GROUP_ID, waMsg);
         whatsappNotified = true;
         await pool.query('UPDATE saas_bot_bug_tickets SET whatsapp_notified = 1 WHERE id = ?', [insRes.insertId]);
+
+        // Disparar diagnóstico automático en segundo plano con Antigravity CLI (no bloquea la respuesta al tenant)
+        setImmediate(async () => {
+          try {
+            const { callAgyCli } = require('../cliAgentService');
+            const diagPrompt =
+              `Diagnostica de forma concisa este bug SaaS recién reportado (Ticket #${insRes.insertId}).\n` +
+              `Negocio: ${tenant?.business_name || `Tenant #${tenantId}`}\n` +
+              `Categoría: ${category}\n` +
+              `Título: ${title}\n` +
+              `Descripción: ${description}\n` +
+              (stepsToReproduce ? `Pasos: ${stepsToReproduce}\n` : '') +
+              `\nResponde en español con máximo 8 líneas:\n` +
+              `1) Causa raíz probable\n2) Archivo/módulo a revisar\n3) Plan de solución recomendado (sin aplicar cambios ni reiniciar PM2).`;
+            const cliDiag = await callAgyCli(
+              diagPrompt,
+              'Eres Antigravity CLI diagnosticando tickets de bugs SaaS en modo solo lectura.',
+              null,
+              { timeoutMs: 120000 }
+            );
+            const cleanDiag = String(cliDiag || '').trim().slice(0, 1800);
+            if (cleanDiag) {
+              await waClient.sendMessage(
+                ERRORS_BOT_GROUP_ID,
+                `🤖 *[AUTO-DIAGNÓSTICO CLI — Ticket SaaS #${insRes.insertId}]*\n\n${cleanDiag}`
+              ).catch(() => {});
+              await pool.query(
+                `UPDATE saas_bot_bug_tickets
+                 SET admin_notes = COALESCE(NULLIF(admin_notes, ''), ?),
+                     status = IF(status = 'reported', 'in_review', status)
+                 WHERE id = ?`,
+                [`[Auto-diagnóstico CLI]\n${cleanDiag}`, insRes.insertId]
+              ).catch(() => {});
+            }
+          } catch (diagErr) {
+            console.warn(`[SaaS BugTicket #${insRes.insertId}] Auto-diagnóstico CLI omitido:`, diagErr.message);
+          }
+        });
       }
     } catch (err) {
       console.warn(`[SaaS BugTicket #${insRes.insertId}] No se pudo notificar a Errors bot:`, err.message);

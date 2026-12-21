@@ -2083,6 +2083,41 @@ async function sendBulkCharges(client, records, requesterId = null, userStates =
             continue;
         }
 
+        // Opt-out automático: si el cliente dijo "no quiero renovar" / "no me escriban" / "no me cobren" en los últimos 14 días
+        try {
+            const { pool, getInboundRepliesByPhone } = require('./database');
+            await pool.query(`
+                CREATE TABLE IF NOT EXISTS billing_opt_outs (
+                    phone VARCHAR(32) NOT NULL PRIMARY KEY,
+                    reason VARCHAR(200) NULL,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+            `);
+            const optTail = String(r.phone || '').replace(/\D/g, '').slice(-10);
+            if (optTail.length === 10) {
+                const [optRows] = await pool.query('SELECT phone, reason FROM billing_opt_outs WHERE phone LIKE ? LIMIT 1', [`%${optTail}`]);
+                if (optRows && optRows.length > 0) {
+                    console.log(`[Billing Opt-Out] ⏭️ Omitido cobro a ${r.name} (${r.phone}): opt-out activo (${optRows[0].reason || 'previo'}).`);
+                    continue;
+                }
+                const since14d = new Date(Date.now() - 14 * 24 * 60 * 60 * 1000);
+                const recentReplies = await getInboundRepliesByPhone(r.phone, since14d, 10);
+                const optOutRegex = /\b(no\s+quiero\s+renovar|no\s+me\s+escrib[ae]n?|dejen?\s+de\s+escribir|no\s+me\s+cobr[ae]n?|no\s+voy\s+a\s+renovar|no\s+gracias\s+no\s+quiero)\b/i;
+                const matchedOptOut = (recentReplies || []).find(m => optOutRegex.test(String(m.body || '')));
+                if (matchedOptOut) {
+                    const reasonTxt = String(matchedOptOut.body || '').slice(0, 180);
+                    await pool.query(
+                        'INSERT IGNORE INTO billing_opt_outs (phone, reason) VALUES (?, ?)',
+                        [String(r.phone).replace(/\D/g, ''), reasonTxt]
+                    ).catch(() => {});
+                    console.log(`[Billing Opt-Out] 🛑 Cliente ${r.name} (${r.phone}) marcado opt-out automáticamente por: "${reasonTxt.slice(0, 60)}"`);
+                    continue;
+                }
+            }
+        } catch (optErr) {
+            console.warn('[Billing Opt-Out] Warning verificando opt-out:', optErr.message);
+        }
+
         // Si el cliente ya tiene un hilo único @lid activo en chats, enviar directamente a ese @lid
         // para evitar crear sesiones Signal paralelas @c.us que producen "Esperando mensaje. Esto puede tomar tiempo".
         let preferredSendJid = dest;
@@ -2159,13 +2194,16 @@ async function sendBulkCharges(client, records, requesterId = null, userStates =
         }
     }
 
-    // Ritmo humano anti-ban: 18 a 32 segundos aleatorios entre cada cobro + pausa larga (60-90s) cada 10 envíos
+    // Ritmo humano anti-ban en rondas de ~30 minutos:
+    // - Entre cada cobro de la ronda: 20 a 45 s aleatorios (~5–7 min por ronda de 10).
+    // - Al completar cada ronda de 10 cobros: pausa aleatoria de 22 a 28 min (total ~30 min por ronda).
     if (exitosos > 0 && exitosos % 10 === 0) {
-        const batchCooldownMs = 60000 + Math.floor(Math.random() * 30000);
-        console.log(`🛡️ [Billing Anti-Ban] Lote de ${exitosos} cobros completado. Pausa de respiración de ${(batchCooldownMs / 1000).toFixed(0)}s...`);
+        const batchCooldownMs = Math.round((22 + Math.random() * 6) * 60 * 1000);
+        const minsLabel = (batchCooldownMs / 60000).toFixed(1);
+        console.log(`🛡️ [Billing Anti-Ban] Ronda de ${exitosos} cobros completada. Siguiente ronda en ~${minsLabel} min (aleatorio dentro de la media hora)...`);
         await new Promise(resolve => setTimeout(resolve, batchCooldownMs));
     } else {
-        const humanDelayMs = 18000 + Math.floor(Math.random() * 14000);
+        const humanDelayMs = 20000 + Math.floor(Math.random() * 25000);
         await new Promise(resolve => setTimeout(resolve, humanDelayMs));
     }
   }

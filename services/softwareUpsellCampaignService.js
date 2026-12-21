@@ -442,6 +442,21 @@ async function processNextSoftwareUpsellItem(client) {
   }
 
   const bogota = getBogotaNowParts();
+
+  // No mezclar campaña en frío (software_upsell) en días de cobros fuertes (>= 20 cobros enviados hoy)
+  try {
+    const fs = require('fs');
+    const path = require('path');
+    const billingTrackerPath = path.join(__dirname, '..', 'billing_sent_today.json');
+    if (fs.existsSync(billingTrackerPath)) {
+      const tracker = JSON.parse(fs.readFileSync(billingTrackerPath, 'utf8'));
+      if (tracker && tracker.date === bogota.dateStr && Array.isArray(tracker.phones) && tracker.phones.length >= 20) {
+        console.log(`[SoftwareUpsell] ⏸️ Pospuesto por hoy: ya salieron ${tracker.phones.length} cobros automáticos (regla anti-ban no mezclar campañas).`);
+        return { processed: false, reason: `deferred_heavy_billing_day (${tracker.phones.length} cobros)` };
+      }
+    }
+  } catch (_) {}
+
   const [todayCountRows] = await pool.query(
     `SELECT COUNT(*) AS cnt
      FROM software_upsell_queue
