@@ -1477,6 +1477,17 @@ app.post('/api/admin/accounting/renewals/save', async (req, res) => {
     }
 });
 
+app.post('/api/admin/accounting/renewals/card-details', async (req, res) => {
+    try {
+        const { id, password } = req.body;
+        if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
+        const cardDetails = await accountingService.getRenewalVirtualCardDetails(id);
+        res.json({ success: true, card_details: cardDetails });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
 app.post('/api/admin/accounting/renewals/delete', async (req, res) => {
     try {
         const { id, password } = req.body;

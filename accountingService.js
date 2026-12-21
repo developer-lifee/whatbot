@@ -1,5 +1,38 @@
+const crypto = require('crypto');
 const { pool } = require('./database');
 const { fetchCustomersData, getJsDateFromExcel } = require('./apiService');
+
+// --- Cifrado AES-256-GCM para datos completos de tarjetas virtuales en account_renewals ---
+function getVirtualCardAesKey() {
+  const secret = process.env.CLAUDE_KEY_ENCRYPTION_SECRET || process.env.ADMIN_SESSION_SECRET || 'sheerit-admin-session-secret-2026';
+  return crypto.createHash('sha256').update(String(secret)).digest();
+}
+
+function encryptVirtualCard(plainText) {
+  const clean = String(plainText || '').trim();
+  if (!clean) return null;
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', getVirtualCardAesKey(), iv);
+  const encrypted = Buffer.concat([cipher.update(clean, 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `${iv.toString('hex')}:${tag.toString('hex')}:${encrypted.toString('hex')}`;
+}
+
+function decryptVirtualCard(payload) {
+  if (!payload || typeof payload !== 'string') return null;
+  const parts = payload.split(':');
+  if (parts.length !== 3) return null;
+  try {
+    const iv = Buffer.from(parts[0], 'hex');
+    const tag = Buffer.from(parts[1], 'hex');
+    const enc = Buffer.from(parts[2], 'hex');
+    const decipher = crypto.createDecipheriv('aes-256-gcm', getVirtualCardAesKey(), iv);
+    decipher.setAuthTag(tag);
+    return Buffer.concat([decipher.update(enc), decipher.final()]).toString('utf8');
+  } catch {
+    return null;
+  }
+}
 
 const SEED_STREAMING_COSTS = [
   { platform: 'AMAZON', email: 'Alzap1479@gmail.com', total_cost: 14000, profile_slots: 6, duration_days: 30, expiration_date: '2024-06-15' },
@@ -211,6 +244,7 @@ async function initAccountingTables() {
         account_email VARCHAR(255) NOT NULL,
         provider VARCHAR(100) NULL,
         payment_method VARCHAR(255) NULL,
+        virtual_card_details_enc TEXT NULL,
         amount_paid DECIMAL(12,2) NOT NULL DEFAULT 0,
         renewal_date DATE NOT NULL,
         expiration_date DATE NOT NULL,
@@ -223,6 +257,13 @@ async function initAccountingTables() {
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
       )
     `);
+
+    try {
+      const [renCols] = await pool.query("SHOW COLUMNS FROM account_renewals");
+      if (!renCols.some(c => c.Field === 'virtual_card_details_enc')) {
+        await pool.query("ALTER TABLE account_renewals ADD COLUMN virtual_card_details_enc TEXT NULL AFTER payment_method");
+      }
+    } catch (renColErr) { /* ya existe o sin permiso */ }
 
     await pool.query(`
       CREATE TABLE IF NOT EXISTS cash_flow_entries (
@@ -370,6 +411,7 @@ async function recordAccountRenewal(data) {
     account_email,
     provider,
     payment_method,
+    virtual_card_details = '',
     amount_paid,
     renewal_date,
     expiration_date,
@@ -414,15 +456,17 @@ async function recordAccountRenewal(data) {
   }
 
   // 2. Insertar registro histórico en account_renewals
+  const virtualCardEnc = encryptVirtualCard(virtual_card_details);
   const [resRen] = await pool.query(
     `INSERT INTO account_renewals 
-     (platform, account_email, provider, payment_method, amount_paid, renewal_date, expiration_date, duration_days, profile_slots, notes, registered_by, sync_to_cash_flow, cash_flow_entry_id) 
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+     (platform, account_email, provider, payment_method, virtual_card_details_enc, amount_paid, renewal_date, expiration_date, duration_days, profile_slots, notes, registered_by, sync_to_cash_flow, cash_flow_entry_id) 
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       cleanPlat,
       cleanEmail,
       provider ? provider.trim() : null,
       payment_method ? payment_method.trim() : null,
+      virtualCardEnc,
       paidAmount,
       renewal_date,
       expiration_date,
@@ -546,7 +590,25 @@ async function getAccountRenewals(filters = {}) {
   params.push(parseInt(filters.limit) || 100);
 
   const [rows] = await pool.query(query, params);
-  return rows;
+  return rows.map(({ virtual_card_details_enc, ...rest }) => ({
+    ...rest,
+    has_virtual_card_details: Boolean(virtual_card_details_enc)
+  }));
+}
+
+/**
+ * Descifra los datos completos de tarjeta virtual asociados a una renovación
+ */
+async function getRenewalVirtualCardDetails(id) {
+  await initAccountingTables();
+  const numericId = parseInt(id, 10);
+  if (!numericId) return null;
+  const [rows] = await pool.query(
+    'SELECT virtual_card_details_enc FROM account_renewals WHERE id = ? LIMIT 1',
+    [numericId]
+  );
+  if (!rows || rows.length === 0 || !rows[0].virtual_card_details_enc) return null;
+  return decryptVirtualCard(rows[0].virtual_card_details_enc);
 }
 
 /**
@@ -1996,6 +2058,7 @@ module.exports = {
   calculateRealCashFlow,
   recordAccountRenewal,
   getAccountRenewals,
+  getRenewalVirtualCardDetails,
   deleteAccountRenewal,
   ensureRefundsTable,
   recordRefund,
