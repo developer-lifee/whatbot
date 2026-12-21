@@ -4189,11 +4189,17 @@ async function getEngineeringActivityMetrics() {
     const errorsBotCommits = sortedAll.filter(isAutomatedCommit);
     let errorsBotToday = 0;
     let errorsBot7d = 0;
+    let errorsBot30d = 0;
+    let errorsBotMonth = 0;
+    const thirtyDaysAgoMs = Date.now() - 30 * 86400000;
     for (const c of errorsBotCommits) {
         const dt = new Date(c.dateIso);
         if (isNaN(dt.getTime())) continue;
-        if (colDateFmt.format(dt) === todayStr) errorsBotToday++;
+        const cDay = colDateFmt.format(dt);
+        if (cDay === todayStr) errorsBotToday++;
         if (dt.getTime() >= sevenDaysAgoMs) errorsBot7d++;
+        if (dt.getTime() >= thirtyDaysAgoMs) errorsBot30d++;
+        if (cDay.slice(0, 7) === monthPrefix) errorsBotMonth++;
     }
     let firstCommitTodayAt = null;
     let lastCommitTodayAt = null;
@@ -4201,10 +4207,12 @@ async function getEngineeringActivityMetrics() {
     const byRepo = {
         whatbotToday: 0, sheeritpageToday: 0,
         whatbot7d: 0, sheeritpage7d: 0,
+        whatbot30d: 0, sheeritpage30d: 0,
         whatbotMonth: 0, sheeritpageMonth: 0
     };
     let commitsToday = 0;
     let commits7d = 0;
+    let commits30d = 0;
     let commitsMonth = 0;
 
     for (const c of allCommits) {
@@ -4224,6 +4232,10 @@ async function getEngineeringActivityMetrics() {
             commits7d++;
             if (isWhatbot) byRepo.whatbot7d++; else byRepo.sheeritpage7d++;
         }
+        if (dt.getTime() >= thirtyDaysAgoMs) {
+            commits30d++;
+            if (isWhatbot) byRepo.whatbot30d++; else byRepo.sheeritpage30d++;
+        }
         if (cMonth === monthPrefix) {
             commitsMonth++;
             if (isWhatbot) byRepo.whatbotMonth++; else byRepo.sheeritpageMonth++;
@@ -4234,12 +4246,15 @@ async function getEngineeringActivityMetrics() {
         owner: 'Esteban',
         commitsToday,
         commits7d,
+        commits30d,
         commitsMonth,
         byRepo,
         firstCommitTodayAt,
         lastCommitTodayAt,
         errorsBotToday,
         errorsBot7d,
+        errorsBot30d,
+        errorsBotMonth,
         recentCommits: allCommits.slice(0, 25)
     };
     engineeringMetricsCache = { expiresAt: Date.now() + 5 * 60 * 1000, data: payload };
