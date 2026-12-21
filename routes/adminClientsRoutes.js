@@ -2,6 +2,7 @@ const express = require('express');
 const fs = require('fs');
 const path = require('path');
 const { pool } = require('../database');
+const { isAdminAuthorized } = require('../middleware/requireAdminAuth');
 const { getAccountsByPhone } = require('../apiService');
 const { recordNewSale } = require('../salesRegistryService');
 
@@ -21,6 +22,7 @@ app.get('/api/admin/stats', async (req, res) => {
     try {
         const { fetchCustomersData, getJsDateFromExcel, fetchHistoricoData } = require('../apiService');
         const { pool } = require('../database');
+const { isAdminAuthorized } = require('../middleware/requireAdminAuth');
         const { timeframe } = req.query; // 'last_30_days', 'last_6_months', 'this_month', 'all_time'
 
         const clients = await fetchCustomersData();
@@ -312,6 +314,7 @@ app.get('/api/admin/analytics/hourly-volume', async (req, res) => {
     try {
         const days = Math.min(Math.max(parseInt(req.query.days, 10) || 7, 1), 90);
         const { pool } = require('../database');
+const { isAdminAuthorized } = require('../middleware/requireAdminAuth');
 
         const [hourlyRows] = await pool.query(
             `SELECT HOUR(created_at) AS hr,
@@ -433,6 +436,7 @@ app.get('/api/admin/analytics/support-pain', async (req, res) => {
         const days = Math.min(Math.max(parseInt(req.query.days, 10) || 30, 1), 180);
         const { fetchRawData } = require('../apiService');
         const { pool } = require('../database');
+const { isAdminAuthorized } = require('../middleware/requireAdminAuth');
 
         const detectPlatform = (rawText) => {
             const t = String(rawText || '').toLowerCase();
@@ -944,6 +948,7 @@ app.get('/api/admin/client-history', async (req, res) => {
         const targetPhone = resolvedPhone || phone.toString();
 
         const { pool } = require('../database');
+const { isAdminAuthorized } = require('../middleware/requireAdminAuth');
         const cleanPhone = targetPhone.replace(/\D/g, '');
         const targetTail = cleanPhone.slice(-10);
 
@@ -1271,6 +1276,7 @@ app.post('/api/admin/client-history/save-notes', express.json(), async (req, res
         const targetPhone = resolvedPhone || phone.toString();
 
         const { pool } = require('../database');
+const { isAdminAuthorized } = require('../middleware/requireAdminAuth');
         const cleanPhone = targetPhone.replace(/\D/g, '');
 
         await pool.query(`
@@ -1303,7 +1309,7 @@ function extractActor(req) {
 app.post('/api/admin/client/update-expiration', express.json(), async (req, res) => {
     try {
         const { rowNumber, phone, streaming, newDate, password } = req.body;
-        if (password !== 'admin123') {
+        if (!isAdminAuthorized(req)) {
             return res.status(401).json({ success: false, message: 'Unauthorized' });
         }
         if (!newDate) {
@@ -1370,7 +1376,7 @@ app.post('/api/admin/client/update-expiration', express.json(), async (req, res)
 app.post('/api/admin/client/unify-expiration', express.json(), async (req, res) => {
     try {
         const { phone, targetDate, previewOnly = false, saveFixedDay = false, clientName = '', password } = req.body || {};
-        if (password !== 'admin123') {
+        if (!isAdminAuthorized(req)) {
             return res.status(401).json({ success: false, message: 'Unauthorized' });
         }
         const cleanPhone = String(phone || '').replace(/\D/g, '');
@@ -1551,7 +1557,7 @@ app.post('/api/admin/client/unify-expiration', express.json(), async (req, res) 
 app.post('/api/admin/client/update-fields', express.json(), async (req, res) => {
     try {
         const { rowNumber, phone, streaming, fields, applyPasswordToAccount = false, applyEmailToAccount = false, originalCorreo = '', password } = req.body;
-        if (password !== 'admin123') {
+        if (!isAdminAuthorized(req)) {
             return res.status(401).json({ success: false, message: 'Unauthorized' });
         }
         if (!fields || typeof fields !== 'object') {
@@ -1693,7 +1699,7 @@ app.post('/api/admin/client/update-fields', express.json(), async (req, res) => 
 app.post('/api/admin/client/cut-service', express.json(), async (req, res) => {
     try {
         const { rowNumber, phone, streaming, email, reason, resetDevices, leaveSlotVirgin = true, saveOverdueDebt = true, password, agentName } = req.body;
-        if (password !== 'admin123') {
+        if (!isAdminAuthorized(req)) {
             return res.status(401).json({ success: false, message: 'Unauthorized' });
         }
 
@@ -1884,7 +1890,7 @@ app.post('/api/admin/client/cut-service', express.json(), async (req, res) => {
 app.post('/api/admin/client/cut-services-batch', express.json(), async (req, res) => {
     try {
         const { items = [], reason, resetDevices = false, leaveSlotVirgin = true, saveOverdueDebt = true, password, agentName } = req.body;
-        if (password !== 'admin123') {
+        if (!isAdminAuthorized(req)) {
             return res.status(401).json({ success: false, message: 'Unauthorized' });
         }
         if (!Array.isArray(items) || items.length === 0) {
@@ -1897,6 +1903,7 @@ app.post('/api/admin/client/cut-services-batch', express.json(), async (req, res
         const { getCustomBillingRulesByPhone, findMatchingCustomRule } = require('../customBillingService');
         const { recordOverdueDebt } = require('../overdueDebtService');
         const { pool } = require('../database');
+const { isAdminAuthorized } = require('../middleware/requireAdminAuth');
 
         // Cargar inventario y catálogo UNA sola vez para todo el lote
         const [allRows, platforms] = await Promise.all([
@@ -2040,7 +2047,7 @@ app.post('/api/admin/client/cut-services-batch', express.json(), async (req, res
 app.post('/api/admin/actions/send-info', async (req, res) => {
     try {
         const { phone, type, password, message: customMessage, platform, rowNumber, rowNumbers } = req.body;
-        if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
 
         const cleanPhone = phone ? phone.toString().replace(/\D/g, '') : '';
         if (!cleanPhone) {
@@ -2181,7 +2188,7 @@ app.post('/api/admin/sales/create', async (req, res) => {
     let lockKey = null;
     try {
         const { phone, name, items, duration, total, isRenewal, paymentMethod, customExpirationDate, operador, netflixIsp, customerMail, idempotencyKey, password } = req.body;
-        if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
 
         // Protección anti-duplicados: si llega un doble clic o reintento en <25s para el mismo cliente/servicios, NO asignar 2 cupos
         const cleanLockPhone = String(phone || '').replace(/\D/g, '').slice(-10);
