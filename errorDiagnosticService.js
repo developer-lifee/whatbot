@@ -980,7 +980,11 @@ async function handleAdvisorErrorReport(message, client, userStates) {
                         `📝 *Detalle del Commit:*\n\`\`\`\n${approvedTicket.commitMessage}\n\`\`\`\n\n` +
                         `⚡ *¡CÓDIGO LISTO EN PRODUCCIÓN!*\n` +
                         `Los cambios ya se encuentran guardados y subidos al repositorio.\n\n` +
-                        restartFooter;
+                        `${restartFooter}\n\n` +
+                        `🧪 *OBLIGATORIO — VERIFICACIÓN POST-FIX:*\n` +
+                        `• Por favor *prueba inmediatamente* el mismo flujo/caso que reportaste (${approvedTicket.summary}).\n` +
+                        `• Si el cambio es en el panel web, haz recarga forzada (*Ctrl+Shift+R* / *Cmd+Shift+R*) antes de probar.\n` +
+                        `• Confirma aquí en *Errors bot* si quedó funcionando o si sigue fallando (con captura) para no dar por cerrado un error sin validar.`;
 
                     try {
                         await message.reply(acceptMsg);
