@@ -5,6 +5,9 @@ let tablesReady = false;
 let schedulerStarted = false;
 let isTickRunning = false;
 let isSyncRunning = false;
+let consecutiveNumberLookupFailures = 0;
+const MAX_CONSECUTIVE_LOOKUP_FAILURES = 3;
+const ADMIN_ALERT_GROUP_ID = '120363427163636523@g.us';
 
 const TARGET_PLATFORM_REGEX = /\b(chatgpt|gpt|claude|canva|platzi|microsoft|office|gemini)\b/i;
 
@@ -486,16 +489,74 @@ async function processNextSoftwareUpsellItem(client) {
     console.warn('[SoftwareUpsell] Guard warning:', guardErr.message);
   }
 
-  const numberId = await client.getNumberId(normalized).catch(() => null);
-  if (!numberId || !numberId._serialized) {
-    await pool.query(
-      `UPDATE software_upsell_queue SET status = 'skipped_invalid_wa', error_message = 'Sin WhatsApp registrado', processed_at = NOW() WHERE id = ?`,
-      [item.id]
-    );
-    const nextRun = new Date(Date.now() + 2 * 60 * 1000);
-    await pool.query('UPDATE software_upsell_config SET next_run_at = ? WHERE id = 1', [nextRun]);
-    return { processed: true, status: 'skipped_invalid_wa', phone: item.phone };
+  // 1. Verificar estado CONNECTED antes de validar números o marcarlos inválidos
+  if (typeof client.getState === 'function') {
+    const waState = await client.getState().catch(() => null);
+    if (waState !== 'CONNECTED') {
+      console.warn(`[SoftwareUpsell] ⏸️ Sesión WA no conectada (estado=${waState || 'unknown'}). Reintentando en 5 min sin marcar inválido a ${item.phone}.`);
+      const retryAt = new Date(Date.now() + 5 * 60 * 1000);
+      await pool.query('UPDATE software_upsell_config SET next_run_at = ? WHERE id = 1', [retryAt]).catch(() => {});
+      return { processed: false, reason: 'client_not_connected', state: waState };
+    }
   }
+
+  // 2. Reutilizar chat_id (@lid / @c.us) existente en la tabla chats antes de llamar a getNumberId()
+  const tail10 = normalizeTail10(item.phone);
+  let targetChatId = null;
+  if (tail10.length === 10) {
+    try {
+      const [existingChats] = await pool.query(
+        `SELECT chat_id FROM chats
+         WHERE (chat_id LIKE '%@lid' OR chat_id LIKE '%@c.us')
+           AND REPLACE(REPLACE(REPLACE(COALESCE(customer_phone, ''), '+', ''), ' ', ''), '-', '') LIKE ?
+         ORDER BY last_message_time DESC
+         LIMIT 1`,
+        [`%${tail10}`]
+      );
+      if (existingChats && existingChats.length > 0 && existingChats[0].chat_id) {
+        targetChatId = existingChats[0].chat_id;
+      }
+    } catch (_) {}
+  }
+
+  if (!targetChatId) {
+    const numberId = await client.getNumberId(normalized).catch(() => null);
+    if (!numberId || !numberId._serialized) {
+      consecutiveNumberLookupFailures++;
+      // Re-verificar que el cliente siga conectado antes de marcar inválido
+      const postState = typeof client.getState === 'function' ? await client.getState().catch(() => null) : 'CONNECTED';
+      if (postState !== 'CONNECTED') {
+        console.warn(`[SoftwareUpsell] ⏸️ getNumberId falló porque la sesión cayó (${postState}). Reintentando en 5 min.`);
+        const retryAt = new Date(Date.now() + 5 * 60 * 1000);
+        await pool.query('UPDATE software_upsell_config SET next_run_at = ? WHERE id = 1', [retryAt]).catch(() => {});
+        return { processed: false, reason: 'client_disconnected_during_lookup' };
+      }
+
+      // 3. Circuit breaker: tras 3 fallos seguidos de getNumberId(), pausar la cola y alertar
+      if (consecutiveNumberLookupFailures >= MAX_CONSECUTIVE_LOOKUP_FAILURES) {
+        const pauseUntil = new Date(Date.now() + 60 * 60 * 1000);
+        await pool.query('UPDATE software_upsell_config SET enabled = 0, next_run_at = ? WHERE id = 1', [pauseUntil]).catch(() => {});
+        const alertMsg =
+          `⚠️ *[SoftwareUpsell] Cola pausada automáticamente (Circuit Breaker)*\n` +
+          `Se detectaron *${consecutiveNumberLookupFailures} fallos seguidos* en \`getNumberId()\` (último: \`${item.phone}\`).\n` +
+          `No se descartará este número para evitar falsos \`skipped_invalid_wa\`. Revisa la sesión de WhatsApp y reactiva la cola cuando esté estable.`;
+        await client.sendMessage(ADMIN_ALERT_GROUP_ID, alertMsg).catch(() => {});
+        console.error(`[SoftwareUpsell] 🛑 Circuit breaker activado tras ${consecutiveNumberLookupFailures} fallos seguidos de getNumberId(). Cola pausada.`);
+        return { processed: false, reason: 'circuit_breaker_triggered', failures: consecutiveNumberLookupFailures };
+      }
+
+      await pool.query(
+        `UPDATE software_upsell_queue SET status = 'skipped_invalid_wa', error_message = 'Sin WhatsApp registrado', processed_at = NOW() WHERE id = ?`,
+        [item.id]
+      );
+      const nextRun = new Date(Date.now() + 2 * 60 * 1000);
+      await pool.query('UPDATE software_upsell_config SET next_run_at = ? WHERE id = 1', [nextRun]);
+      return { processed: true, status: 'skipped_invalid_wa', phone: item.phone };
+    }
+    targetChatId = numberId._serialized;
+  }
+
+  consecutiveNumberLookupFailures = 0;
 
   const variant = TEMPLATE_VARIANTS[Math.floor(Math.random() * TEMPLATE_VARIANTS.length)];
   const msg = formatSoftwareUpsellMessage(variant.template, item);
@@ -506,7 +567,7 @@ async function processNextSoftwareUpsellItem(client) {
   const nextRun = new Date(Date.now() + waitMs);
 
   try {
-    const sentMsg = await client.sendMessage(numberId._serialized, msg);
+    const sentMsg = await client.sendMessage(targetChatId, msg);
     const waMessageId = sentMsg?.id?._serialized || null;
 
     await pool.query(
