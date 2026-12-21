@@ -21,7 +21,7 @@ const wantsCodeKeywords = [
 const CODE_REQUEST_REGEX = /(?:(?:c|k|g)[oó0][d|g][ií1][g|d]?[oó0]?|token|2fa|otp|totp|verificaci[oó]n|inicio\s+de\s+sesi[oó]n|iniciar\s+sesi[oó]n)/i;
 
 // Patterns indicating that a previously provided code was rejected or failed
-const CODE_FAILURE_REGEX = /(?:no\s+funciona|no\s+me\s+sirve|codigo\s+incorrecto|código\s+incorrecto|invalido|inválido|no\s+es|error\s+de\s+codigo|error\s+de\s+código|no\s+agarra|no\s+da|expir[oó]|venci[oó])/i;
+const CODE_FAILURE_REGEX = /(?:no\s+funciona|no\s+me\s+sirve|codigo\s+incorrecto|código\s+incorrecto|invalido|inválido|no\s+es|error\s+de\s+codigo|error\s+de\s+código|no\s+agarra|no\s+da|expir[oó]|venci[oó]|expirad[oa]|espirad[oa]|vencid[oa]|caducad[oa]|enlace\s+(?:no\s+(?:sirve|funciona)|expir|espir|venc|caduc))/i;
 
 /**
  * Checks if a message text is requesting a 2FA/TOTP code.

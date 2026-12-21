@@ -10887,12 +10887,13 @@ REGLAS:
         let hasCodeKeyword = (hasExplicitCodeKeyword || (hasConfirmedCodeScreen && allowImageCodeInHumanChat)) && !isPaymentOrReceipt && !(isAccessLossOrSupportComplaint && !hasExplicit2faWord) && !isNegatedCodeInBody;
         const { isCodeFailureReport, isEmailOtpScreenOrRequest } = require('./totpService');
         const isGenericAckOnly = /^(ya|listo)[\s?!.]*$/i.test(lowerBody.trim());
-        const isCodeFollowUpMsg = !isPasswordIssueReport && (isCodeFailureReport(lowerBody) || /^(ya\s*(lo\s*)?(envi[eé]|ped[ií]|solicit[eé]|mand[eé])|ya|listo|no\s*(me\s*)?llega|no\s+lo\s+tengo|a[uú]n\s+no|todav[ií]a\s+no)[\s?!.]*$/i.test(lowerBody.trim()) || (lowerBody.split(/\s+/).length <= 6 && (lowerBody.includes('ya lo envie') || lowerBody.includes('ya lo envié') || lowerBody.includes('ya lo pedi') || lowerBody.includes('ya lo pedí') || lowerBody.includes('no lo tengo') || lowerBody.includes('no me llega'))));
+        const isExpiredLinkReport = /(?:enlace|link)\s+(?:de\s+(?:acceso|inicio|claude|canva)\s+)?(?:se\s+)?(?:ha\s+|a\s+|est[aá]\s+)?(?:expir[oó]|espir[oó]|expirad[oa]|espirad[oa]|venci[oó]|vencid[oa]|caduc[oó]|caducad[oa]|no\s+(?:sirve|funciona))/i.test(lowerBody);
+        const isCodeFollowUpMsg = !isPasswordIssueReport && (isCodeFailureReport(lowerBody) || isExpiredLinkReport || /^(ya\s*(lo\s*)?(envi[eé]|ped[ií]|solicit[eé]|mand[eé])|ya|listo|no\s*(me\s*)?llega|no\s+lo\s+tengo|a[uú]n\s+no|todav[ií]a\s+no)[\s?!.]*$/i.test(lowerBody.trim()) || (lowerBody.split(/\s+/).length <= 6 && (lowerBody.includes('ya lo envie') || lowerBody.includes('ya lo envié') || lowerBody.includes('ya lo pedi') || lowerBody.includes('ya lo pedí') || lowerBody.includes('no lo tengo') || lowerBody.includes('no me llega'))));
         if (!hasCodeKeyword && !isPaymentOrReceipt && !isRecentPaymentState && isCodeFollowUpMsg) {
             const recentHist = (await getChatHistoryText(message).catch(() => '')).toLowerCase();
             const histLines = recentHist.split('\n').map(l => l.trim()).filter(Boolean);
             const lastBotLine = [...histLines].reverse().find(l => l.startsWith('bot:') || l.startsWith('🤖') || l.includes('🤖')) || '';
-            const codePromptKeywords = ['código', 'codigo', 'continuar con correo', 'claucode', 'claude.ai', 'enviar código', 'enviar codigo', '2fa'];
+            const codePromptKeywords = ['código', 'codigo', 'continuar con correo', 'claucode', 'claude.ai', 'claude', 'enlace', 'link', 'sheerit.co/l/', 'enviar código', 'enviar codigo', '2fa'];
             const paymentPromptKeywords = ['comprobante', 'activar tu servicio', 'renovar tu servicio', 'operador de internet', 'localidad o municipio'];
             const isLastBotPayment = paymentPromptKeywords.some(kw => lastBotLine.includes(kw));
             const isLastBotCode = codePromptKeywords.some(kw => lastBotLine.includes(kw));
