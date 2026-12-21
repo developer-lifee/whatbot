@@ -850,7 +850,7 @@ async function handleAdvisorErrorReport(message, client, userStates) {
 
         // 1. FLUJO DE APROBACIÓN CON @commit (o @aceptar) - limpiando caracteres de formato WhatsApp (*, _, ~, `)
         const cleanCommandText = textTrimmed.replace(/^[*_~`\s]+|[*_~`\s]+$/g, '').trim();
-        const isCommit = /^@?com+[im]*t+\b/i.test(cleanCommandText) || /^@?acept(ar|o)\b/i.test(cleanCommandText);
+        const isCommit = /^@?com+[im]*t+\b/i.test(cleanCommandText) || /^@com+[im]+t*\b/i.test(cleanCommandText) || /^@?acept(ar|o)\b/i.test(cleanCommandText);
         const isContinue = /^@?continuar\b/i.test(cleanCommandText) || /^@?revalidar\b/i.test(cleanCommandText) || /^@?seguir\b/i.test(cleanCommandText);
         const isDiscard = /^@?(deje\s*as[ií]|cancelar|descartar|olvidar|rechazar)\b/i.test(cleanCommandText);
         const isRevert = /^@?(devolver\s*commit|devolver|revert(?:ir)?|deshacer|rollback)\b/i.test(cleanCommandText);
