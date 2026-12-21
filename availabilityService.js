@@ -103,6 +103,7 @@ function normalizeStreamingName(name) {
     }
     if (normalized.includes('apple')) {
         if (normalized.includes('tv')) return 'appletv';
+        if (normalized.includes('owner')) return 'appleowner';
         return 'appleone';
     }
     if (normalized.includes('gemini')) {
