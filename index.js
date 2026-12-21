@@ -303,6 +303,7 @@ const { Client, LocalAuth } = require('whatsapp-web.js');
 
 // Funciones auxiliares de estabilidad
 const { saveMessage } = require('./messageLogger');
+const { isAdminAuthorized } = require('./middleware/requireAdminAuth');
 function isCriticalBrowserError(err) {
     if (!err || !err.message) return false;
     const msg = err.message.toLowerCase();
@@ -1421,7 +1422,7 @@ app.get('/api/admin/baileys-310/status', async (req, res) => {
 
 app.get('/api/admin/baileys-310/qr', async (req, res) => {
     const pass = String(req.query.password || req.headers['x-admin-password'] || '').trim();
-    if (pass !== 'admin123') {
+    if (!isAdminAuthorized(req)) {
         return res.status(401).send('Unauthorized');
     }
     try {
@@ -3304,7 +3305,7 @@ function resolveClaimedTimestamp(prevState) {
 app.post('/api/admin/tickets/claim', async (req, res) => {
     try {
         const { phone, agent, password } = req.body;
-        if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
 
         const keys = findUserStateKeys(phone);
         const newMode = agent ? 'advisor' : 'bot';
@@ -3345,7 +3346,7 @@ app.post('/api/admin/tickets/claim', async (req, res) => {
 app.post('/api/admin/tickets/update-mode', async (req, res) => {
     try {
         const { phone, mode, password } = req.body;
-        if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
 
         const keys = findUserStateKeys(phone);
 
@@ -3396,7 +3397,7 @@ app.post('/api/admin/tickets/update-mode', async (req, res) => {
 app.post('/api/admin/tickets/update-state', async (req, res) => {
     try {
         const { phone, state, total, saldo, password } = req.body;
-        if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
         if (!phone) return res.status(400).json({ success: false, message: 'Falta el teléfono' });
 
         const keys = findUserStateKeys(phone);
@@ -3422,7 +3423,7 @@ app.post('/api/admin/tickets/update-state', async (req, res) => {
 app.post('/api/admin/tickets/release', async (req, res) => {
     try {
         const { phone, password } = req.body;
-        if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
 
         const keys = findUserStateKeys(phone);
         for (const k of keys) {
@@ -3438,7 +3439,7 @@ app.post('/api/admin/tickets/release', async (req, res) => {
 app.post('/api/admin/tickets/force-bot-reply', async (req, res) => {
     try {
         const { phone, userId: reqUserId, chatId: reqChatId, password } = req.body;
-        if (password !== 'admin123' && password !== 'admin') return res.status(401).json({ success: false, message: 'Unauthorized' });
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
 
         const cleanPhone = (phone || '').replace(/\D/g, '').slice(-10);
         const { pool } = require('./database');
@@ -3611,7 +3612,7 @@ app.post('/api/admin/tickets/force-bot-reply', async (req, res) => {
 app.post('/api/admin/tickets/resolve', async (req, res) => {
     try {
         const { phone, password, resolveAll, agentName: bodyAgentName } = req.body;
-        if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
 
         const cleanPhone = phone.replace('@c.us', '').replace('@lid', '').replace(/\D/g, '');
         const last10 = cleanPhone.length >= 10 ? cleanPhone.slice(-10) : cleanPhone;
@@ -4020,7 +4021,7 @@ app.get('/api/admin/metrics/agent-performance', async (req, res) => {
 app.post('/api/admin/tickets/archive', async (req, res) => {
     try {
         const { phone, password } = req.body;
-        if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
 
         const userId = phone.includes('@') ? phone : phone + '@c.us';
         userStates.delete(userId);
@@ -4033,7 +4034,7 @@ app.post('/api/admin/tickets/archive', async (req, res) => {
 app.post('/api/admin/tickets/create', express.json(), async (req, res) => {
     try {
         const { phone, name, reason, agentName, password } = req.body;
-        if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
         if (!phone) return res.status(400).json({ success: false, message: 'Falta el número de teléfono' });
 
         // Clean and format phone number to JID format
@@ -4874,7 +4875,7 @@ app.post('/api/admin/chat-messages/sync', async (req, res) => {
 app.post('/api/admin/chat-messages/send', async (req, res) => {
     try {
         const { phone, message, emoji, agentName, password, fromLine } = req.body;
-        if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
         if (!phone || !message) return res.status(400).json({ success: false, message: 'Faltan campos obligatorios' });
 
         // Concatenar el emoji del asesor si está presente
@@ -4973,7 +4974,7 @@ app.post('/api/admin/chat-messages/send', async (req, res) => {
 app.post('/api/admin/chat-messages/send-audio', express.json({ limit: '10mb' }), async (req, res) => {
     try {
         const { phone, audio, mimetype, agentName, password, fromLine } = req.body;
-        if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
         if (!phone || !audio || !mimetype) return res.status(400).json({ success: false, message: 'Faltan campos obligatorios' });
 
         const userId = phone.includes('@') ? phone : phone + '@c.us';
@@ -5129,7 +5130,7 @@ app.post('/api/admin/chat-messages/send-audio', express.json({ limit: '10mb' }),
 app.post('/api/admin/chat-messages/delete', express.json(), async (req, res) => {
     try {
         const { messageId, password } = req.body;
-        if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
         if (!messageId) return res.status(400).json({ success: false, message: 'Falta el id del mensaje' });
 
         // Intentar eliminar para todos (revoke) en WhatsApp Web
@@ -5153,7 +5154,7 @@ app.post('/api/admin/chat-messages/delete', express.json(), async (req, res) => 
 app.post('/api/admin/chat-messages/edit', express.json(), async (req, res) => {
     try {
         const { messageId, newBody, password } = req.body;
-        if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
         if (!messageId || !newBody) return res.status(400).json({ success: false, message: 'Faltan parámetros' });
 
         // Intentar editar en WhatsApp Web
@@ -5361,7 +5362,7 @@ app.get('/api/whatsapp/status-stream', (req, res) => {
 app.post('/api/whatsapp/request-pairing-code', express.json(), async (req, res) => {
     try {
         const { phone, password } = req.body;
-        if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Contraseña incorrecta' });
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Contraseña incorrecta' });
         if (!phone) return res.status(400).json({ success: false, message: 'Falta el número de teléfono' });
 
         let cleanPhone = phone.replace(/\D/g, '');
@@ -5425,7 +5426,7 @@ app.post('/api/whatsapp/request-pairing-code', express.json(), async (req, res) 
 app.post('/api/whatsapp/restart', express.json(), async (req, res) => {
     try {
         const { password } = req.body;
-        if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Contraseña incorrecta' });
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Contraseña incorrecta' });
 
         console.log('🔄 Reinicio del bot solicitado desde la interfaz web...');
         res.json({ success: true, message: 'Reiniciando el bot para regenerar el código QR...' });
@@ -5442,7 +5443,7 @@ app.post('/api/whatsapp/restart', express.json(), async (req, res) => {
 app.post('/api/whatsapp/reset-session', express.json(), async (req, res) => {
     try {
         const { password } = req.body || {};
-        if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Contraseña incorrecta' });
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Contraseña incorrecta' });
 
         console.log('🔄 [WhatsApp Reset] Desvinculando y respaldando sesión anterior...');
         try {

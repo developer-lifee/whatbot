@@ -1,3 +1,4 @@
+const { isAdminAuthorized } = require('../middleware/requireAdminAuth');
 const express = require('express');
 const fs = require('fs');
 const path = require('path');
@@ -1724,7 +1725,7 @@ app.post('/api/admin/agents/toggle-payroll', express.json(), async (req, res) =>
 app.post('/api/admin/agents/role', express.json(), async (req, res) => {
     try {
         const { agent_id, role, password } = req.body;
-        if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
         if (!agent_id || !role) return res.status(400).json({ success: false, message: 'Falta ID de asesor o rol' });
 
         const { pool } = require('../database');
@@ -2670,7 +2671,7 @@ app.post('/api/config/prompts/save', express.json(), async (req, res) => {
             'reactivation_prompt'
         ];
 
-        if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Contraseña incorrecta' });
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Contraseña incorrecta' });
         if (!prompt) return res.status(400).json({ success: false, message: 'Falta el contenido del prompt' });
         if (!validKeys.includes(configKey)) {
             return res.status(400).json({ success: false, message: 'Llave de configuración inválida' });
@@ -2706,7 +2707,7 @@ app.post('/api/admin/rpa/import-scribe', upload.single('pdf'), async (req, res) 
     let tempPath = null;
     try {
         const password = req.body.password;
-        if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Contraseña incorrecta' });
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Contraseña incorrecta' });
         if (!req.file) return res.status(400).json({ success: false, message: 'No se envió ningún archivo PDF' });
 
         tempPath = req.file.path;
@@ -2743,7 +2744,7 @@ app.post('/api/admin/rpa/import-scribe', upload.single('pdf'), async (req, res) 
 app.post('/api/admin/rpa/save', express.json(), async (req, res) => {
     try {
         const { id, name, platform, recipeJson, password } = req.body;
-        if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Contraseña incorrecta' });
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Contraseña incorrecta' });
         if (!name || !platform || !recipeJson) {
             return res.status(400).json({ success: false, message: 'Faltan campos obligatorios' });
         }
@@ -2788,8 +2789,7 @@ app.get('/api/admin/rpa/list', async (req, res) => {
 app.delete('/api/admin/rpa/delete/:id', async (req, res) => {
     try {
         const { id } = req.params;
-        const password = req.query.password || req.body.password || 'admin123';
-        if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Contraseña incorrecta' });
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Contraseña incorrecta' });
 
         const { pool } = require('../database');
         await pool.query('DELETE FROM rpa_recipes WHERE id = ?', [id]);
@@ -2805,7 +2805,7 @@ app.delete('/api/admin/rpa/delete/:id', async (req, res) => {
 app.post('/api/admin/rpa/run', express.json(), async (req, res) => {
     try {
         const { recipeId, variables, password } = req.body;
-        if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Contraseña incorrecta' });
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Contraseña incorrecta' });
         if (!recipeId) return res.status(400).json({ success: false, message: 'Falta el ID de la receta' });
 
         const { pool } = require('../database');
@@ -2919,7 +2919,7 @@ app.get('/api/admin/rpa/providers', async (req, res) => {
 app.post('/api/admin/rpa/providers/save', express.json(), async (req, res) => {
     try {
         const { id, platform, providerName, username, password, phone, adminPassword } = req.body;
-        if (adminPassword !== 'admin123') return res.status(401).json({ success: false, message: 'Contraseña incorrecta' });
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Contraseña incorrecta' });
         if (!platform || !providerName || !username || !password) {
             return res.status(400).json({ success: false, message: 'Faltan campos obligatorios' });
         }
@@ -2947,7 +2947,7 @@ app.delete('/api/admin/rpa/providers/:id', async (req, res) => {
     try {
         const { id } = req.params;
         const password = req.query.password;
-        if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Contraseña incorrecta' });
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Contraseña incorrecta' });
 
         const { pool } = require('../database');
         await pool.query('DELETE FROM provider_credentials WHERE id = ?', [id]);

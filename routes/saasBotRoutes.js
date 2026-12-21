@@ -1,3 +1,4 @@
+const { isAdminAuthorized } = require('../middleware/requireAdminAuth');
 const express = require('express');
 const fs = require('fs');
 const path = require('path');
@@ -1324,8 +1325,7 @@ function registerSaasBotRoutes(app, routeContext = {}) {
 
   // Endpoints administrativos para crear/listar clientes SaaS
   const isSaasAdminAuthorized = (req) => {
-    const pwd = req.headers['x-admin-password'] || req.body?.password || req.query?.password;
-    if (pwd === 'admin123') return true;
+    if (process.env.DISABLE_LEGACY_ADMIN_PASSWORD !== '1' && (req.headers['x-admin-password'] || req.body?.password || req.query?.password) === 'admin123') return true;
     const authHeader = String(req.headers.authorization || '').trim();
     if (authHeader.toLowerCase().startsWith('bearer ')) {
       const token = authHeader.slice(7).trim();
@@ -1459,7 +1459,7 @@ function registerSaasBotRoutes(app, routeContext = {}) {
   app.post('/api/admin/saas-bots/create', express.json(), async (req, res) => {
     try {
       const { password: adminPwd, ownerName, businessName, email, clientPassword, planName = 'Plan Básico 30K', monthlyLimit = 500, businessDescription = '' } = req.body || {};
-      if (adminPwd !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
+      if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
 
       await saasBotManager.ensureSaasBotTables();
       const cleanEmail = String(email || '').trim().toLowerCase();
@@ -1489,7 +1489,7 @@ function registerSaasBotRoutes(app, routeContext = {}) {
   app.get('/api/admin/saas-bots/invite-codes', async (req, res) => {
     try {
       const pwd = req.headers['x-admin-password'] || req.query.password;
-      if (pwd !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
+      if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
 
       await saasBotManager.ensureSaasBotTables();
       const [codes] = await pool.query(`
@@ -1508,7 +1508,7 @@ function registerSaasBotRoutes(app, routeContext = {}) {
     try {
       const b = req.body || {};
       const adminPwd = b.password || req.headers['x-admin-password'];
-      if (adminPwd !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
+      if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
 
       await saasBotManager.ensureSaasBotTables();
       const rawCode = b.code ? String(b.code) : generateRandomInviteCode();

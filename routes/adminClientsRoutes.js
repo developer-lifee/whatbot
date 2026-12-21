@@ -864,7 +864,7 @@ app.get('/api/admin/analytics/free-profiles', async (req, res) => {
 app.post('/api/admin/account-family-info/save', express.json(), async (req, res) => {
     try {
         const { email, platform, inviteLink, familyAddress, password } = req.body || {};
-        let authorized = password === 'admin123';
+        let authorized = isAdminAuthorized(req);
         if (!authorized) {
             const authHeader = req.headers.authorization || '';
             if (authHeader.startsWith('Bearer ')) {
@@ -903,7 +903,7 @@ app.get('/api/admin/customer-credits', async (req, res) => {
 app.post('/api/admin/customer-credits/save', express.json(), async (req, res) => {
     try {
         const { phone, clientName, amount, platformHint, reason, createdBy, password } = req.body || {};
-        let authorized = password === 'admin123';
+        let authorized = isAdminAuthorized(req);
         if (!authorized) {
             const authHeader = req.headers.authorization || '';
             if (authHeader.startsWith('Bearer ')) {
@@ -929,7 +929,7 @@ app.post('/api/admin/customer-credits/save', express.json(), async (req, res) =>
 app.post('/api/admin/customer-credits/consume', express.json(), async (req, res) => {
     try {
         const { id, cancel, phone, amount, note, password } = req.body || {};
-        let authorized = password === 'admin123';
+        let authorized = isAdminAuthorized(req);
         if (!authorized) {
             const authHeader = req.headers.authorization || '';
             if (authHeader.startsWith('Bearer ')) {

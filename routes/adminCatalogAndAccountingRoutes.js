@@ -1562,7 +1562,7 @@ async function ensurePersonalExpensesTable(dbPool) {
 
 function isEstebanAuthorized(req) {
     const pwd = (req.body && req.body.password) || (req.query && req.query.password);
-    if (pwd === 'admin123') return true;
+    if (process.env.DISABLE_LEGACY_ADMIN_PASSWORD !== '1' && pwd === 'admin123') return true;
     const authHeader = (req.headers && req.headers.authorization) || '';
     if (authHeader.startsWith('Bearer ')) {
         try {
@@ -1843,7 +1843,7 @@ app.get('/api/admin/advisor-evaluations', async (req, res) => {
 app.get('/api/admin/docs/wiki-pdf', (req, res) => {
     const authHeader = req.headers.authorization || '';
     const passQuery = req.query.password || req.query.pass || '';
-    const isValidPass = passQuery === 'admin123' || passQuery === 'demo123' || authHeader.includes('Bearer admin123');
+    const isValidPass = isAdminAuthorized(req) || passQuery === 'demo123';
 
     // Permitir acceso desde panel admin si tiene sesión válida o clave
     const pdfPath = path.join(ROOT_DIR, 'wiki_sheerit_completa.pdf');
