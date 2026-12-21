@@ -3,6 +3,7 @@ const fs = require('fs');
 const path = require('path');
 const http = require('http');
 const { pool } = require('../database');
+const { isAdminAuthorized, getLegacyAuthStats } = require('../middleware/requireAdminAuth');
 
 const ROOT_DIR = path.resolve(__dirname, '..');
 
@@ -57,6 +58,7 @@ async function checkAccountAutomationStatus(accountEmail, platform) {
     // 4. Receta RPA vinculada en stream_accounts
     try {
         const { pool } = require('../database');
+const { isAdminAuthorized, getLegacyAuthStats } = require('../middleware/requireAdminAuth');
         const [rows] = await pool.query(
             `SELECT sa.rpa_recipe_id, r.name as recipe_name 
              FROM stream_accounts sa 
@@ -98,7 +100,7 @@ app.get('/api/admin/availability', (req, res) => {
 app.post('/api/admin/availability/save', (req, res) => {
     try {
         const { config, password, agentEmail, agentName } = req.body;
-        if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
         if (!config || typeof config !== 'object') return res.status(400).json({ success: false, message: 'Configuración inválida' });
 
         const { saveAvailabilityConfig } = require('../availabilityService');
@@ -137,7 +139,7 @@ app.get('/api/admin/heavy-tickets', async (req, res) => {
 app.post('/api/admin/heavy-tickets', express.json(), async (req, res) => {
     try {
         const { title, description, priority, assigned_agent, password, initial_comment, created_by_email, created_by_name } = req.body;
-        if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
         if (!title) return res.status(400).json({ success: false, message: 'Title is required' });
 
         const { ensureHeavyTicketNotificationSchema, notifyHeavyTicketStakeholders } = require('../services/heavyTicketNotifications');
@@ -188,7 +190,7 @@ app.put('/api/admin/heavy-tickets/:id', express.json(), async (req, res) => {
     try {
         const { id } = req.params;
         const { title, description, priority, status, assigned_agent, password, actor_email, actor_name } = req.body;
-        if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
 
         const { ensureHeavyTicketNotificationSchema, notifyHeavyTicketStakeholders } = require('../services/heavyTicketNotifications');
         await ensureHeavyTicketNotificationSchema(pool);
@@ -233,7 +235,7 @@ app.delete('/api/admin/heavy-tickets/:id', async (req, res) => {
     try {
         const { id } = req.params;
         const password = req.query.password || req.body?.password;
-        if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
 
         await pool.query('DELETE FROM heavy_tickets WHERE id = ?', [id]);
         res.json({ success: true });
@@ -259,7 +261,7 @@ app.post('/api/admin/heavy-tickets/:id/comments', express.json(), async (req, re
     try {
         const { id } = req.params;
         const { agent_name, agent_email, comment, password } = req.body;
-        if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
         if (!comment || !comment.trim()) return res.status(400).json({ success: false, message: 'Comment is required' });
 
         const { ensureHeavyTicketNotificationSchema, notifyHeavyTicketStakeholders } = require('../services/heavyTicketNotifications');
@@ -1348,7 +1350,7 @@ app.get('/api/admin/video-examples-stats', async (req, res) => {
 app.post('/api/admin/prices/save', async (req, res) => {
     try {
         const { platform, price, password, agentName, notes } = req.body;
-        if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
         const actor = agentName || req.headers['x-agent-name'] || 'Admin';
         await accountingService.savePrice(platform, price, actor, notes || null);
 
@@ -1372,7 +1374,7 @@ app.post('/api/admin/prices/save', async (req, res) => {
 app.post('/api/admin/plans/price', async (req, res) => {
     try {
         const { planId, price, password } = req.body;
-        if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
         const { updatePlanPriceInDb } = require('../platformsDbService');
         await updatePlanPriceInDb(planId, price);
         res.json({ success: true, message: 'Precio de plan actualizado con éxito' });
@@ -1384,7 +1386,7 @@ app.post('/api/admin/plans/price', async (req, res) => {
 app.post('/api/admin/platforms/sync-db', async (req, res) => {
     try {
         const { password } = req.body;
-        if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
         const { forceSyncJsonToDb } = require('../platformsDbService');
         const result = await forceSyncJsonToDb();
         res.json(result);
@@ -1405,7 +1407,7 @@ app.get('/api/admin/costs', async (req, res) => {
 app.post('/api/admin/costs/save', async (req, res) => {
     try {
         const { costData, password } = req.body;
-        if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
         await accountingService.saveCost(costData);
         res.json({ success: true, message: 'Costo actualizado con éxito' });
     } catch (e) {
@@ -1416,7 +1418,7 @@ app.post('/api/admin/costs/save', async (req, res) => {
 app.post('/api/admin/costs/delete', async (req, res) => {
     try {
         const { id, password } = req.body;
-        if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
         await accountingService.deleteCost(id);
         res.json({ success: true, message: 'Costo eliminado con éxito' });
     } catch (e) {
@@ -1445,7 +1447,7 @@ app.get('/api/admin/accounting/real', async (req, res) => {
 app.post('/api/admin/accounting/transaction', async (req, res) => {
     try {
         const { type, platform, amount, description, entryDate, password } = req.body;
-        if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
         await accountingService.addTransaction(type, platform, amount, description, entryDate, 0);
         res.json({ success: true, message: 'Transacción registrada con éxito' });
     } catch (e) {
@@ -1466,7 +1468,7 @@ app.get('/api/admin/accounting/renewals', async (req, res) => {
 app.post('/api/admin/accounting/renewals/save', async (req, res) => {
     try {
         const { renewalData, password } = req.body;
-        if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
         if (renewalData && renewalData.sync_to_excel === undefined) {
             renewalData.sync_to_excel = true;
         }
@@ -1477,10 +1479,17 @@ app.post('/api/admin/accounting/renewals/save', async (req, res) => {
     }
 });
 
+app.get('/api/admin/auth/legacy-stats', (req, res) => {
+    if (!isAdminAuthorized(req, { allowLegacy: false })) {
+        return res.status(401).json({ success: false, message: 'Unauthorized' });
+    }
+    res.json({ success: true, ...getLegacyAuthStats() });
+});
+
 app.post('/api/admin/accounting/renewals/card-details', async (req, res) => {
     try {
         const { id, password } = req.body;
-        if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
         const cardDetails = await accountingService.getRenewalVirtualCardDetails(id);
         res.json({ success: true, card_details: cardDetails });
     } catch (e) {
@@ -1491,7 +1500,7 @@ app.post('/api/admin/accounting/renewals/card-details', async (req, res) => {
 app.post('/api/admin/accounting/renewals/delete', async (req, res) => {
     try {
         const { id, password } = req.body;
-        if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
         const result = await accountingService.deleteAccountRenewal(id);
         res.json(result);
     } catch (e) {
@@ -1512,7 +1521,7 @@ app.get('/api/admin/accounting/refunds', async (req, res) => {
 app.post('/api/admin/accounting/refunds/save', async (req, res) => {
     try {
         const { refundData, password } = req.body;
-        if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
         const waClient = typeof getClient === 'function' ? getClient() : null;
         const result = await accountingService.recordRefund(refundData || {}, waClient);
         res.json(result);
@@ -1524,7 +1533,7 @@ app.post('/api/admin/accounting/refunds/save', async (req, res) => {
 app.post('/api/admin/accounting/refunds/delete', async (req, res) => {
     try {
         const { id, password } = req.body;
-        if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
         const result = await accountingService.deleteRefund(id);
         res.json(result);
     } catch (e) {
@@ -1573,6 +1582,7 @@ app.get('/api/admin/personal-expenses', async (req, res) => {
             return res.status(401).json({ success: false, message: 'Unauthorized' });
         }
         const { pool } = require('../database');
+const { isAdminAuthorized, getLegacyAuthStats } = require('../middleware/requireAdminAuth');
         await ensurePersonalExpensesTable(pool);
 
         const rawMonth = String(req.query.month || '').trim();
@@ -1608,6 +1618,7 @@ app.post('/api/admin/personal-expenses/save', express.json(), async (req, res) =
         }
         const dateStr = expense_date || new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Bogota' }).format(new Date());
         const { pool } = require('../database');
+const { isAdminAuthorized, getLegacyAuthStats } = require('../middleware/requireAdminAuth');
         await ensurePersonalExpensesTable(pool);
 
         const [ins] = await pool.query(
@@ -1628,6 +1639,7 @@ app.post('/api/admin/personal-expenses/delete', express.json(), async (req, res)
         const id = parseInt(req.body?.id, 10);
         if (!id) return res.status(400).json({ success: false, message: 'ID requerido' });
         const { pool } = require('../database');
+const { isAdminAuthorized, getLegacyAuthStats } = require('../middleware/requireAdminAuth');
         await ensurePersonalExpensesTable(pool);
         await pool.query('DELETE FROM personal_expenses WHERE id = ?', [id]);
         res.json({ success: true, id });
@@ -1641,7 +1653,7 @@ app.post('/api/admin/personal-expenses/delete', express.json(), async (req, res)
 app.post('/api/admin/support-schedule/save', (req, res) => {
     try {
         const { config, password } = req.body;
-        if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
         if (!config || typeof config !== 'object') return res.status(400).json({ success: false, message: 'Configuración inválida' });
 
         const { saveSupportScheduleConfig } = require('../supportScheduleService');
@@ -1931,7 +1943,7 @@ app.post('/api/admin/database/knime-scenario', async (req, res) => {
 app.post('/api/admin/gpt-accounts/save', (req, res) => {
     try {
         const { email, secret, service, password, agentEmail, agentName } = req.body;
-        if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
         if (!email || !secret) return res.status(400).json({ error: 'Faltan campos obligatorios' });
 
         const { saveSecret } = require('../totpService');
@@ -1955,7 +1967,7 @@ app.get('/api/admin/payment-config', (req, res) => {
 app.post('/api/admin/payment-config', (req, res) => {
     try {
         const { config, password } = req.body;
-        if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
         if (!config) return res.status(400).json({ error: 'Falta configuración en la solicitud' });
 
         const { savePaymentConfig } = require('../paymentConfigService');
@@ -2009,7 +2021,7 @@ app.get('/api/admin/groups', async (req, res) => {
 app.post('/api/admin/gpt-accounts/delete', (req, res) => {
     try {
         const { email, password, agentEmail, agentName } = req.body;
-        if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
         if (!email) return res.status(400).json({ error: 'Faltan campos obligatorios' });
 
         const { deleteSecret } = require('../totpService');
@@ -2368,7 +2380,7 @@ app.post('/api/admin/accounts/add', express.json(), async (req, res) => {
             password
         } = req.body || {};
 
-        if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
         if (!streaming || !correo || !contraseña || !perfiles) {
             return res.status(400).json({ success: false, message: 'Faltan campos obligatorios (plataforma, correo, contraseña, cupos)' });
         }
@@ -2546,7 +2558,7 @@ app.post('/api/admin/master-accounts/update', express.json(), async (req, res) =
             password
         } = req.body || {};
 
-        if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
         if (!platform || !email) {
             return res.status(400).json({ success: false, message: 'Faltan platform y email' });
         }
@@ -2649,7 +2661,7 @@ app.post('/api/admin/master-accounts/adjust-slots', express.json(), async (req, 
     try {
         await ensureMasterAccountColumns();
         const { platform, email, delta, reason, agentName, agentEmail, password } = req.body || {};
-        if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
 
         const teamSession = verifyTeamRequest(req);
         const effectiveAgentName = String(teamSession?.fullname || agentName || 'Admin').trim();
@@ -2681,7 +2693,7 @@ app.delete('/api/admin/master-accounts', express.json(), async (req, res) => {
         const payload = (req.body && Object.keys(req.body).length > 0) ? req.body : req.query;
         const { platform, email, clearFreeRows = false, forceDeactivate = false, password } = payload || {};
 
-        if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
         if (!platform || !email) {
             return res.status(400).json({ success: false, message: 'Faltan platform y email' });
         }
@@ -2775,7 +2787,7 @@ app.get('/api/admin/provider-emails', (req, res) => {
 app.post('/api/admin/provider-emails/save', (req, res) => {
     try {
         const { email, providerNumber, notes, rpaRecipeId, password } = req.body;
-        if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
         if (!email || !providerNumber) return res.status(400).json({ error: 'Faltan campos obligatorios' });
 
         const file = path.join(ROOT_DIR, 'provider_emails.json');
@@ -2810,6 +2822,7 @@ app.post('/api/admin/provider-emails/save', (req, res) => {
 app.get('/api/admin/rpa/recipes', async (req, res) => {
     try {
         const { pool } = require('../database');
+const { isAdminAuthorized, getLegacyAuthStats } = require('../middleware/requireAdminAuth');
         const [rows] = await pool.query('SELECT id, name, platform FROM rpa_recipes ORDER BY id ASC');
         res.json(rows);
     } catch (e) {
@@ -2825,6 +2838,7 @@ app.get('/api/admin/rpa/recipes', async (req, res) => {
 app.get('/api/admin/subscriptions', async (req, res) => {
     try {
         const { pool } = require('../database');
+const { isAdminAuthorized, getLegacyAuthStats } = require('../middleware/requireAdminAuth');
         const { is_provider, status, platform, search } = req.query;
 
         let where = [];
@@ -2884,11 +2898,12 @@ app.post('/api/admin/subscriptions/save', express.json(), async (req, res) => {
     try {
         const { id, account_email, streaming_platform, is_provider, provider_name,
             rpa_recipe_id, notes, password } = req.body;
-        if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
         if (!streaming_platform || !account_email) {
             return res.status(400).json({ success: false, error: 'Faltan campos obligatorios' });
         }
         const { pool } = require('../database');
+const { isAdminAuthorized, getLegacyAuthStats } = require('../middleware/requireAdminAuth');
         if (id) {
             await pool.query(
                 `UPDATE stream_accounts SET account_email=?, streaming_platform=?,
@@ -2914,11 +2929,12 @@ app.post('/api/admin/subscriptions/save', express.json(), async (req, res) => {
 app.post('/api/admin/subscriptions/set-recipe-bulk', express.json(), async (req, res) => {
     try {
         const { ids, rpa_recipe_id, password } = req.body;
-        if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
         if (!Array.isArray(ids) || ids.length === 0) {
             return res.status(400).json({ success: false, error: 'Lista de IDs vacía o inválida' });
         }
         const { pool } = require('../database');
+const { isAdminAuthorized, getLegacyAuthStats } = require('../middleware/requireAdminAuth');
         await pool.query('UPDATE stream_accounts SET rpa_recipe_id = ? WHERE id IN (?)', [rpa_recipe_id || null, ids]);
         res.json({ success: true, message: `Se asignó la receta a ${ids.length} cuentas.` });
     } catch (e) {
@@ -2930,11 +2946,12 @@ app.post('/api/admin/subscriptions/set-recipe-bulk', express.json(), async (req,
 app.post('/api/admin/subscriptions/set-provider-bulk', express.json(), async (req, res) => {
     try {
         const { ids, provider_name, password } = req.body;
-        if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
         if (!Array.isArray(ids) || ids.length === 0) {
             return res.status(400).json({ success: false, error: 'Lista de IDs vacía o inválida' });
         }
         const { pool } = require('../database');
+const { isAdminAuthorized, getLegacyAuthStats } = require('../middleware/requireAdminAuth');
         await pool.query('UPDATE stream_accounts SET provider_name = ? WHERE id IN (?)', [provider_name || null, ids]);
         res.json({ success: true, message: `Se asignó el proveedor a ${ids.length} cuentas.` });
     } catch (e) {
@@ -2946,8 +2963,9 @@ app.post('/api/admin/subscriptions/set-provider-bulk', express.json(), async (re
 app.post('/api/admin/subscriptions/set-provider', express.json(), async (req, res) => {
     try {
         const { id, provider_name, password } = req.body;
-        if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
         const { pool } = require('../database');
+const { isAdminAuthorized, getLegacyAuthStats } = require('../middleware/requireAdminAuth');
         await pool.query('UPDATE stream_accounts SET provider_name = ? WHERE id = ?', [provider_name || null, id]);
         res.json({ success: true });
     } catch (e) {
@@ -2959,8 +2977,9 @@ app.post('/api/admin/subscriptions/set-provider', express.json(), async (req, re
 app.post('/api/admin/subscriptions/set-recipe', express.json(), async (req, res) => {
     try {
         const { id, rpa_recipe_id, password } = req.body;
-        if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
         const { pool } = require('../database');
+const { isAdminAuthorized, getLegacyAuthStats } = require('../middleware/requireAdminAuth');
         await pool.query('UPDATE stream_accounts SET rpa_recipe_id = ? WHERE id = ?', [rpa_recipe_id || null, id]);
         res.json({ success: true });
     } catch (e) {
@@ -2972,7 +2991,7 @@ app.post('/api/admin/subscriptions/set-recipe', express.json(), async (req, res)
 app.post('/api/admin/subscriptions/sync-excel', express.json(), async (req, res) => {
     try {
         const { password } = req.body;
-        if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
         const { syncExcelToDb, syncHistoricoToDb } = require('../scripts/sync_excel_to_db');
 
         console.log('[Sync API] Sincronizando suscripciones actuales...');
@@ -2995,7 +3014,7 @@ app.post('/api/admin/subscriptions/sync-excel', express.json(), async (req, res)
 app.post('/api/admin/provider-emails/delete', (req, res) => {
     try {
         const { email, password } = req.body;
-        if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
         if (!email) return res.status(400).json({ error: 'Faltan campos obligatorios' });
 
         const file = path.join(ROOT_DIR, 'provider_emails.json');
@@ -3059,6 +3078,7 @@ app.get('/api/admin/streaming-accounts/overview', async (req, res) => {
         // Complementar con stream_accounts de MySQL
         try {
             const { pool } = require('../database');
+const { isAdminAuthorized, getLegacyAuthStats } = require('../middleware/requireAdminAuth');
             const [dbAccounts] = await pool.query(
                 `SELECT sa.account_email, sa.streaming_platform, sa.account_password, sa.provider_name, sa.status, sa.rpa_recipe_id, r.name as recipe_name
                  FROM stream_accounts sa
@@ -3130,6 +3150,7 @@ app.post('/api/admin/streaming-accounts/sync-excel', async (req, res) => {
         const { fetchCustomersData } = require('../apiService');
         const rows = await fetchCustomersData(3, 2000, true);
         const { pool } = require('../database');
+const { isAdminAuthorized, getLegacyAuthStats } = require('../middleware/requireAdminAuth');
 
         let syncedAccounts = 0;
         let syncedSubs = 0;
@@ -3216,7 +3237,7 @@ app.get('/api/admin/gmail-inboxes', (req, res) => {
 app.get('/api/admin/gmail-inboxes/emails', async (req, res) => {
     try {
         const { email, password } = req.query;
-        if (password !== 'admin123') return res.status(401).json({ error: 'Unauthorized' });
+        if (!isAdminAuthorized(req)) return res.status(401).json({ error: 'Unauthorized' });
         if (!email) return res.status(400).json({ error: 'Falta el correo' });
 
         const { getEmailsFromInbox } = require('../gmailService');
@@ -3230,7 +3251,7 @@ app.get('/api/admin/gmail-inboxes/emails', async (req, res) => {
 app.post('/api/admin/gmail-inboxes/auth-url', async (req, res) => {
     try {
         const { email, password } = req.body;
-        if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
         if (!email || !email.includes('@')) return res.status(400).json({ error: 'Email no válido' });
 
         const { google } = require('googleapis');
@@ -3262,7 +3283,7 @@ app.post('/api/admin/gmail-inboxes/auth-url', async (req, res) => {
 app.post('/api/admin/gmail-inboxes/confirm-code', async (req, res) => {
     try {
         const { email, codeOrUrl, password } = req.body;
-        if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
         if (!email || !codeOrUrl) return res.status(400).json({ error: 'Faltan campos obligatorios' });
 
         const { google } = require('googleapis');
@@ -3308,7 +3329,7 @@ app.post('/api/admin/gmail-inboxes/confirm-code', async (req, res) => {
 app.post('/api/admin/gmail-inboxes/delete', (req, res) => {
     try {
         const { email, password } = req.body;
-        if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
         if (!email) return res.status(400).json({ error: 'Falta el correo' });
 
         const safeEmail = email.toLowerCase().trim();
@@ -3342,7 +3363,7 @@ app.get('/api/admin/streaming/tokens', async (req, res) => {
 app.post('/api/admin/streaming/tokens/add', async (req, res) => {
     try {
         const { token, password } = req.body;
-        if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
         if (!token) return res.status(400).json({ success: false, message: 'Token is required' });
 
         const TOKENS_FILE = '/opt/mediamtx-auth/tokens.json';
@@ -3378,7 +3399,7 @@ app.post('/api/admin/streaming/tokens/add', async (req, res) => {
 app.post('/api/admin/streaming/tokens/delete', async (req, res) => {
     try {
         const { token, password } = req.body;
-        if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Unauthorized' });
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
         if (!token) return res.status(400).json({ success: false, message: 'Token is required' });
 
         const TOKENS_FILE = '/opt/mediamtx-auth/tokens.json';
@@ -3435,7 +3456,7 @@ app.get('/api/support', (req, res) => {
 app.post('/api/support/save', upload.none(), (req, res) => {
     try {
         const { password, action, data } = req.body;
-        if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Contraseña incorrecta' });
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Contraseña incorrecta' });
 
         if (action === 'save' && data) {
             const jsonPath = path.join(ROOT_DIR, 'support.json');
@@ -3455,7 +3476,7 @@ app.post('/api/support/save', upload.none(), (req, res) => {
 app.post('/api/support/upload', upload.single('image'), (req, res) => {
     try {
         const password = req.body.password;
-        if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Contraseña incorrecta' });
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Contraseña incorrecta' });
         if (req.file) {
             const protocol = req.secure || req.headers['x-forwarded-proto'] === 'https' ? 'https' : 'http';
             const host = req.get('host');
@@ -3499,7 +3520,7 @@ app.get('/api/admin/policies', (req, res) => {
 app.post('/api/admin/policies/save', (req, res) => {
     try {
         const { password, policies } = req.body;
-        if (password !== 'admin123') return res.status(401).json({ success: false, message: 'Contraseña incorrecta' });
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Contraseña incorrecta' });
         if (!policies) return res.status(400).json({ success: false, message: 'Datos de políticas ausentes' });
 
         const policiesPath = path.join(ROOT_DIR, 'policies.json');
@@ -3563,6 +3584,7 @@ app.get('/api/admin/historical-rescue/snapshots', async (req, res) => {
         const rescueService = require('../services/historicalRescueService');
         await rescueService.ensureHistoricalRescueTables();
         const { pool } = require('../database');
+const { isAdminAuthorized, getLegacyAuthStats } = require('../middleware/requireAdminAuth');
         const [rows] = await pool.query('SELECT * FROM monthly_accounting_snapshots ORDER BY period_month DESC');
         res.json({ success: true, snapshots: rows });
     } catch (e) {
