@@ -260,3 +260,74 @@ CREATE TABLE IF NOT EXISTS streaming_costs (
 ## Regla Contable Clave — Pool de Créditos Claude Workspace (`\$300 USD`)
 - Los **`\$300 USD` mensuales** de cuota API usados por **Claude Workspace** (`Claude Pro 60K` con `\$120.000 COP` / `~\$34.54 USD` en créditos reales por cliente) **NO representan un gasto adicional aislado**, sino que provienen de las suscripciones ya pagadas y amortizadas en el ecosistema de streaming: **`Claude Ultra` (`\$200 USD`) + `Claude Max` (`\$100 USD`)**.
 - Por lo tanto, al evaluar rentabilidad o alertas de sobreventa en Claude Workspace, **NO** debe contarse cada dólar consumido como pérdida directa contra los `\$60.000 COP` cobrados al cliente, salvo que el consumo agregado supere los `\$300 USD` del pool mensual ya incluido.
+
+
+---
+
+## Estado Actual de Versiones y Repositorios (20/12/2026)
+
+| Repositorio | Versión (`package.json`) | Commits Totales | Commit Base (antes de este doc) | Estado |
+| :--- | :--- | :--- | :--- | :--- |
+| **whatbot** (Backend + API + Bots) | `1.0.0` | `1786` | `5b9a18d` (`main`) | Activo en VPS (`/root/whatbot`) |
+| **sheeritpage** (Frontend React/Vite) | `0.0.0` | `813` | `195e650` (`main`) | Desplegado en `/var/www/sheerit.com.co` (`HTTP 200`) |
+
+---
+
+## Cambios Recientes No Documentados (Actualización 20/12/2026)
+
+### 15. Cifrado AES-256-GCM de Tarjetas Virtuales, Rotación de Secretos y Hardening TLS
+- **Backend (`3fb4982`):** `accountingService.js` y `routes/adminCatalogAndAccountingRoutes.js` incorporan `virtual_card_details_enc` en `account_renewals` + endpoint `POST /api/admin/accounting/renewals/card-details`.
+- **Frontend (`21305f7`):** `AccountingView.tsx` agrega campo cifrado con acciones `Ver tarjeta` / `Copiar` / `Ocultar`.
+- **Seguridad VPS:** `CLAUDE_KEY_ENCRYPTION_SECRET` (64 hex en `.env`, `chmod 600`), recifrado de llaves de Claude Workspace, migración y enmascarado de las 7 notas legacy con tarjetas en texto plano (`0` restantes) y `ssl_protocols TLSv1.2 TLSv1.3;` en Nginx (`/etc/nginx/nginx.conf:45`).
+
+### 16. Migración de Auth `admin123` → JWT Real (Fases 1–2 Live)
+- **Backend (`ba23abc`, `a1393bd`):** creación de `middleware/requireAdminAuth.js` (`isAdminAuthorized`, `requireAdminAuth`, `getLegacyAuthStats`, flag `DISABLE_LEGACY_ADMIN_PASSWORD=1`), endpoint `GET /api/admin/auth/legacy-stats`, migración de `adminCatalogAndAccountingRoutes.js` y `adminClientsRoutes.js`. `ADMIN_SESSION_SECRET` fuerte (64 hex) en `.env`.
+- **Frontend (`b5db643`, `1d60737`, `c26cb0d`):** creación de `src/utils/adminAuth.ts` y migración a `Authorization: Bearer <token>` en `AccountingView.tsx`, `ClientsView.tsx`, `AddSaleForm.tsx`, `PoliciesView.tsx`, `RefundsTab.tsx` y `PersonalExpensesView.tsx`.
+- **Pendiente (Fase 3):** activar `DISABLE_LEGACY_ADMIN_PASSWORD=1` cuando `legacy-stats` llegue a `0` y actualizar contraseñas personalizadas en `agents`.
+
+### 17. Migración de Matriz Activa Excel → MariaDB (Fases 1–3 Live)
+- **Backend (`801c8d9`, `8605441`, `e7bb005`, `4a0e720`):** creación de `services/activeMatrixDbService.js` (tabla `excel_active_matrix`, PK `excel_row_num`), backfill inicial de `1.010` filas, escritura dual asíncrona en `apiService.js` y lectura de `GET /api/admin/analytics/free-profiles` desde MariaDB con rollback instantáneo (`USE_DB_ACTIVE_MATRIX=0`).
+- **Pendiente (Fase 4):** promover MariaDB como fuente primaria tras 24–48 h de paridad.
+
+### 18. Mapeo Persistente `@lid`, Cruce Exacto y Protección `skipped_invalid_wa`
+- **Backend (`010ae64`, `1d78dc9`):** tabla `lid_phone_map` (backfill `1.537` filas), columna `wa_chat_id` en `software_upsell_queue`, `getInboundRepliesByPhone()` con `INNER JOIN chats`, verificación `getState() === 'CONNECTED'` y circuit breaker tras 3 fallos consecutivos de `getNumberId()`.
+
+### 19. Model Router, Observabilidad Automática y Auditoría CLI 2x/día
+- **Backend (`9636e66`, `f635c33`, `f480918`):** `services/modelRouterService.js` (DeepSeek siempre como proveedor primario; Gemini solo fallback) y `services/observabilityService.js` (alertas por tasa de error `>20%`, latencia `p95 >= 10s`, silencio `>= 90 min` en horario activo + cola `hardCases` + auditoría CLI solo lectura a las 12:00 y 20:00 COT). Cableado en `aiService.js` e `index.js`.
+
+### 20. Anti-Ban en Cobros, Opt-Out y Auto-Diagnóstico de Bugs SaaS
+- **Backend (`2d81bcd`, `faab494`):** los cobros automáticos arrancan en la apertura de soporte (`+0 min`) en rondas de **10** (jitter `20–45s`, pausa `22–28 min`), difieren `software_upsell` en días pesados (`>= 20` cobros), aplican `billing_opt_outs` y disparan auto-diagnóstico CLI solo lectura hacia `Errors bot` ante tickets de bugs SaaS. Se corrigió en `saasBotManager.js` la clasificación falsa de archivos/mensajes manuales como saludo de anuncio (tickets `#33` y `#31`).
+
+### 21. Reglas de Disponibilidad Semanal (7 días), Reprogramación (< 24 h) y Contrato
+- **Backend (`a486f5e`):** `GET /api/admin/schedules/gate-status`, `schedule_change_requests` para ediciones `< 24 h` sobre franjas existentes, `GET /api/admin/schedules/change-requests` y `POST /api/admin/schedules/change-requests/decide` (`isStrictAdmin`).
+- **Frontend (`d9da91c`, `195e650`):** modal bloqueante y banner en `AdminSupport.tsx` alineados a contrato civil/comercial de prestación de servicios (*Pagos y Agenda*, *disponibilidad semanal*, *reprogramación de franjas de cobertura < 24 h*).
+- **Documento:** `docs/Contrato_Prestacion_Servicios_Carol_Sheerit_2027.docx` (incluye referencia SMMLV 2027 `\$1.927.746` y Anexo 1 de Cuenta de Cobro).
+
+### 22. Claude Workspace FX en Vivo (`\$120.000 COP ≈ \$34.54 USD`)
+- **Backend (`7cb6ec6`) y Frontend (`6e0c38d`):** reemplazo del fijo `USD_TO_COP = 4200` por tasa viva de `accountingService.getUsdToCopRate()` y actualización promocional en `ClaudeUsersAdminTab.tsx`.
+
+### 23. Reembolsos Multi-Mes en Frontend (`RefundsTab.tsx`)
+- **Frontend (`c26cb0d`):** selector de duración total del plan (`30`, `60`, `90`, `180`, `365` días) calculando automáticamente `total_days - days_used` + migración a Bearer JWT. (`accountingService.js` en backend ya soportaba `total_days`.)
+
+### 24. Collector Automático de Recibos Gmail y Vista Privada de Gastos Personales
+- **Backend (`2f9809c`, `b1e3ceb`):** nuevo `services/gmailReceiptCollectorService.js` (`gmail.readonly`), tabla `receipt_collector_log` y columnas opcionales en `personal_expenses` (`receipt_email_id`, `receipt_account`, `vendor`, `has_electronic_invoice`, `drive_folder`, `currency`). Separa negocio (`Soportes/Negocio/YYYY-MM`, sin duplicar `cash_flow_entries`) de personal (`Soportes/Personal/YYYY-MM`). Excluye Bre-B, OTP, extractos y PDFs legales. Endpoints: `GET /api/admin/receipts/collector-status`, `POST /api/admin/receipts/collect`, `POST /api/admin/receipts/reclassify`. Cron cada 12 h.
+- **Frontend (`0cdbced`):** nuevo `src/components/PersonalExpensesView.tsx` y botón `Mis Gastos (Privado)` en `AdminSupport.tsx` (`ownerOnly: true`, visible únicamente para `estebanavila182@outlook.com`).
+- **Hallazgo validado:** ClickPanda (`\$134.990 COP`) corresponde a pre-factura del dominio `scratchup.com.co` (no `sheerit.co`); Google Play `\$449.000 COP` en `nigadiagama@gmail.com` corresponde a Gemini Ultra (negocio).
+
+### 25. Verificación Post-Fix Obligatoria y Persistencia de Grupos Internos en `messages`
+- **`errorDiagnosticService.js` (`054cecb`):** agrega bloque fijo `OBLIGATORIO — VERIFICACIÓN POST-FIX` en el mensaje de confirmación de `Errors bot` recordando probar el mismo flujo (y recarga forzada en cambios web) y confirmar en el grupo.
+- **`index.js` (`5b9a18d`):** habilita `isInternalGroupToPersist` en `message_create` para guardar en MariaDB (`messages`) todos los mensajes de `ADMIN_GROUP_IDS` (`Errors bot`, grupos admin) y `reembolsos` (`120363427611461110@g.us`), manteniendo excluidos grupos externos y `status@broadcast`.
+
+### 26. Correcciones de `Errors bot` (`Antigravity CLI`) del 20/12/2026
+- `f042472` (`#ERR-105036`, Sofia Leon / Disney): evitar que placeholders `ciphertext` bloqueen el evento descifrado en `global.__recentBatchMsgIds`.
+- `c7a875d` (`#ERR-965139`, Combo Netflix 4K + Platzi): búsqueda ampliada de `web_sales_pending`, cruce de comprobantes Bold (`LNK_*`) contra API antes de rechazar por antigüedad y conciliación periódica.
+- `4085c14` (`#ERR-773908`): sincronización idempotente `web_sales_pending` → `web_sales_approved` al validar pagos por WhatsApp/OCR/Gmail.
+- `a5a5a5a` (`#ERR-665037`, Santiago Pelaez / HBO, Netflix): soporte de cancelación múltiple con nota `no renueva - cortar`.
+- `274febc` (`#ERR-577635`, Elvis Madueño / Crunchyroll): búsqueda exacta por `_rowNumber` real y `processedRowsInBatch` para renovaciones múltiples.
+
+### Pendientes Operativos Abiertos (al 20/12/2026)
+1. **Daryna (`refunds_log #3` / `cash_flow_entries #1143`):** esperando confirmación de Carol mañana sobre días reales usados (`75d` → `\$7.470` netos vs `~20d` → `\$34.860` netos).
+2. **Yeraldith (`+57 316 546 5926`, `E116`):** validación humana de comprobante 9:22 p. m. y reenvío de invitación Netflix Extra.
+3. **Auth Fase 3:** desactivar `admin123` (`DISABLE_LEGACY_ADMIN_PASSWORD=1`) cuando `legacy-stats` marque `0`.
+4. **Matriz Activa Fase 4:** promover `excel_active_matrix` a fuente primaria tras verificación de paridad.
+5. **Baileys 310:** `POST /send-group` en `@whiskeysockets/baileys@6.7.16` requiere aprobación para actualizar librería.
