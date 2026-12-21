@@ -4123,7 +4123,7 @@ async function getEngineeringActivityMetrics() {
             if (!fs.existsSync(path.join(repoDir, '.git'))) return [];
             const raw = execFileSync(
                 'git',
-                ['-C', repoDir, 'log', `--since=${sinceDateStr} 00:00:00 -0500`, '--pretty=format:%h|%aI|%s'],
+                ['-C', repoDir, 'log', `--since=${sinceDateStr} 00:00:00 -0500`, '--pretty=format:%h|%aI|%an|%s'],
                 { encoding: 'utf8', timeout: 4000 }
             );
             return String(raw || '')
@@ -4133,12 +4133,14 @@ async function getEngineeringActivityMetrics() {
                 .map(line => {
                     const firstSep = line.indexOf('|');
                     const secondSep = line.indexOf('|', firstSep + 1);
-                    if (firstSep === -1 || secondSep === -1) return null;
+                    const thirdSep = line.indexOf('|', secondSep + 1);
+                    if (firstSep === -1 || secondSep === -1 || thirdSep === -1) return null;
                     return {
                         repo: repoName,
                         hash: line.slice(0, firstSep),
                         dateIso: line.slice(firstSep + 1, secondSep),
-                        subject: line.slice(secondSep + 1)
+                        author: line.slice(secondSep + 1, thirdSep),
+                        subject: line.slice(thirdSep + 1)
                     };
                 })
                 .filter(Boolean);
@@ -4168,6 +4170,7 @@ async function getEngineeringActivityMetrics() {
                         repo: 'sheeritpage',
                         hash: String(item.sha || '').slice(0, 7),
                         dateIso: item.commit?.author?.date || item.commit?.committer?.date || '',
+                        author: item.commit?.author?.name || '',
                         subject: String(item.commit?.message || '').split('\n')[0]
                     })).filter(c => c.dateIso);
                 }
@@ -4177,9 +4180,23 @@ async function getEngineeringActivityMetrics() {
         }
     }
 
-    const allCommits = [...whatbotCommits, ...sheeritpageCommits].sort(
+    // Separar commits automáticos de Errors bot (Antigravity CLI, originados en reportes del equipo) de los commits propios de Esteban
+    const isAutomatedCommit = (c) => /antigravity cli/i.test(String(c.author || ''));
+    const sortedAll = [...whatbotCommits, ...sheeritpageCommits].sort(
         (a, b) => new Date(b.dateIso).getTime() - new Date(a.dateIso).getTime()
     );
+    const allCommits = sortedAll.filter(c => !isAutomatedCommit(c));
+    const errorsBotCommits = sortedAll.filter(isAutomatedCommit);
+    let errorsBotToday = 0;
+    let errorsBot7d = 0;
+    for (const c of errorsBotCommits) {
+        const dt = new Date(c.dateIso);
+        if (isNaN(dt.getTime())) continue;
+        if (colDateFmt.format(dt) === todayStr) errorsBotToday++;
+        if (dt.getTime() >= sevenDaysAgoMs) errorsBot7d++;
+    }
+    let firstCommitTodayAt = null;
+    let lastCommitTodayAt = null;
 
     const byRepo = {
         whatbotToday: 0, sheeritpageToday: 0,
@@ -4199,6 +4216,8 @@ async function getEngineeringActivityMetrics() {
 
         if (cDay === todayStr) {
             commitsToday++;
+            if (!firstCommitTodayAt || dt < new Date(firstCommitTodayAt)) firstCommitTodayAt = dt.toISOString();
+            if (!lastCommitTodayAt || dt > new Date(lastCommitTodayAt)) lastCommitTodayAt = dt.toISOString();
             if (isWhatbot) byRepo.whatbotToday++; else byRepo.sheeritpageToday++;
         }
         if (dt.getTime() >= sevenDaysAgoMs) {
@@ -4217,6 +4236,10 @@ async function getEngineeringActivityMetrics() {
         commits7d,
         commitsMonth,
         byRepo,
+        firstCommitTodayAt,
+        lastCommitTodayAt,
+        errorsBotToday,
+        errorsBot7d,
         recentCommits: allCommits.slice(0, 25)
     };
     engineeringMetricsCache = { expiresAt: Date.now() + 5 * 60 * 1000, data: payload };
@@ -4328,6 +4351,7 @@ app.get('/api/admin/tickets/metrics', async (req, res) => {
             if (
                 low === 'esteban' ||
                 low === 'esteban (admin)' ||
+                low === 'esteban (cli)' ||
                 low === 'estebanavila182@outlook.com' ||
                 low === 'admin@sheerit.co' ||
                 low === 'admin@sheerit.com' ||
@@ -4479,6 +4503,10 @@ app.get('/api/admin/tickets/metrics', async (req, res) => {
                 lastActionAt: null
             };
             existingEst.commits = engineeringActivity.commitsToday;
+            const fc = engineeringActivity.firstCommitTodayAt;
+            const lc = engineeringActivity.lastCommitTodayAt;
+            if (fc && (!existingEst.firstActionAt || new Date(fc) < new Date(existingEst.firstActionAt))) existingEst.firstActionAt = fc;
+            if (lc && (!existingEst.lastActionAt || new Date(lc) > new Date(existingEst.lastActionAt))) existingEst.lastActionAt = lc;
             existingEst.totalRealActions = existingEst.ticketsResolved + existingEst.dbActions + existingEst.commits + (existingEst.contentCount || 0);
             mergedTodayMap.set('esteban', existingEst);
         }
