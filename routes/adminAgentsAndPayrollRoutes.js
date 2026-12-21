@@ -1348,6 +1348,14 @@ app.get('/api/admin/schedules/gate-status', async (req, res) => {
         if (String(agent.role || '').toLowerCase() === 'admin' || email === 'estebanavila182@outlook.com') {
             return res.json({ success: true, requiresBlock: false, isAdmin: true });
         }
+        const exemptRaw = String(process.env.SCHEDULE_GATE_EXEMPT_EMAILS || '').trim();
+        const exemptEmails = new Set([
+            'yaristizabal948@gmail.com', // Melissa (cobertura temporal)
+            ...(exemptRaw ? exemptRaw.split(',').map(s => s.trim().toLowerCase()).filter(Boolean) : [])
+        ]);
+        if (exemptEmails.has(email) || String(agent.fullname || '').trim().toLowerCase() === 'melissa') {
+            return res.json({ success: true, requiresBlock: false, exempt: true });
+        }
 
         // Fecha/hora actual en Colombia (UTC-5)
         const colNow = new Date(Date.now() - 5 * 60 * 60 * 1000);
