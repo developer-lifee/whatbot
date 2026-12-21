@@ -176,19 +176,27 @@ async function detectAutomatedOutboundGreeting(tenantId, targetChat, msg, manual
   ).catch(() => [[]]);
 
   const hasRecentInbound = Boolean(recentIn?.id);
+  const rawText = String(msg?.body || '').trim();
+  const isSyntheticPlaceholder = !rawText || /^\[[^\]]+\]$/.test(String(manualBody || '').trim());
+  if (isSyntheticPlaceholder) {
+    // Nunca clasificar adjuntos/audios/mensajes manuales sin texto ([Archivo enviado manualmente], [Mensaje manual]) como saludo de anuncio
+    return { isAutomated: false, reason: null, hasRecentInbound };
+  }
+
   if (!hasRecentInbound && looksLikeAutomatedAdGreetingText(manualBody)) {
     return { isAutomated: true, reason: 'cold_chat_ad_greeting', hasRecentInbound: false };
   }
 
-  // Si es un chat frío y exactamente el mismo texto ya se disparó en otro chat distinto en los últimos 7 días, es plantilla de anuncio
-  if (!hasRecentInbound && manualBody && manualBody.length >= 15) {
+  // Si es un chat frío y exactamente el mismo texto ya se disparó en otro chat distinto en los últimos 7 días,
+  // verificar además que parezca un saludo/plantilla automática de anuncio (no una respuesta humana de atención o cierre).
+  if (!hasRecentInbound && rawText.length >= 15 && looksLikeAutomatedAdGreetingText(rawText)) {
     const [[repeated]] = await pool.query(
       `SELECT id FROM saas_bot_messages_log
        WHERE tenant_id = ? AND direction = 'out' AND message_type IN ('human', 'ad_greeting')
          AND customer_jid != ? AND body = ?
          AND created_at >= NOW() - INTERVAL 7 DAY
        LIMIT 1`,
-      [Number(tenantId), targetChat, manualBody]
+      [Number(tenantId), targetChat, rawText]
     ).catch(() => [[]]);
     if (repeated?.id) {
       return { isAutomated: true, reason: 'repeated_ad_greeting', hasRecentInbound: false };
