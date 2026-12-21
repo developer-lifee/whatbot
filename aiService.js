@@ -1605,6 +1605,8 @@ async function isPaymentReceipt(mediaData, chatHistory = "") {
         'error', 'restricción', 'restriccion', 'no puedes unirte', 'unirte a este plan',
         'plan familiar', 'límite', 'limite', 'invitación', 'invitacion',
         'cuenta suspendida', 'suspendida', 'bloqueada',
+        'gratis', 'free', 'mejorar', 'upgrade', 'cuenta vencida', 'plan expirado',
+        'versión gratuita', 'version gratuita', 'aviso de cuenta vencida', 'renovar',
         'quién anda ahí', 'quien anda ahi', 'quién está ahí', 'quien esta ahi',
         'editar perfiles', 'añadir perfil', 'anadir perfil', 'agregar perfil',
         'selección de perfil', 'seleccion de perfil', 'selecciona tu perfil',
