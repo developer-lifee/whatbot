@@ -571,8 +571,8 @@ async function executePaymentValidation(userId, userState, client, userStates, a
         throw saleErr;
     }
 
-    // Respaldo de renovación: si results quedó vacío pero el cliente tiene cuenta activa coincidente en Excel, ejecutar como renovación
-    if ((!Array.isArray(results) || results.length === 0) && amount > 0) {
+    // Respaldo de renovación: solo ejecutar si NO está marcado como venta nueva y hay coincidencia real de plataforma y monto
+    if ((!Array.isArray(results) || results.length === 0) && amount > 0 && userState.isRenewal !== false) {
         try {
             const { getAccountsByPhone } = require('./apiService');
             const activeAccounts = await getAccountsByPhone(enrichedState.realPhone || userId);
@@ -584,14 +584,27 @@ async function executePaymentValidation(userId, userState, client, userStates, a
                     const baseWord = stName.split(/[\s+(]/)[0].replace(/[^a-z0-9]/g, '');
                     return baseWord.length >= 3 && hintText.includes(baseWord);
                 });
-                if (matchedAccounts.length === 0 && activeAccounts.length === 1) {
+                // Nunca asumir renovación de cuenta única si existe una plataforma solicitada distinta o no hay intención explícita de renovación
+                if (matchedAccounts.length === 0 && activeAccounts.length === 1 && userState.isRenewal === true && !enrichedState.platform) {
                     matchedAccounts = activeAccounts;
                 }
                 if (matchedAccounts.length > 0) {
-                    console.log(`[Payment Auto-Validate] 🔄 Results vacío; recuperando renovación desde Excel para ${userId}: ${matchedAccounts.map(a => a.Streaming).join(', ')}`);
-                    userState.isRenewal = true;
-                    enrichedState = { ...enrichedState, isRenewal: true, items: matchedAccounts };
-                    results = await recordNewSale(userId, enrichedState, paymentLabel);
+                    let priceCoherent = true;
+                    try {
+                        const { getPlatformPriceFromExcel } = require('./billingService');
+                        const unitSum = matchedAccounts.reduce((acc, item) => acc + Number(getPlatformPriceFromExcel(item.Streaming || '') || 0), 0);
+                        const expectedRenew = unitSum * (Number(enrichedState.durationMonths) > 0 ? Number(enrichedState.durationMonths) : 1);
+                        if (expectedRenew > 0 && Math.abs(amount - expectedRenew) > 2000 && (unitSum <= 0 || amount % unitSum > 2000)) {
+                            priceCoherent = false;
+                            console.warn(`[Payment Auto-Validate] ⚠️ Monto ${amount} no coincide con renovación de ${matchedAccounts.map(a => a.Streaming).join(', ')} (esperado ~${expectedRenew}). Escalando a revisión manual.`);
+                        }
+                    } catch (_) { }
+                    if (priceCoherent) {
+                        console.log(`[Payment Auto-Validate] 🔄 Results vacío; recuperando renovación desde Excel para ${userId}: ${matchedAccounts.map(a => a.Streaming).join(', ')}`);
+                        userState.isRenewal = true;
+                        enrichedState = { ...enrichedState, isRenewal: true, items: matchedAccounts };
+                        results = await recordNewSale(userId, enrichedState, paymentLabel);
+                    }
                 }
             }
         } catch (renFallbackErr) {

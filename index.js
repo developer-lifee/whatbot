@@ -15878,9 +15878,11 @@ async function handleAwaitingPaymentConfirmation(message, userId, isMedia = fals
                         const reconstructMissingCartItems = async () => {
                             if (Array.isArray(stateData.items) && stateData.items.length > 0) return;
                             const recentHist = await getChatHistoryText(message).catch(() => '');
+                            const statePlat = (stateData.platform || '').toLowerCase().trim();
                             const inferredPlat = (check.inferredPlatform || '').toLowerCase().trim();
-                            const sourceText = `${inferredPlat} ${recentHist || ''}`.toLowerCase();
+                            const sourceText = `${statePlat} ${inferredPlat} ${recentHist || ''}`.toLowerCase();
 
+                            if (stateData.isRenewal !== false) {
                             try {
                                 const { getAccountsByPhone } = require('./apiService');
                                 const activeAccounts = await getAccountsByPhone(stateData.realPhone || userId);
@@ -15888,9 +15890,10 @@ async function handleAwaitingPaymentConfirmation(message, userId, isMedia = fals
                                     const matchedActive = activeAccounts.filter(acc => {
                                         const stName = (acc.Streaming || '').toLowerCase().trim();
                                         if (!stName) return false;
+                                        const stBase = stName.split(/[\s+(]/)[0].replace(/[^a-z0-9]/g, '');
+                                        if (statePlat && !stName.includes(statePlat) && !statePlat.includes(stBase)) return false;
                                         if (inferredPlat && (stName.includes(inferredPlat) || inferredPlat.includes(stName))) return true;
-                                        const baseWord = stName.split(/[\s+(]/)[0].replace(/[^a-z0-9]/g, '');
-                                        return baseWord.length >= 3 && sourceText.includes(baseWord);
+                                        return stBase.length >= 3 && sourceText.includes(stBase);
                                     });
                                     if (matchedActive.length > 0) {
                                         stateData.isRenewal = true;
@@ -15911,6 +15914,7 @@ async function handleAwaitingPaymentConfirmation(message, userId, isMedia = fals
                                 }
                             } catch (renRecErr) {
                                 console.warn('[AUTO-VALIDATE] Advertencia reconstruyendo renovación previa:', renRecErr.message);
+                            }
                             }
 
                             try {
@@ -16077,21 +16081,23 @@ async function handleAwaitingPaymentConfirmation(message, userId, isMedia = fals
                             console.log(`[AUTO-VALIDATE] ✅ Llave, monto y Gmail Match válidos (ID: ${gmailMatch.id}). Ejecutando entrega automática...`);
                             await markPaymentReferenceUsed(receiptCheck.ref, userId, check.amount);
 
-                            // Si el carrito items se perdió de memoria, intentar primero reconstruir renovación desde cuentas activas en Excel
-                            if (!stateData.items || stateData.items.length === 0) {
+                            // Si el carrito items se perdió de memoria, intentar primero reconstruir renovación desde cuentas activas en Excel (solo si no es venta nueva)
+                            if ((!stateData.items || stateData.items.length === 0) && stateData.isRenewal !== false) {
                                 try {
                                     const { getAccountsByPhone } = require('./apiService');
                                     const activeAccounts = await getAccountsByPhone(stateData.realPhone || userId);
                                     const recentHistForRenewal = await getChatHistoryText(message).catch(() => '');
+                                    const statePlat = (stateData.platform || '').toLowerCase().trim();
                                     const inferredPlat = (check.inferredPlatform || '').toLowerCase().trim();
-                                    const renewalSource = `${inferredPlat} ${recentHistForRenewal || ''}`.toLowerCase();
+                                    const renewalSource = `${statePlat} ${inferredPlat} ${recentHistForRenewal || ''}`.toLowerCase();
                                     if (Array.isArray(activeAccounts) && activeAccounts.length > 0) {
                                         const matchedActive = activeAccounts.filter(acc => {
                                             const stName = (acc.Streaming || '').toLowerCase().trim();
                                             if (!stName) return false;
+                                            const stBase = stName.split(/[\s+(]/)[0].replace(/[^a-z0-9]/g, '');
+                                            if (statePlat && !stName.includes(statePlat) && !statePlat.includes(stBase)) return false;
                                             if (inferredPlat && (stName.includes(inferredPlat) || inferredPlat.includes(stName))) return true;
-                                            const baseWord = stName.split(/[\s+(]/)[0].replace(/[^a-z0-9]/g, '');
-                                            return baseWord.length >= 3 && renewalSource.includes(baseWord);
+                                            return stBase.length >= 3 && renewalSource.includes(stBase);
                                         });
                                         if (matchedActive.length > 0) {
                                             stateData.isRenewal = true;
@@ -16114,11 +16120,11 @@ async function handleAwaitingPaymentConfirmation(message, userId, isMedia = fals
                                 }
                             }
 
-                            // Si el carrito items se perdió de memoria pero el OCR o el historial reciente menciona las plataformas cotizadas, reconstruirlo
+                            // Si el carrito items se perdió de memoria pero stateData.platform, el OCR o el historial reciente menciona las plataformas cotizadas, reconstruirlo
                             if (!stateData.items || stateData.items.length === 0) {
                                 try {
                                     const recentHist = await getChatHistoryText(message).catch(() => '');
-                                    const sourceText = `${check.inferredPlatform || ''} ${recentHist || ''}`.toLowerCase();
+                                    const sourceText = `${stateData.platform || ''} ${check.inferredPlatform || ''} ${recentHist || ''}`.toLowerCase();
                                     const recoveredItems = [];
                                     for (const p of allPlatforms) {
                                         const pNameLower = (p.name || '').toLowerCase();
