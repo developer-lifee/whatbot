@@ -842,6 +842,9 @@ async function executeDirectDeepSeek(prompt, systemInstruction, isJson) {
  */
 async function callDeepSeek(prompt, systemInstruction = "Eres un asistente de soporte y ventas amable y profesional de Sheerit, un servicio de cuentas de streaming. Tu tono es servicial, claro y directo. Siempre buscas ayudar al cliente a completar su compra o resolver su duda.", isJson = true) {
   const now = Date.now();
+  const obs = (() => {
+    try { return require('./services/observabilityService'); } catch { return null; }
+  })();
 
   const canUseDeepSeek = !isDeepSeekDisabled || (now >= deepSeekDisableUntil);
   if (canUseDeepSeek) {
@@ -850,9 +853,23 @@ async function callDeepSeek(prompt, systemInstruction = "Eres un asistente de so
       isDeepSeekDisabled = false;
     }
 
+    const t0 = Date.now();
     try {
-      return await executeDirectDeepSeek(prompt, systemInstruction, isJson);
+      const result = await executeDirectDeepSeek(prompt, systemInstruction, isJson);
+      const latencyMs = Date.now() - t0;
+      if (obs) {
+        obs.recordLlmCall({ provider: 'deepseek', model: process.env.DEEPSEEK_MODEL || 'deepseek-chat', tier: 'primary', latencyMs, ok: true });
+        if (latencyMs >= 10000) {
+          obs.recordHardCaseForCliReview({ source: 'whatbot', tier: 'slow', reason: `latency_${Math.round(latencyMs / 1000)}s`, summary: String(prompt || '').slice(0, 220) });
+        }
+      }
+      return result;
     } catch (deepSeekError) {
+      const latencyMs = Date.now() - t0;
+      if (obs) {
+        obs.recordLlmCall({ provider: 'deepseek', model: process.env.DEEPSEEK_MODEL || 'deepseek-chat', tier: 'primary', latencyMs, ok: false, error: deepSeekError.message });
+        obs.recordHardCaseForCliReview({ source: 'whatbot', tier: 'failed', reason: 'deepseek_error', summary: `${deepSeekError.message} | ${String(prompt || '').slice(0, 160)}` });
+      }
       console.warn(`⚠️ [AI Failover] DeepSeek no disponible (${deepSeekError.message}).`);
     }
   } else {
@@ -861,9 +878,17 @@ async function callDeepSeek(prompt, systemInstruction = "Eres un asistente de so
   }
 
   // Fallback si DeepSeek fallara momentáneamente
+  const t1 = Date.now();
   try {
-    return await callGemini(prompt, systemInstruction, isJson, null, { skipDeepSeekPrimary: true });
+    const fallbackResult = await callGemini(prompt, systemInstruction, isJson, null, { skipDeepSeekPrimary: true });
+    if (obs) {
+      obs.recordLlmCall({ provider: 'gemini', model: 'gemini-fallback', tier: 'fallback', latencyMs: Date.now() - t1, ok: true });
+    }
+    return fallbackResult;
   } catch (geminiError) {
+    if (obs) {
+      obs.recordLlmCall({ provider: 'gemini', model: 'gemini-fallback', tier: 'fallback', latencyMs: Date.now() - t1, ok: false, error: geminiError.message });
+    }
     console.error("❌ Ambos motores fallaron:", geminiError.message);
     throw geminiError;
   }

@@ -24,6 +24,66 @@ const lastAlertByType = new Map();
 
 let lastInboundMessageAt = Date.now();
 let monitorStarted = false;
+const lastAuditSlotRun = new Set();
+
+function getBogotaDateStr() {
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'America/Bogota',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit'
+    }).format(new Date());
+  } catch {
+    return new Date().toISOString().slice(0, 10);
+  }
+}
+
+/**
+ * Auditoría automática de solo lectura (2 veces al día: 12:00 y 20:00 COT) usando Antigravity CLI.
+ * Revisa métricas recientes + casos donde DeepSeek falló/tardó y publica propuestas en Errors bot
+ * (NUNCA aplica parches ni reinicia PM2 automáticamente).
+ */
+async function runTwiceDailyCliAudit(client, slotLabel = 'manual') {
+  const snap = getObservabilitySnapshot();
+  const cases = getHardCasesForCliReview(10);
+  if (snap.totalCalls === 0 && cases.length === 0) {
+    return { skipped: true, reason: 'no_recent_activity' };
+  }
+
+  try {
+    const { callAgyCli } = require('../cliAgentService');
+    const caseSummary = cases.length > 0
+      ? cases.map((c, i) => `${i + 1}. [${c.source}/${c.tier}] (${c.reason}) ${c.summary}`).join('\n')
+      : 'Sin casos difíciles/fallidos en cola.';
+
+    const prompt =
+      `Auditoría programada de observabilidad (${slotLabel} COT) para whatbot.\n` +
+      `Resumen ventana reciente: llamadas=${snap.totalCalls}, errores=${snap.errorCount} (${snap.errorRatePercent}%), p50=${snap.latencyP50Ms}ms, p95=${snap.latencyP95Ms}ms, min_sin_entrantes=${snap.minutesSinceLastInbound}.\n` +
+      `Casos donde el modelo principal falló, tardó o fue marcado:\n${caseSummary}\n\n` +
+      `Responde en español, breve (máx. 10 líneas), proponiendo solo mejoras concretas (prompts, guardrails o código a revisar). No apliques cambios ni reinicies servicios.`;
+
+    const analysis = await callAgyCli(
+      prompt,
+      'Eres Antigravity CLI realizando una auditoría periódica de observabilidad en modo solo lectura.',
+      null,
+      { timeoutMs: 120000 }
+    );
+    const clean = String(analysis || '').trim().slice(0, 1800);
+    if (clean && client && typeof client.sendMessage === 'function') {
+      await client.sendMessage(
+        ERRORS_BOT_GROUP_ID,
+        `📊 *[AUDITORÍA AUTOMÁTICA ${slotLabel} COT — SOLO PROPUESTA]*\n` +
+        `Llamadas: *${snap.totalCalls}* | Errores: *${snap.errorRatePercent}%* | p95: *${(snap.latencyP95Ms / 1000).toFixed(1)}s* | Casos cola: *${cases.length}*\n\n` +
+        `${clean}`
+      ).catch(() => {});
+    }
+    return { skipped: false, posted: Boolean(clean) };
+  } catch (err) {
+    console.warn('[Observability] Error en auditoría CLI 2x/día:', err.message);
+    return { skipped: true, error: err.message };
+  }
+}
 
 function recordLlmCall({ provider, model, tier, latencyMs, ok, error = null }) {
   llmEvents.push({
@@ -163,6 +223,19 @@ function startObservabilityMonitor(whatsappClientGetter) {
           `Verifica si la sesión de WhatsApp sigue recibiendo eventos normalmente.`
         );
       }
+
+      // Auditoría automática 2 veces al día: 12:00 y 20:00 COT (solo lectura / propuesta)
+      if (bogotaHour === 12 || bogotaHour === 20) {
+        const slotKey = `${getBogotaDateStr()}_${bogotaHour}`;
+        if (!lastAuditSlotRun.has(slotKey)) {
+          lastAuditSlotRun.add(slotKey);
+          if (lastAuditSlotRun.size > 14) {
+            const first = lastAuditSlotRun.values().next().value;
+            lastAuditSlotRun.delete(first);
+          }
+          runTwiceDailyCliAudit(client, `${String(bogotaHour).padStart(2, '0')}:00`).catch(() => {});
+        }
+      }
     } catch (e) {
       console.warn('[Observability] Error en ciclo de monitoreo:', e.message);
     }
@@ -175,5 +248,6 @@ module.exports = {
   recordHardCaseForCliReview,
   getHardCasesForCliReview,
   getObservabilitySnapshot,
+  runTwiceDailyCliAudit,
   startObservabilityMonitor
 };

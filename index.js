@@ -5186,6 +5186,13 @@ app.post('/api/whatsapp/request-pairing-code', express.json(), async (req, res) 
         currentWhatsappStatus = 'CONNECTING';
         broadcastSseEvent('status', { status: currentWhatsappStatus });
 
+    try {
+        const { startObservabilityMonitor } = require('./services/observabilityService');
+        startObservabilityMonitor(() => client);
+    } catch (obsInitErr) {
+        console.warn('[Observability] No se pudo iniciar monitor:', obsInitErr.message);
+    }
+
         const code = await client.requestPairingCode(cleanPhone);
         if (code) {
             latestPairingCode = code;
@@ -5653,6 +5660,13 @@ async function ensureClientReady() {
                 console.log('🎉 [WhatsApp Fix] Conexión completada. Emitiendo ready...');
                 client.emit('ready');
                 broadcastSseEvent('status', { status: currentWhatsappStatus });
+
+    try {
+        const { startObservabilityMonitor } = require('./services/observabilityService');
+        startObservabilityMonitor(() => client);
+    } catch (obsInitErr) {
+        console.warn('[Observability] No se pudo iniciar monitor:', obsInitErr.message);
+    }
             }
         });
     } catch (err) {
@@ -5775,6 +5789,13 @@ server.listen(port, listenHost, () => {
             if (state === 'CONNECTED' && currentWhatsappStatus !== 'CONNECTED') {
                 currentWhatsappStatus = 'CONNECTED';
                 broadcastSseEvent('status', { status: currentWhatsappStatus });
+
+    try {
+        const { startObservabilityMonitor } = require('./services/observabilityService');
+        startObservabilityMonitor(() => client);
+    } catch (obsInitErr) {
+        console.warn('[Observability] No se pudo iniciar monitor:', obsInitErr.message);
+    }
             }
 
             // Asegurar que WhatsApp Web tenga modales cerrados, LoadUtils inyectado y listeners activos
@@ -6245,6 +6266,13 @@ client.on('ready', () => {
     qrReadyHeartbeatCount = 0;
     broadcastSseEvent('status', { status: currentWhatsappStatus });
 
+    try {
+        const { startObservabilityMonitor } = require('./services/observabilityService');
+        startObservabilityMonitor(() => client);
+    } catch (obsInitErr) {
+        console.warn('[Observability] No se pudo iniciar monitor:', obsInitErr.message);
+    }
+
     const syncLiveConnectedNumber = (tag) => {
         try {
             const wid = client && client.info && client.info.wid;
@@ -6462,6 +6490,13 @@ client.on('authenticated', () => {
     // Resetear bandera para forzar re-verificación de listeners si WhatsApp Web recargó la página
     client._eventsAttached = false;
     broadcastSseEvent('status', { status: currentWhatsappStatus });
+
+    try {
+        const { startObservabilityMonitor } = require('./services/observabilityService');
+        startObservabilityMonitor(() => client);
+    } catch (obsInitErr) {
+        console.warn('[Observability] No se pudo iniciar monitor:', obsInitErr.message);
+    }
     if (activeAuthReadyCheck) {
         clearInterval(activeAuthReadyCheck);
         activeAuthReadyCheck = null;
@@ -14504,6 +14539,10 @@ client.on('message', async (message) => {
     if (!message.fromMe && !message.from.includes('@g.us')) {
         const { recordInboundFromContact } = require('./services/contactDeliveryGuardService');
         recordInboundFromContact(message.from).catch(() => {});
+        try {
+            const { recordInboundMessageActivity } = require('./services/observabilityService');
+            recordInboundMessageActivity();
+        } catch (_) {}
     }
 
     // Manejo de mensajes antiguos al iniciar el bot
