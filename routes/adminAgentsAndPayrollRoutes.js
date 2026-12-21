@@ -804,9 +804,12 @@ app.post('/api/admin/agents/schedule/save', express.json(), async (req, res) => 
 
         // Authorization check: admins and supervisors can edit any agent schedule; advisors only their own
         let isReqAdmin = false;
+        let isStrictAdmin = false;
         if (requester_email) {
             const [reqRows] = await pool.query('SELECT role FROM agents WHERE email = ?', [requester_email.trim().toLowerCase()]);
-            isReqAdmin = reqRows.length > 0 && (reqRows[0].role === 'admin' || reqRows[0].role === 'supervisor');
+            const reqRole = reqRows.length > 0 ? String(reqRows[0].role || '').toLowerCase() : '';
+            isStrictAdmin = reqRole === 'admin' || requester_email.trim().toLowerCase() === 'estebanavila182@outlook.com';
+            isReqAdmin = isStrictAdmin || reqRole === 'supervisor';
             const isSelf = requester_email.trim().toLowerCase() === email.trim().toLowerCase();
             if (!isReqAdmin && !isSelf) {
                 return res.status(403).json({ success: false, message: 'No tienes permiso para modificar el horario de otro colaborador.' });
@@ -1179,6 +1182,100 @@ app.post('/api/admin/agents/schedule/save', express.json(), async (req, res) => 
             }
         }
 
+        // Regla < 24h: si un no-admin modifica un turno existente que inicia en menos de 24h,
+        // guardar como solicitud pendiente en schedule_change_requests y notificar a Esteban (NO sobrescribir).
+        if (!isStrictAdmin && weekStartStr !== 'default' && existingSlots.length > 0 && changeMessages.length > 0 && weekStartDate) {
+            const nowMs = Date.now();
+            const twentyFourHoursMs = 24 * 60 * 60 * 1000;
+            const nearTermDays = [];
+
+            const toColShiftMs = (d, hhmm) => {
+                const offset = d === 0 ? 6 : d - 1;
+                const [y, m, day] = weekStartStr.split('-').map(Number);
+                const [hh, mm] = String(hhmm || '08:00').slice(0, 5).split(':').map(Number);
+                // Colombia UTC-5 => +5h para obtener UTC epoch
+                return Date.UTC(y, m - 1, day + offset, (hh || 0) + 5, mm || 0, 0);
+            };
+
+            for (let d = 0; d <= 6; d++) {
+                const existing = existByDay[d] || [];
+                const incoming = incomingByDay[d] || [];
+                const extStr = existing.map(s => `${s.start_time.substring(0, 5)}-${s.end_time.substring(0, 5)}`).sort().join(',');
+                const incStr = incoming.map(s => `${String(s.start_time || '').substring(0, 5)}-${String(s.end_time || '').substring(0, 5)}`).sort().join(',');
+                if (extStr === incStr) continue;
+
+                const candidateStarts = [
+                    ...existing.map(s => toColShiftMs(d, s.start_time)),
+                    ...incoming.map(s => toColShiftMs(d, s.start_time))
+                ];
+                const isNearTerm = candidateStarts.some(ms => (ms - nowMs) < twentyFourHoursMs && (ms - nowMs) > -twentyFourHoursMs);
+                if (isNearTerm) {
+                    nearTermDays.push(getDayDateLabel(d, weekStartDate));
+                }
+            }
+
+            if (nearTermDays.length > 0) {
+                await pool.query(`
+                    CREATE TABLE IF NOT EXISTS schedule_change_requests (
+                        id INT AUTO_INCREMENT PRIMARY KEY,
+                        agent_id INT NOT NULL,
+                        agent_email VARCHAR(190) NOT NULL,
+                        agent_name VARCHAR(150) NOT NULL,
+                        week_start VARCHAR(20) NOT NULL,
+                        changes_json MEDIUMTEXT NOT NULL,
+                        proposed_schedule_json MEDIUMTEXT NOT NULL,
+                        summary_text TEXT NULL,
+                        status ENUM('pending','approved','rejected') NOT NULL DEFAULT 'pending',
+                        reviewed_by VARCHAR(150) NULL,
+                        review_notes TEXT NULL,
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        reviewed_at DATETIME NULL,
+                        INDEX idx_status (status),
+                        INDEX idx_agent_week (agent_id, week_start)
+                    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+                `);
+
+                const summaryText = changeMessages.join('\n');
+                const [reqIns] = await pool.query(
+                    `INSERT INTO schedule_change_requests (agent_id, agent_email, agent_name, week_start, changes_json, proposed_schedule_json, summary_text, status)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, 'pending')`,
+                    [agentId, email.trim().toLowerCase(), targetAgentName, weekStartStr, JSON.stringify(changeMessages), JSON.stringify(schedule), summaryText]
+                );
+
+                await pool.query(
+                    `INSERT INTO agent_notifications (agent_email, type, title, message, metadata, is_read)
+                     VALUES (?, 'schedule_change_request', ?, ?, ?, 0)`,
+                    [
+                        'estebanavila182@outlook.com',
+                        `⏰ Solicitud de cambio de horario (<24h) — ${targetAgentName}`,
+                        `${requesterName} solicitó modificar turno(s) con menos de 24h (${nearTermDays.join(', ')}):\n${summaryText}`,
+                        JSON.stringify({ request_id: reqIns.insertId, agent_id: agentId, week_start: weekStartStr })
+                    ]
+                ).catch(() => {});
+
+                if (ctx.getClient && ctx.getClient() && ctx.getClient().info) {
+                    try {
+                        const msgText =
+                            `⏰ *SOLICITUD DE CAMBIO DE HORARIO (<24h)* (#${reqIns.insertId})\n` +
+                            `👤 *Colaborador:* ${targetAgentName} (solicitado por ${requesterName})\n` +
+                            `📅 *Semana:* ${weekStartStr} (${nearTermDays.join(', ')})\n\n` +
+                            changeMessages.map(m => `• ${m}`).join('\n') +
+                            `\n\n✅ Aprueba o rechaza desde el panel web (sección Turnos y Horarios).`;
+                        await ctx.getClient().sendMessage(GROUP_ID, msgText);
+                    } catch (waErr) {
+                        console.warn('[Schedule Approval] Error enviando alerta WA:', waErr.message);
+                    }
+                }
+
+                return res.json({
+                    success: true,
+                    requiresApproval: true,
+                    requestId: reqIns.insertId,
+                    message: 'Tu cambio afecta un turno que inicia en menos de 24 horas. Se envió una solicitud de aprobación a Esteban antes de aplicar el cambio.'
+                });
+            }
+        }
+
         // 2. Ejecutar la transacción de base de datos
         const connection = await pool.getConnection();
         try {
@@ -1231,6 +1328,170 @@ app.post('/api/admin/agents/schedule/save', express.json(), async (req, res) => 
         }
     } catch (e) {
         console.error('❌ Error en /api/admin/agents/schedule/save:', e);
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+// GET Schedule Gate Status (bloquea acceso a no-admin si falta horario de la semana vigente o próxima semana el domingo >= 18:00 COT)
+app.get('/api/admin/schedules/gate-status', async (req, res) => {
+    try {
+        const email = String(req.query.email || '').trim().toLowerCase();
+        if (!email) return res.json({ success: true, requiresBlock: false });
+
+        const { pool } = require('../database');
+        const [agentRows] = await pool.query('SELECT id, role, fullname FROM agents WHERE email = ? LIMIT 1', [email]);
+        if (!agentRows || agentRows.length === 0) {
+            return res.json({ success: true, requiresBlock: false });
+        }
+        const agent = agentRows[0];
+        if (String(agent.role || '').toLowerCase() === 'admin' || email === 'estebanavila182@outlook.com') {
+            return res.json({ success: true, requiresBlock: false, isAdmin: true });
+        }
+
+        // Fecha/hora actual en Colombia (UTC-5)
+        const colNow = new Date(Date.now() - 5 * 60 * 60 * 1000);
+        const day = colNow.getUTCDay(); // 0=Dom..6=Sab
+        const hour = colNow.getUTCHours();
+
+        const getMondayIso = (utcDate) => {
+            const d = new Date(utcDate.getTime());
+            const dow = d.getUTCDay();
+            const diffToMon = dow === 0 ? -6 : 1 - dow;
+            d.setUTCDate(d.getUTCDate() + diffToMon);
+            return d.toISOString().slice(0, 10);
+        };
+
+        let targetWeekStart = getMondayIso(colNow);
+        let reason = 'current_week_missing';
+
+        // Si es domingo desde las 18:00 COT, exigir el horario de la semana que inicia mañana (lunes)
+        if (day === 0 && hour >= 18) {
+            const nextMonday = new Date(colNow.getTime());
+            nextMonday.setUTCDate(nextMonday.getUTCDate() + 1);
+            targetWeekStart = nextMonday.toISOString().slice(0, 10);
+            reason = 'next_week_missing_sunday';
+        }
+
+        const [[cnt]] = await pool.query(
+            'SELECT COUNT(*) AS c FROM agent_schedules WHERE agent_id = ? AND week_start = ?',
+            [agent.id, targetWeekStart]
+        );
+        const hasSchedule = Number(cnt?.c || 0) > 0;
+
+        return res.json({
+            success: true,
+            requiresBlock: !hasSchedule,
+            targetWeekStart,
+            hasSchedule,
+            reason: hasSchedule ? null : reason
+        });
+    } catch (e) {
+        console.error('Error en /api/admin/schedules/gate-status:', e.message);
+        res.json({ success: true, requiresBlock: false });
+    }
+});
+
+// GET Pending/Recent Schedule Change Requests (< 24h)
+app.get('/api/admin/schedules/change-requests', async (req, res) => {
+    try {
+        const { pool } = require('../database');
+        await pool.query(`
+            CREATE TABLE IF NOT EXISTS schedule_change_requests (
+                id INT AUTO_INCREMENT PRIMARY KEY,
+                agent_id INT NOT NULL,
+                agent_email VARCHAR(190) NOT NULL,
+                agent_name VARCHAR(150) NOT NULL,
+                week_start VARCHAR(20) NOT NULL,
+                changes_json MEDIUMTEXT NOT NULL,
+                proposed_schedule_json MEDIUMTEXT NOT NULL,
+                summary_text TEXT NULL,
+                status ENUM('pending','approved','rejected') NOT NULL DEFAULT 'pending',
+                reviewed_by VARCHAR(150) NULL,
+                review_notes TEXT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                reviewed_at DATETIME NULL,
+                INDEX idx_status (status),
+                INDEX idx_agent_week (agent_id, week_start)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+        `);
+        const statusFilter = req.query.status ? String(req.query.status).trim() : null;
+        const [rows] = statusFilter
+            ? await pool.query('SELECT * FROM schedule_change_requests WHERE status = ? ORDER BY id DESC LIMIT 30', [statusFilter])
+            : await pool.query('SELECT * FROM schedule_change_requests ORDER BY FIELD(status, \'pending\', \'approved\', \'rejected\'), id DESC LIMIT 30');
+        res.json({ success: true, requests: rows });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+// POST Approve/Reject Schedule Change Request (< 24h)
+app.post('/api/admin/schedules/change-requests/decide', express.json(), async (req, res) => {
+    try {
+        const { isAdminAuthorized } = require('../middleware/requireAdminAuth');
+        if (!isAdminAuthorized(req)) {
+            return res.status(401).json({ success: false, message: 'Unauthorized' });
+        }
+        const { id, action, notes } = req.body || {};
+        if (!id || !['approve', 'reject'].includes(action)) {
+            return res.status(400).json({ success: false, message: 'id y action (approve|reject) requeridos' });
+        }
+        const { pool } = require('../database');
+        const [[reqRow]] = await pool.query('SELECT * FROM schedule_change_requests WHERE id = ? LIMIT 1', [id]);
+        if (!reqRow) return res.status(404).json({ success: false, message: 'Solicitud no encontrada' });
+        if (reqRow.status !== 'pending') {
+            return res.status(400).json({ success: false, message: `La solicitud ya está ${reqRow.status}` });
+        }
+
+        const newStatus = action === 'approve' ? 'approved' : 'rejected';
+        const reviewer = req.adminUser?.email || 'Esteban';
+
+        if (action === 'approve') {
+            const proposedSchedule = JSON.parse(reqRow.proposed_schedule_json || '[]');
+            const conn = await pool.getConnection();
+            try {
+                await conn.beginTransaction();
+                await conn.query('DELETE FROM agent_schedules WHERE agent_id = ? AND week_start = ?', [reqRow.agent_id, reqRow.week_start]);
+                for (const slot of proposedSchedule) {
+                    const dow = parseInt(slot.day_of_week);
+                    if (isNaN(dow) || dow < 0 || dow > 6 || !slot.start_time || !slot.end_time) continue;
+                    await conn.query(
+                        'INSERT INTO agent_schedules (agent_id, week_start, day_of_week, start_time, end_time, break_type, break_start) VALUES (?, ?, ?, ?, ?, ?, ?)',
+                        [reqRow.agent_id, reqRow.week_start, dow, slot.start_time, slot.end_time, slot.break_type || 'none', slot.break_start || null]
+                    );
+                }
+                await conn.query(
+                    'UPDATE schedule_change_requests SET status = ?, reviewed_by = ?, review_notes = ?, reviewed_at = NOW() WHERE id = ?',
+                    [newStatus, reviewer, notes || null, id]
+                );
+                await conn.commit();
+            } catch (txErr) {
+                await conn.rollback();
+                throw txErr;
+            } finally {
+                conn.release();
+            }
+        } else {
+            await pool.query(
+                'UPDATE schedule_change_requests SET status = ?, reviewed_by = ?, review_notes = ?, reviewed_at = NOW() WHERE id = ?',
+                [newStatus, reviewer, notes || null, id]
+            );
+        }
+
+        // Notificar al asesor en el panel
+        await pool.query(
+            `INSERT INTO agent_notifications (agent_email, type, title, message, metadata, is_read)
+             VALUES (?, 'schedule_change_decision', ?, ?, ?, 0)`,
+            [
+                reqRow.agent_email,
+                action === 'approve' ? `✅ Cambio de horario aprobado (#${id})` : `❌ Cambio de horario rechazado (#${id})`,
+                `Esteban ${action === 'approve' ? 'aprobó' : 'rechazó'} tu solicitud para la semana ${reqRow.week_start}.${notes ? ' Nota: ' + notes : ''}`,
+                JSON.stringify({ request_id: id, status: newStatus })
+            ]
+        ).catch(() => {});
+
+        res.json({ success: true, status: newStatus });
+    } catch (e) {
+        console.error('Error en /api/admin/schedules/change-requests/decide:', e.message);
         res.status(500).json({ success: false, error: e.message });
     }
 });
