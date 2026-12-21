@@ -331,3 +331,10 @@ CREATE TABLE IF NOT EXISTS streaming_costs (
 3. **Auth Fase 3:** desactivar `admin123` (`DISABLE_LEGACY_ADMIN_PASSWORD=1`) cuando `legacy-stats` marque `0`.
 4. **Matriz Activa Fase 4:** promover `excel_active_matrix` a fuente primaria tras verificación de paridad.
 5. **Baileys 310:** `POST /send-group` en `@whiskeysockets/baileys@6.7.16` requiere aprobación para actualizar librería.
+
+### 27. Reconciliación Git VPS ↔ GitHub (`0/0`), Fix `--autostash` en `cliAgentService.js` y `#ERR-117036`
+- **Causa raíz de regresiones repetidas:** `cliAgentService.js` ejecutaba `npm run build` en `/root/sheeritpage` antes de `commitAndPushRepo`, ensuciando `dist/` trackeado y haciendo abortar `git pull --rebase origin main` (sin `--autostash`). Eso dejó **7 commits** en `/root/whatbot` (`backup-vps-20261220` = `274febc`) y **8 commits** en `/root/sheeritpage` (`backup-vps-20261220` = `ecb944a`) sin subir a GitHub, pisándose al desplegar desde Mac.
+- **Reconciliación `whatbot` (`0/0`, `fc1fdc5`):** cherry-pick limpio de los 7 fixes de `Errors bot` (`06b91b6`, `f110d20`, `b204ae7`, `5f3afae`, `0b79529`, `68b9532`, `95bca03`) preservando los 7 archivos JSON `skip-worktree` de runtime.
+- **Prevención (`cliAgentService.js`):** sincronización previa con `git pull --rebase --autostash origin main`, limpieza de `dist/` trackeado tras copiar a Nginx y `--autostash` en el fallback de rebase al hacer push.
+- **`#ERR-117036` (`services/auditLogService.js`):** normalización de espacios, guiones, `+` y paréntesis en `queryActivityLogs` (más coincidencia por últimos 10 dígitos). Marcado como `APROBADO` en `pending_error_solutions.json`.
+- **Reconciliación `sheeritpage` (`0/0`, `eca6253`):** rescate de los commits faltantes del VPS (`03dbcd5`, `b9c8ba1`, `8f45640`, `888058b`, `f1f0b9b`, `eca6253`; `ecb944a` ya cubierto por `c26cb0d` y `b8c5892` fusionado en `03dbcd5`), manteniendo `0` ocurrencias de `admin123` en `ClientsView.tsx` y `AddSaleForm.tsx`.
