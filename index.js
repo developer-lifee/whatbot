@@ -6973,7 +6973,7 @@ client.on('message_create', async (msg) => {
             const cleanTargetJid = targetId.split('@')[0].split(':')[0].replace(/\D/g, '') + '@c.us';
             const existingSt = userStates.get(targetId) || userStates.get(cleanTargetJid) || (msg.to ? userStates.get(msg.to) : null) || {};
             const isQuestionForClient = isAdvisorAwaitingReplyQuestion(msg.body);
-            const isAdvisorFarewell = !isQuestionForClient && /\b(con mucho gusto|con gusto|feliz d[ií]a|feliz tarde|feliz noche|que tengas buen d[ií]a|un placer ayudarte)\b/i.test(body);
+            const isAdvisorFarewell = !isQuestionForClient && /\b(con mucho gusto|con gusto|feliz d[ií]a|feliz tarde|feliz noche|que tengas buen d[ií]a|un placer ayudarte|muchas gracias a ti por preferirnos|esperamos poder servirte nuevamente)\b/i.test(body);
 
             let pendingAdvisorQuestion = existingSt.pendingAdvisorQuestion && !existingSt.pendingAdvisorQuestion.notified && (Date.now() - (existingSt.pendingAdvisorQuestion.askedAt || 0) < 24 * 60 * 60 * 1000)
                 ? existingSt.pendingAdvisorQuestion
@@ -6988,6 +6988,28 @@ client.on('message_create', async (msg) => {
                 console.log(`[Advisor Follow-Up] 📌 Pregunta de asesor registrada para ${targetId}: "${pendingAdvisorQuestion.text.slice(0, 80)}"`);
             } else if (isAdvisorFarewell) {
                 pendingAdvisorQuestion = null;
+            }
+
+            const isRecentlyResolved = (typeof existingSt === 'string' && existingSt === 'resolved') ||
+                (existingSt && typeof existingSt === 'object' && (
+                    existingSt.state === 'resolved' ||
+                    (existingSt.resolvedAt && (Date.now() - existingSt.resolvedAt < 4 * 3600 * 1000))
+                ));
+
+            if (isRecentlyResolved) {
+                console.log(`[BOT MUTE] Mensaje saliente de asesor para chat resuelto recientemente (${targetId}). Manteniendo estado 'resolved'.`);
+                if (existingSt && typeof existingSt === 'object') {
+                    const resolvedObj = {
+                        ...existingSt,
+                        state: 'resolved',
+                        lastHumanInteraction: Date.now(),
+                        pendingAdvisorQuestion: null
+                    };
+                    userStates.set(targetId, resolvedObj);
+                    userStates.set(cleanTargetJid, resolvedObj);
+                    if (msg.to) userStates.set(msg.to, resolvedObj);
+                }
+                return;
             }
 
             const muteObj = {
