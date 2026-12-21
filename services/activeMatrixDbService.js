@@ -171,9 +171,73 @@ async function getParityReport(excelRows = []) {
   };
 }
 
+/**
+ * Fase 2 (Escritura dual): upsert rápido de una sola fila modificada en excel_active_matrix.
+ */
+async function upsertRowToActiveMatrix(row) {
+  const rn = Number(row?.rowNumber || row?._rowNumber);
+  if (!Number.isFinite(rn) || rn <= 0) return { upserted: false };
+  await ensureActiveMatrixTable();
+  const wa = row.whatsapp != null ? String(row.whatsapp).trim() : '';
+  const num = row.numero != null ? String(row.numero).trim() : '';
+  const phoneNorm = normalizeDigits(wa || num) || null;
+  const freeFlag = isRowFree(row) ? 1 : 0;
+
+  await pool.query(
+    `INSERT INTO excel_active_matrix (
+       excel_row_num, streaming, nombre, apellido, whatsapp, numero, phone_normalized,
+       correo, contrasena, vencimiento, metodo_de_pago, customer_mail, operador,
+       pin_perfil, deben, columna4, observaciones, is_free, raw_json
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON DUPLICATE KEY UPDATE
+       streaming = VALUES(streaming),
+       nombre = VALUES(nombre),
+       apellido = VALUES(apellido),
+       whatsapp = VALUES(whatsapp),
+       numero = VALUES(numero),
+       phone_normalized = VALUES(phone_normalized),
+       correo = VALUES(correo),
+       contrasena = VALUES(contrasena),
+       vencimiento = VALUES(vencimiento),
+       metodo_de_pago = VALUES(metodo_de_pago),
+       customer_mail = VALUES(customer_mail),
+       operador = VALUES(operador),
+       pin_perfil = VALUES(pin_perfil),
+       deben = VALUES(deben),
+       columna4 = VALUES(columna4),
+       observaciones = VALUES(observaciones),
+       is_free = VALUES(is_free),
+       raw_json = VALUES(raw_json),
+       synced_at = NOW()`,
+    [
+      rn,
+      row.Streaming != null ? String(row.Streaming).trim().slice(0, 120) : null,
+      row.Nombre != null ? String(row.Nombre).trim().slice(0, 160) : null,
+      row.apellido != null ? String(row.apellido).trim().slice(0, 160) : null,
+      wa.slice(0, 100) || null,
+      num.slice(0, 100) || null,
+      phoneNorm ? phoneNorm.slice(0, 40) : null,
+      row.correo != null ? String(row.correo).trim().slice(0, 255) : null,
+      row['contraseña'] != null ? String(row['contraseña']).slice(0, 255) : null,
+      normalizeDateField(row.vencimiento),
+      row['Metodo de pago'] != null ? String(row['Metodo de pago']).trim().slice(0, 255) : null,
+      row['customer mail'] != null ? String(row['customer mail']).trim().slice(0, 255) : null,
+      (row['operador '] ?? row.operador) != null ? String(row['operador '] ?? row.operador).trim().slice(0, 100) : null,
+      row['Pin perfil'] != null ? String(row['Pin perfil']).trim().slice(0, 100) : null,
+      normalizeDateField(row.deben),
+      normalizeDateField(row.Columna4),
+      row.observaciones != null ? String(row.observaciones) : null,
+      freeFlag,
+      JSON.stringify(row)
+    ]
+  );
+  return { upserted: true, excelRowNum: rn };
+}
+
 module.exports = {
   ensureActiveMatrixTable,
   syncRowsToActiveMatrix,
+  upsertRowToActiveMatrix,
   getParityReport,
   isRowFree
 };

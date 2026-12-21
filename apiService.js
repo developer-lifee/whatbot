@@ -1237,6 +1237,13 @@ async function flushExcelCacheFile() {
 
     if (Array.isArray(listToWrite)) {
       await fs.promises.writeFile(localCachePath, JSON.stringify(listToWrite), 'utf8');
+      // Fase 2: espejo asíncrono no bloqueante hacia MariaDB (excel_active_matrix)
+      try {
+        const { syncRowsToActiveMatrix } = require('./services/activeMatrixDbService');
+        syncRowsToActiveMatrix(listToWrite).catch(err => {
+          console.warn('[ActiveMatrix Mirror] Error en sync completo:', err.message);
+        });
+      } catch (_) {}
     }
   } catch (cacheErr) {
     console.error(`[API Service] Error actualizando excel_cache.json local (async):`, cacheErr.message);
@@ -1377,6 +1384,16 @@ async function updateExcelData(rowNumber, updates, options = {}) {
     if (Array.isArray(rawDataCache)) {
       cachedRowSnapshot = rawDataCache.find(r => r && (r.rowNumber === rowNumber || r._rowNumber === rowNumber))
         || (rowNumber >= 2 && (rowNumber - 2) < rawDataCache.length ? rawDataCache[rowNumber - 2] : null);
+    }
+
+    // Fase 2: escritura dual no bloqueante por fila hacia MariaDB (excel_active_matrix)
+    if (cachedRowSnapshot) {
+      try {
+        const { upsertRowToActiveMatrix } = require('./services/activeMatrixDbService');
+        upsertRowToActiveMatrix({ ...cachedRowSnapshot, rowNumber, _rowNumber: rowNumber }).catch(err => {
+          console.warn(`[ActiveMatrix Mirror] Error en upsert fila #${rowNumber}:`, err.message);
+        });
+      } catch (_) {}
     }
 
     if (isWriteSuccess) {
