@@ -5192,6 +5192,12 @@ app.post('/api/whatsapp/request-pairing-code', express.json(), async (req, res) 
     } catch (obsInitErr) {
         console.warn('[Observability] No se pudo iniciar monitor:', obsInitErr.message);
     }
+    try {
+        const { startReceiptCollectorCron } = require('./services/gmailReceiptCollectorService');
+        startReceiptCollectorCron();
+    } catch (rcInitErr) {
+        console.warn('[ReceiptCollector] No se pudo iniciar cron:', rcInitErr.message);
+    }
 
         const code = await client.requestPairingCode(cleanPhone);
         if (code) {
@@ -5667,6 +5673,12 @@ async function ensureClientReady() {
     } catch (obsInitErr) {
         console.warn('[Observability] No se pudo iniciar monitor:', obsInitErr.message);
     }
+    try {
+        const { startReceiptCollectorCron } = require('./services/gmailReceiptCollectorService');
+        startReceiptCollectorCron();
+    } catch (rcInitErr) {
+        console.warn('[ReceiptCollector] No se pudo iniciar cron:', rcInitErr.message);
+    }
             }
         });
     } catch (err) {
@@ -5795,6 +5807,12 @@ server.listen(port, listenHost, () => {
         startObservabilityMonitor(() => client);
     } catch (obsInitErr) {
         console.warn('[Observability] No se pudo iniciar monitor:', obsInitErr.message);
+    }
+    try {
+        const { startReceiptCollectorCron } = require('./services/gmailReceiptCollectorService');
+        startReceiptCollectorCron();
+    } catch (rcInitErr) {
+        console.warn('[ReceiptCollector] No se pudo iniciar cron:', rcInitErr.message);
     }
             }
 
@@ -6272,6 +6290,12 @@ client.on('ready', () => {
     } catch (obsInitErr) {
         console.warn('[Observability] No se pudo iniciar monitor:', obsInitErr.message);
     }
+    try {
+        const { startReceiptCollectorCron } = require('./services/gmailReceiptCollectorService');
+        startReceiptCollectorCron();
+    } catch (rcInitErr) {
+        console.warn('[ReceiptCollector] No se pudo iniciar cron:', rcInitErr.message);
+    }
 
     const syncLiveConnectedNumber = (tag) => {
         try {
@@ -6496,6 +6520,12 @@ client.on('authenticated', () => {
         startObservabilityMonitor(() => client);
     } catch (obsInitErr) {
         console.warn('[Observability] No se pudo iniciar monitor:', obsInitErr.message);
+    }
+    try {
+        const { startReceiptCollectorCron } = require('./services/gmailReceiptCollectorService');
+        startReceiptCollectorCron();
+    } catch (rcInitErr) {
+        console.warn('[ReceiptCollector] No se pudo iniciar cron:', rcInitErr.message);
     }
     if (activeAuthReadyCheck) {
         clearInterval(activeAuthReadyCheck);

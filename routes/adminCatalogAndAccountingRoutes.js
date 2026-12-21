@@ -1648,6 +1648,48 @@ const { isAdminAuthorized, getLegacyAuthStats } = require('../middleware/require
     }
 });
 
+// Collector automático de recibos Gmail (separa negocio vs personal_expenses)
+app.get('/api/admin/receipts/collector-status', async (req, res) => {
+    try {
+        if (!isEstebanAuthorized(req)) {
+            return res.status(401).json({ success: false, message: 'Unauthorized' });
+        }
+        const { getCollectorStatus } = require('../services/gmailReceiptCollectorService');
+        const status = await getCollectorStatus();
+        res.json(status);
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.post('/api/admin/receipts/collect', express.json(), async (req, res) => {
+    try {
+        if (!isEstebanAuthorized(req)) {
+            return res.status(401).json({ success: false, message: 'Unauthorized' });
+        }
+        const { collectReceiptsFromGmail } = require('../services/gmailReceiptCollectorService');
+        const { daysBack, maxPerAccount, dryRun, accounts } = req.body || {};
+        const result = await collectReceiptsFromGmail({ daysBack, maxPerAccount, dryRun, accounts });
+        res.json(result);
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.post('/api/admin/receipts/reclassify', express.json(), async (req, res) => {
+    try {
+        if (!isEstebanAuthorized(req)) {
+            return res.status(401).json({ success: false, message: 'Unauthorized' });
+        }
+        const { reclassifyReceipt } = require('../services/gmailReceiptCollectorService');
+        const { id, scope, amount, category } = req.body || {};
+        const result = await reclassifyReceipt(id, scope, amount, category);
+        res.json(result);
+    } catch (e) {
+        res.status(400).json({ success: false, error: e.message });
+    }
+});
+
 
 // Endpoint to write human support schedule configuration
 app.post('/api/admin/support-schedule/save', (req, res) => {
