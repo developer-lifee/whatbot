@@ -256,3 +256,7 @@ CREATE TABLE IF NOT EXISTS streaming_costs (
 | `@bot renovar-onedrive` | Grupos Admin | Genera código Device Code de Microsoft para re-autorizar OneDrive en 1 clic |
 | `@restart` / `!restart` | Grupos Admin | Reinicia de forma segura el proceso PM2 `whatbot` |
 | `@aceptar` | Errors Bot (`120363427163636523@g.us`) | Aprueba y ejecuta directamente el commit en Git formulado por el CLI |
+
+## Regla Contable Clave — Pool de Créditos Claude Workspace (`\$300 USD`)
+- Los **`\$300 USD` mensuales** de cuota API usados por **Claude Workspace** (`Claude Pro 60K` con `\$120.000 COP` / `~\$34.54 USD` en créditos reales por cliente) **NO representan un gasto adicional aislado**, sino que provienen de las suscripciones ya pagadas y amortizadas en el ecosistema de streaming: **`Claude Ultra` (`\$200 USD`) + `Claude Max` (`\$100 USD`)**.
+- Por lo tanto, al evaluar rentabilidad o alertas de sobreventa en Claude Workspace, **NO** debe contarse cada dólar consumido como pérdida directa contra los `\$60.000 COP` cobrados al cliente, salvo que el consumo agregado supere los `\$300 USD` del pool mensual ya incluido.
