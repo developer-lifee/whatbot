@@ -77,9 +77,23 @@ const CLAUDE_MODELS = [
 
 const MODEL_MAP = new Map(CLAUDE_MODELS.map((m) => [m.id, m]));
 const DEFAULT_CLAUDE_MODEL = 'claude-sonnet-5-5';
-const USD_TO_COP = 4200;
-const DEFAULT_MONTHLY_BUDGET_USD = 28.58; // Promoción vigente: $60.000 COP recibe $120.000 COP en créditos reales (~$28.58 USD)
-const DEFAULT_MONTHLY_CREDIT_COP = Math.round(DEFAULT_MONTHLY_BUDGET_USD * USD_TO_COP);
+let USD_TO_COP = 3475; // Tasa efectiva en vivo (refrescada desde accountingService.getUsdToCopRate)
+const DEFAULT_MONTHLY_CREDIT_COP = 120000; // Promoción vigente: $60.000 COP recibe $120.000 COP en créditos reales
+let DEFAULT_MONTHLY_BUDGET_USD = Number((DEFAULT_MONTHLY_CREDIT_COP / USD_TO_COP).toFixed(2)); // ~$34.53 USD a $3.475
+
+async function refreshLiveUsdToCopRate() {
+  try {
+    const { getUsdToCopRate } = require('../accountingService');
+    const fx = await getUsdToCopRate();
+    const rate = fx && Number(fx.effective_rate) > 2000 ? Number(fx.effective_rate) : null;
+    if (rate) {
+      USD_TO_COP = Math.round(rate);
+      DEFAULT_MONTHLY_BUDGET_USD = Number((DEFAULT_MONTHLY_CREDIT_COP / USD_TO_COP).toFixed(2));
+    }
+  } catch (_) {}
+}
+refreshLiveUsdToCopRate().catch(() => {});
+setInterval(() => { refreshLiveUsdToCopRate().catch(() => {}); }, 6 * 60 * 60 * 1000);
 const DEFAULT_WINDOW_5H_USD = 3.0;
 const DEFAULT_WINDOW_7D_USD = 7.5;
 const CLAUDE_SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 días
