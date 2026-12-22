@@ -50,6 +50,7 @@ async function runRpaRecipe(recipe, variables = {}, jobId = null) {
     const puppeteer = require('puppeteer');
     const browser = await puppeteer.launch({
         headless: true,
+        protocolTimeout: 60000,
         args: [
             '--no-sandbox',
             '--disable-setuid-sandbox',
@@ -369,15 +370,47 @@ async function runRpaRecipe(recipe, variables = {}, jobId = null) {
                 }
                 case 'click': {
                     lastWaitSelectorFailed = false;
-                    await waitForSmartSelector(step.selector, getTimeout(15000));
-                    if (parseTextSelectorParts(step.selector)) {
-                        const elHandle = await findSmartElementHandle(step.selector);
-                        if (!elHandle) throw new Error(`Selector no encontrado: ${step.selector}`);
-                        await elHandle.click();
+                    const clickTimeout = getTimeout(15000);
+                    await waitForSmartSelector(step.selector, clickTimeout);
+                    const parsedParts = parseTextSelectorParts(step.selector);
+                    if (parsedParts) {
+                        const clicked = await Promise.race([
+                            page.evaluate((parts) => {
+                                const matches = [];
+                                for (const part of parts) {
+                                    let candidates = [];
+                                    try {
+                                        candidates = Array.from(document.querySelectorAll(part.baseSelector));
+                                    } catch (e) {
+                                        continue;
+                                    }
+                                    for (const el of candidates) {
+                                        const rect = el.getBoundingClientRect();
+                                        if (rect.width === 0 && rect.height === 0) continue;
+                                        if (part.text === null) {
+                                            matches.push(el);
+                                            continue;
+                                        }
+                                        const txt = (el.innerText || el.textContent || '').trim();
+                                        if (txt.includes(part.text)) {
+                                            matches.push(el);
+                                        }
+                                    }
+                                }
+                                if (matches.length === 0) return false;
+                                const innermost = matches.find(el => !matches.some(other => other !== el && el.contains(other)));
+                                const target = innermost || matches[0];
+                                target.scrollIntoView({ behavior: 'instant', block: 'center' });
+                                target.click();
+                                return true;
+                            }, parsedParts),
+                            new Promise((_, reject) => setTimeout(() => reject(new Error(`Timeout al hacer click en ${step.selector}`)), clickTimeout))
+                        ]);
+                        if (!clicked) throw new Error(`Selector no encontrado: ${step.selector}`);
                     } else {
                         await page.click(step.selector);
                     }
-                    await new Promise(r => setTimeout(r, 2000)); // Pacing delay
+                    await new Promise(r => setTimeout(r, 2500)); // Pacing delay
                     break;
                 }
                 case 'wait_navigation':
@@ -550,9 +583,17 @@ async function runRpaRecipe(recipe, variables = {}, jobId = null) {
         const failedSelector = currentStepMeta?.selector || '';
         const failedDescription = currentStepMeta?.description || '';
         let failureScreenshot = null;
+        let failureScreenshotError = null;
         let failureSnapshot = { url: '', viewport: { width: 1280, height: 800 }, elements: [] };
         try {
-            const screenshotBase64 = await page.screenshot({ encoding: 'base64', type: 'jpeg', quality: 60 });
+            failureSnapshot.url = page.url() || '';
+        } catch (_) {}
+
+        try {
+            const screenshotBase64 = await Promise.race([
+                page.screenshot({ encoding: 'base64', type: 'jpeg', quality: 60 }),
+                new Promise((_, reject) => setTimeout(() => reject(new Error('Timeout tomando captura del fallo (8s)')), 8000))
+            ]);
             failureSnapshot = await captureInteractiveElements();
             failureScreenshot = `data:image/jpeg;base64,${screenshotBase64}`;
 
@@ -568,23 +609,25 @@ async function runRpaRecipe(recipe, variables = {}, jobId = null) {
                 img: failureScreenshot
             };
             screenshots.push(item);
-
-            if (jobId) {
-                const job = rpaJobs.get(jobId);
-                if (job) {
-                    job.screenshots = [...screenshots];
-                    job.failureScreenshot = failureScreenshot;
-                    job.failedStep = failedStep;
-                    job.failedAction = failedAction;
-                    job.failedSelector = failedSelector;
-                    job.failedDescription = failedDescription;
-                    job.currentUrl = failureSnapshot.url;
-                    job.viewport = failureSnapshot.viewport;
-                    job.elements = failureSnapshot.elements;
-                }
-            }
         } catch (screenshotErr) {
+            failureScreenshotError = screenshotErr.message;
             console.warn('[RPA Runner] Error al tomar captura de pantalla del fallo:', screenshotErr.message);
+        }
+
+        if (jobId) {
+            const job = rpaJobs.get(jobId);
+            if (job) {
+                job.screenshots = [...screenshots];
+                job.failureScreenshot = failureScreenshot;
+                job.failureScreenshotError = failureScreenshotError;
+                job.failedStep = failedStep;
+                job.failedAction = failedAction;
+                job.failedSelector = failedSelector;
+                job.failedDescription = failedDescription;
+                job.currentUrl = failureSnapshot.url;
+                job.viewport = failureSnapshot.viewport;
+                job.elements = failureSnapshot.elements;
+            }
         }
 
         return {
@@ -592,6 +635,7 @@ async function runRpaRecipe(recipe, variables = {}, jobId = null) {
             error: err.message,
             screenshots,
             failureScreenshot,
+            failureScreenshotError,
             failedStep,
             failedAction,
             failedSelector,
