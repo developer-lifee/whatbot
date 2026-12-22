@@ -338,3 +338,30 @@ CREATE TABLE IF NOT EXISTS streaming_costs (
 - **Prevención (`cliAgentService.js`):** sincronización previa con `git pull --rebase --autostash origin main`, limpieza de `dist/` trackeado tras copiar a Nginx y `--autostash` en el fallback de rebase al hacer push.
 - **`#ERR-117036` (`services/auditLogService.js`):** normalización de espacios, guiones, `+` y paréntesis en `queryActivityLogs` (más coincidencia por últimos 10 dígitos). Marcado como `APROBADO` en `pending_error_solutions.json`.
 - **Reconciliación `sheeritpage` (`0/0`, `eca6253`):** rescate de los commits faltantes del VPS (`03dbcd5`, `b9c8ba1`, `8f45640`, `888058b`, `f1f0b9b`, `eca6253`; `ecb944a` ya cubierto por `c26cb0d` y `b8c5892` fusionado en `03dbcd5`), manteniendo `0` ocurrencias de `admin123` en `ClientsView.tsx` y `AddSaleForm.tsx`.
+
+### 28. Fallback Local a `agy` CLI para Análisis de PDFs (`cdd1a50`)
+- **`aiService.js`:** se agregó `agyPdfInFlight` y `analyzePdfWithAgyCli(pdfBuffer, prompt, systemInstruction, isJson)` siguiendo el patrón de `transcribeAudioWithAgyCli` (`nice -n 10`, timeout `120s`, limpieza garantizada en `uploads/tmp_pdf/`, strip de bloques markdown JSON). `parseScribePdfToRecipe` ahora cae automáticamente a `agy` CLI cuando Gemini responde `429`/`503` y DeepSeek Vision rechaza `application/pdf`.
+
+### 29. Mapas de Calor Accionables: Cobertura Real 1:1 y Ranking / Rage Clicks (`ce67751`, `3b4b6c5`)
+- **Backend (`services/analyticsSqlService.js`):** `supportHeatmap` excluye grupos (`@g.us`) y `status@broadcast` (reportando `excludedGroupMessages`), agrupa tickets por `COALESCE(claimedAt, resolvedAt)` con duración promedio (`avgDurationMin`), superpone cobertura real de `agent_schedules` descontando almuerzos/descansos y devuelve `coveragePct` y `uncoveredPeakSlots`.
+- **Backend (`routes/adminCatalogAndAccountingRoutes.js`):** `GET /api/admin/click-heatmap` devuelve `totalClicksInPeriod` real (sin corte `LIMIT 2000`), `deviceBreakdown`, `topElements` (top 15), `rageClicks` (≥3 clics en ≤2s) y `deadClickPct`.
+- **Frontend (`DeepAnalyticsMinesSection.tsx`, `AnalyticsDashboard.tsx`):** responsive con `overflow-x-auto` para la matriz 7×24, borde punteado rojo en celdas sin cobertura, tooltips enriquecidos y panel de top elementos por página (incluye `/mis-servicios`, `/mi-bot`, `/claude`, `/software`, `/portafolio`, `/aiuda`).
+
+### 30. Separación de Clics Sin Login vs Logueados y Evento `click_buy_plan` (`4dd8c4a`, `bc39460`)
+- **Backend (`routes/adminCatalogAndAccountingRoutes.js`):** migración segura `ensurePageClicksTrackingColumns()` (`is_authenticated`, `event_type`). `POST /api/public/track-click` guarda ambos campos; `GET /api/admin/click-heatmap` soporta `?visitor=all|anonymous|logged_in` y devuelve `visitorBreakdown` + `buyPlanClicks`.
+- **Frontend (`src/App.tsx`, `AnalyticsDashboard.tsx`):** detecta sesión real vía `localStorage` (`ticket_agent_token`, `sheerit_claude_token_v1`, `sheerit_saas_bot_token`, `client_session_phone`, `sheerit_client_phone`), etiqueta CTAs de compra/plan como `click_buy_plan` y agrega selector `Todos / Sin login / Logueados` + KPI `Comprar Plan`.
+
+### 31. Migración de Claude Workspace a Sonnet 5.6 y Opus 5.6 + Anuncio Único (`4177ea7`, `f19df20`)
+- **Verificación API:** `claude-sonnet-5-6` y `claude-opus-5-6` confirmados `HTTP 200` en la API real de Anthropic.
+- **Backend (`claudeWorkspaceRoutes.js`, `claudePcBridgeRoutes.js`, `adminAssistantActions.js`):** tarifas reales (`\$2/\$10` Sonnet 5.6, `\$4/\$20` Opus 5.6), `DEFAULT_CLAUDE_MODEL='claude-sonnet-5-6'`, `LEGACY_MODEL_UPGRADES` para usuarios existentes y actualización en `system_configs.claude_workspace_default_model`.
+- **Frontend (`ClaudeWorkspacePage.tsx`):** modal responsive de bienvenida a **Claude 5.6** mostrado una sola vez por usuario (`localStorage`: `sheerit_claude_56_announced_v1:<userId>`).
+
+### 32. Reporte Semanal CRO Automático, Meta CAPI y Mejoras de Conversión (`f3c558b`, `9c95bc6`, `8b12de1`)
+- **`services/croWeeklyReportService.js`:** cron singleton todos los **lunes 8:00 AM COT** al grupo admin + endpoint `GET /api/admin/cro/weekly-report`. Primer reporte en vivo: `30.2%` cobertura, franjas descubiertas **Vie/Mar/Jue 10:00 AM** → creada **Labor `#28`** para Carol Cubillos.
+- **`services/metaCapiService.js`:** listo para enviar `InitiateCheckout` / `Purchase` / `PageView` con hash SHA-256 al configurar `META_PIXEL_ID` y `META_CAPI_ACCESS_TOKEN` en `.env`.
+- **Frontend (`Hero.tsx`, `SoftwarePricingPage.tsx`):** CTAs reforzados en `/` con `data-track-event="click_buy_plan"`, banner **Early User (-33%)**, precios normales tachados (`\$90k→\$60k`, `\$135k→\$90k`, `\$210k→\$140k`) y equivalencias USD (`≈ \$17 / \$26 / \$40 USD`, Bot Personal `≈ \$3 USD`).
+
+### 33. CRM Leads Demo, Mejoras del Simulador y Campaña de Seguimiento (`d726df4`, `ffca2bf`, `e8ba8f5`, `c06611a`)
+- **CRM (`DemoLeadsPanel.tsx`, `SaasBotsAdminTab.tsx`):** endpoints `GET /api/admin/demo-leads` y `POST /api/admin/demo-leads/update` con escritura atómica sobre `demo_leads.json`. UI responsive con búsqueda, filtros (`Todos/Negocio/Pareja/Sin contactar`), enlace directo a WhatsApp, estado CRM y notas.
+- **Simulador (`WhatsAppBotSimulatorModal.tsx`):** 6 plantillas 1-clic, analizador local de exportación de chat WhatsApp (`.txt`, 100% en navegador), prueba rápida `3 msjs sin número`, preguntas rápidas sugeridas y aviso/oferta automática **Early User (-33%)** en `remaining === 5` y `remaining === 0`.
+- **Outreach ejecutado (22/12/2026):** **9/9 leads reales** contactados (`HTTP 200`, excluidos 2 teléfonos falsos y Johann/Kromex que ya es cliente) con bot activo para cierre automático. Pendiente reiniciar `sheerit-api` únicamente si se desea cargar el aviso `remaining === 5` del commit `e8ba8f5`.
