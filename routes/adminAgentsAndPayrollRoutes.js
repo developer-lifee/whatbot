@@ -58,7 +58,7 @@ async function runRpaRecipe(recipe, variables = {}, jobId = null) {
             '--disable-gpu'
         ]
     });
-    const page = await browser.newPage();
+    let page = await browser.newPage();
     await page.setViewport({ width: 1280, height: 800 });
     const results = {};
     const screenshots = [];
@@ -372,45 +372,71 @@ async function runRpaRecipe(recipe, variables = {}, jobId = null) {
                     lastWaitSelectorFailed = false;
                     const clickTimeout = getTimeout(15000);
                     await waitForSmartSelector(step.selector, clickTimeout);
-                    const parsedParts = parseTextSelectorParts(step.selector);
-                    if (parsedParts) {
-                        const clicked = await Promise.race([
-                            page.evaluate((parts) => {
-                                const matches = [];
-                                for (const part of parts) {
-                                    let candidates = [];
-                                    try {
-                                        candidates = Array.from(document.querySelectorAll(part.baseSelector));
-                                    } catch (e) {
-                                        continue;
-                                    }
-                                    for (const el of candidates) {
-                                        const rect = el.getBoundingClientRect();
-                                        if (rect.width === 0 && rect.height === 0) continue;
-                                        if (part.text === null) {
-                                            matches.push(el);
+
+                    let newTabTarget = null;
+                    const onTargetCreated = (target) => {
+                        if (target.type() === 'page') {
+                            newTabTarget = target;
+                        }
+                    };
+                    browser.on('targetcreated', onTargetCreated);
+
+                    try {
+                        const parsedParts = parseTextSelectorParts(step.selector);
+                        if (parsedParts) {
+                            const clicked = await Promise.race([
+                                page.evaluate((parts) => {
+                                    const matches = [];
+                                    for (const part of parts) {
+                                        let candidates = [];
+                                        try {
+                                            candidates = Array.from(document.querySelectorAll(part.baseSelector));
+                                        } catch (e) {
                                             continue;
                                         }
-                                        const txt = (el.innerText || el.textContent || '').trim();
-                                        if (txt.includes(part.text)) {
-                                            matches.push(el);
+                                        for (const el of candidates) {
+                                            const rect = el.getBoundingClientRect();
+                                            if (rect.width === 0 && rect.height === 0) continue;
+                                            if (part.text === null) {
+                                                matches.push(el);
+                                                continue;
+                                            }
+                                            const txt = (el.innerText || el.textContent || '').trim();
+                                            if (txt.includes(part.text)) {
+                                                matches.push(el);
+                                            }
                                         }
                                     }
-                                }
-                                if (matches.length === 0) return false;
-                                const innermost = matches.find(el => !matches.some(other => other !== el && el.contains(other)));
-                                const target = innermost || matches[0];
-                                target.scrollIntoView({ behavior: 'instant', block: 'center' });
-                                target.click();
-                                return true;
-                            }, parsedParts),
-                            new Promise((_, reject) => setTimeout(() => reject(new Error(`Timeout al hacer click en ${step.selector}`)), clickTimeout))
-                        ]);
-                        if (!clicked) throw new Error(`Selector no encontrado: ${step.selector}`);
-                    } else {
-                        await page.click(step.selector);
+                                    if (matches.length === 0) return false;
+                                    const innermost = matches.find(el => !matches.some(other => other !== el && el.contains(other)));
+                                    const target = innermost || matches[0];
+                                    target.scrollIntoView({ behavior: 'instant', block: 'center' });
+                                    target.click();
+                                    return true;
+                                }, parsedParts),
+                                new Promise((_, reject) => setTimeout(() => reject(new Error(`Timeout al hacer click en ${step.selector}`)), clickTimeout))
+                            ]);
+                            if (!clicked) throw new Error(`Selector no encontrado: ${step.selector}`);
+                        } else {
+                            await page.click(step.selector);
+                        }
+
+                        // Wait briefly for navigation or new tab opened by target="_blank"
+                        await new Promise(r => setTimeout(r, 2500));
+
+                        if (newTabTarget) {
+                            const newPage = await newTabTarget.page().catch(() => null);
+                            if (newPage) {
+                                console.log('[RPA Runner] Se detectó una nueva pestaña tras el click; cambiando foco a ella.');
+                                page = newPage;
+                                await page.setViewport({ width: 1280, height: 800 }).catch(() => {});
+                                await page.waitForNavigation({ waitUntil: 'domcontentloaded', timeout: 10000 }).catch(() => {});
+                                await new Promise(r => setTimeout(r, 1500));
+                            }
+                        }
+                    } finally {
+                        browser.off('targetcreated', onTargetCreated);
                     }
-                    await new Promise(r => setTimeout(r, 2500)); // Pacing delay
                     break;
                 }
                 case 'wait_navigation':
