@@ -6,6 +6,7 @@ const util = require('util');
 const execFileAsync = util.promisify(execFile);
 
 let agyAudioInFlight = 0;
+let agyPdfInFlight = 0;
 
 let cachedSystemPrompt = null;
 let lastPromptFetchTime = 0;
@@ -976,6 +977,91 @@ async function transcribeAudioWithAgyCli(mediaData, options = {}) {
       if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
     } catch (_) {}
     agyAudioInFlight = Math.max(0, agyAudioInFlight - 1);
+  }
+}
+
+/**
+ * Último respaldo local para analizar archivos PDF usando Antigravity CLI (agy) con nice -n 10
+ * cuando la API de Gemini falla (429/503) y los proveedores de respaldo HTTP no soportan application/pdf.
+ * @param {Buffer} pdfBuffer
+ * @param {string} prompt
+ * @param {string} systemInstruction
+ * @param {boolean} isJson
+ * @returns {Promise<string>}
+ */
+async function analyzePdfWithAgyCli(pdfBuffer, prompt, systemInstruction, isJson = true) {
+  if (!pdfBuffer || !pdfBuffer.length) {
+    throw new Error("PDF buffer vacío para análisis con agy CLI");
+  }
+  if (agyPdfInFlight >= 1) {
+    throw new Error("Ya hay un análisis de PDF en curso con la CLI; intenta de nuevo en unos segundos.");
+  }
+
+  const agyBin = fs.existsSync('/usr/local/bin/agy')
+    ? '/usr/local/bin/agy'
+    : (fs.existsSync('/root/.local/bin/agy') ? '/root/.local/bin/agy' : null);
+  if (!agyBin) {
+    throw new Error("Binario agy CLI no encontrado en el servidor.");
+  }
+
+  const tmpDir = path.join(__dirname, 'uploads', 'tmp_pdf');
+  const tmpFile = path.join(tmpDir, `scribe_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.pdf`);
+
+  agyPdfInFlight++;
+  try {
+    fs.mkdirSync(tmpDir, { recursive: true });
+    fs.writeFileSync(tmpFile, pdfBuffer);
+
+    const jsonNote = isJson
+      ? "Devuelve ÚNICAMENTE un objeto JSON válido (sin markdown, sin bloques ```json, sin texto adicional antes ni después)."
+      : "Devuelve únicamente la respuesta solicitada sin texto innecesario.";
+
+    const cliPrompt = `${systemInstruction ? systemInstruction + "\n\n" : ""}Lee el archivo PDF ubicado en ${tmpFile} usando tu herramienta de lectura de archivos (revisa sus páginas y capturas) y cumple esta tarea:\n${prompt}\n\n${jsonNote}`;
+    const cliModels = ['Gemini Hydrogen (Low)', 'Gemini Helium (Medium)', 'Claude Sonnet 5.5 (Low)'];
+    const useNice = process.platform === 'linux' && fs.existsSync('/usr/bin/nice');
+
+    let lastErr = null;
+    for (const cliModel of cliModels) {
+      try {
+        const agyArgs = [
+          '-p', cliPrompt,
+          '--model', cliModel,
+          '--output-format', 'json',
+          '--print-timeout', '120s',
+          '--disable-slash-commands',
+          '--dangerously-skip-permissions'
+        ];
+        const execBin = useNice ? '/usr/bin/nice' : agyBin;
+        const execArgs = useNice ? ['-n', '10', agyBin, ...agyArgs] : agyArgs;
+        const { stdout } = await execFileAsync(execBin, execArgs, {
+          cwd: __dirname,
+          encoding: 'utf8',
+          timeout: 130000,
+          maxBuffer: 10 * 1024 * 1024,
+          env: { ...process.env, PATH: `/usr/local/bin:/root/.local/bin:${process.env.PATH || ''}` }
+        });
+
+        const trimmedOut = String(stdout || '').trim();
+        if (!trimmedOut) continue;
+        const parsed = JSON.parse(trimmedOut);
+        if (parsed && parsed.status === 'SUCCESS' && typeof parsed.response === 'string' && parsed.response.trim()) {
+          let cleanResp = parsed.response.trim();
+          cleanResp = cleanResp.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+          console.log(`[PDF CLI Fallback] ✅ PDF analizado exitosamente con agy (${cliModel}, nice -n 10)`);
+          return cleanResp;
+        }
+        lastErr = new Error(parsed?.error || `Respuesta inválida de agy (${cliModel})`);
+      } catch (cliErr) {
+        lastErr = cliErr;
+        console.warn(`[PDF CLI Fallback] ⚠️ Fallo con modelo ${cliModel}:`, String(cliErr.message || cliErr).split('\n')[0]);
+      }
+    }
+    throw lastErr || new Error("Todos los modelos de agy CLI fallaron al analizar el PDF.");
+  } finally {
+    try {
+      if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
+    } catch (_) {}
+    agyPdfInFlight = Math.max(0, agyPdfInFlight - 1);
   }
 }
 
@@ -2846,10 +2932,17 @@ Salida esperada usando formato JSON estricto:
 
   try {
     const jsonString = await callGemini(prompt, systemInstruction, true, mediaData);
-    return JSON.parse(jsonString);
+    const cleaned = String(jsonString || '').trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+    return JSON.parse(cleaned);
   } catch (error) {
-    console.error("Error en parseScribePdfToRecipe:", error);
-    throw error;
+    console.warn("[parseScribePdfToRecipe] API falló, intentando fallback local con agy CLI:", error.message);
+    try {
+      const cliJson = await analyzePdfWithAgyCli(pdfBuffer, prompt, systemInstruction, true);
+      return JSON.parse(cliJson);
+    } catch (cliError) {
+      console.error("Error en parseScribePdfToRecipe (Gemini + agy CLI):", cliError);
+      throw new Error(`No se pudo analizar el PDF ni por API (${error.message}) ni por CLI (${cliError.message})`);
+    }
   }
 }
 
