@@ -685,6 +685,17 @@ app.post('/api/public/track-click', async (req, res) => {
             'INSERT INTO page_clicks (page_path, x_pct, y_pct, element_selector, screen_width, screen_height, is_authenticated, event_type) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
             [cleanPath, x, y, cleanSelector, sw, sh, isAuthFlag, cleanEventType]
         );
+        if (cleanEventType === 'click_buy_plan') {
+            const { sendMetaCapiEvent } = require('../services/metaCapiService');
+            const clientIp = req.headers['x-forwarded-for'] || req.socket.remoteAddress || '';
+            sendMetaCapiEvent({
+                eventName: 'InitiateCheckout',
+                eventSourceUrl: `https://sheerit.co${cleanPath}`,
+                clientIp,
+                userAgent: req.headers['user-agent'] || '',
+                customData: { content_name: cleanSelector || cleanPath, page_path: cleanPath }
+            }).catch(() => {});
+        }
         res.json({ success: true });
     } catch (e) {
         console.error('Error tracking page click:', e.message);
@@ -1304,6 +1315,19 @@ app.get('/api/admin/click-heatmap', async (req, res) => {
     } catch (e) {
         console.error('Error fetching admin click heatmap:', e.message);
         res.status(500).json({ error: e.message });
+    }
+});
+
+app.get('/api/admin/cro/weekly-report', async (req, res) => {
+    try {
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
+        const { generateWeeklyCroReport, formatCroReportForWhatsApp } = require('../services/croWeeklyReportService');
+        const days = Number(req.query.days || 7);
+        const report = await generateWeeklyCroReport(pool, { days });
+        res.json({ success: true, report, whatsappText: formatCroReportForWhatsApp(report) });
+    } catch (e) {
+        console.error('Error generating CRO weekly report:', e.message);
+        res.status(500).json({ success: false, error: e.message });
     }
 });
 

@@ -5398,6 +5398,12 @@ app.post('/api/whatsapp/request-pairing-code', express.json(), async (req, res) 
     } catch (rcInitErr) {
         console.warn('[ReceiptCollector] No se pudo iniciar cron:', rcInitErr.message);
     }
+    try {
+        const { startWeeklyCroCron } = require('./services/croWeeklyReportService');
+        startWeeklyCroCron(pool, () => global.client || client);
+    } catch (croInitErr) {
+        console.warn('[CRO Cron] No se pudo iniciar cron:', croInitErr.message);
+    }
 
         const code = await client.requestPairingCode(cleanPhone);
         if (code) {
@@ -5879,6 +5885,12 @@ async function ensureClientReady() {
     } catch (rcInitErr) {
         console.warn('[ReceiptCollector] No se pudo iniciar cron:', rcInitErr.message);
     }
+    try {
+        const { startWeeklyCroCron } = require('./services/croWeeklyReportService');
+        startWeeklyCroCron(pool, () => global.client || client);
+    } catch (croInitErr) {
+        console.warn('[CRO Cron] No se pudo iniciar cron:', croInitErr.message);
+    }
             }
         });
     } catch (err) {
@@ -6013,6 +6025,12 @@ server.listen(port, listenHost, () => {
         startReceiptCollectorCron();
     } catch (rcInitErr) {
         console.warn('[ReceiptCollector] No se pudo iniciar cron:', rcInitErr.message);
+    }
+    try {
+        const { startWeeklyCroCron } = require('./services/croWeeklyReportService');
+        startWeeklyCroCron(pool, () => global.client || client);
+    } catch (croInitErr) {
+        console.warn('[CRO Cron] No se pudo iniciar cron:', croInitErr.message);
     }
             }
 
@@ -6496,6 +6514,12 @@ client.on('ready', () => {
     } catch (rcInitErr) {
         console.warn('[ReceiptCollector] No se pudo iniciar cron:', rcInitErr.message);
     }
+    try {
+        const { startWeeklyCroCron } = require('./services/croWeeklyReportService');
+        startWeeklyCroCron(pool, () => global.client || client);
+    } catch (croInitErr) {
+        console.warn('[CRO Cron] No se pudo iniciar cron:', croInitErr.message);
+    }
 
     const syncLiveConnectedNumber = (tag) => {
         try {
@@ -6726,6 +6750,12 @@ client.on('authenticated', () => {
         startReceiptCollectorCron();
     } catch (rcInitErr) {
         console.warn('[ReceiptCollector] No se pudo iniciar cron:', rcInitErr.message);
+    }
+    try {
+        const { startWeeklyCroCron } = require('./services/croWeeklyReportService');
+        startWeeklyCroCron(pool, () => global.client || client);
+    } catch (croInitErr) {
+        console.warn('[CRO Cron] No se pudo iniciar cron:', croInitErr.message);
     }
     if (activeAuthReadyCheck) {
         clearInterval(activeAuthReadyCheck);
