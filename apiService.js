@@ -286,8 +286,32 @@ async function writeRowToGraphDirect(rowNumber, updates) {
     }
     let rowValues = [...rowJson.values[0]];
 
-    // 3. Modificar columnas
+    // 2.5 BLINDAJE ANTI-DESFASE: verificar que la fila en OneDrive corresponda al mismo teléfono antes de escribir
+    const normPhone10 = (v) => String(v || '').replace(/\D/g, '').slice(-10);
+    const phoneColIdx = headers.findIndex(h => h && ['numero', 'column1'].includes(h.toLowerCase().trim()));
+    if (!updates._skipIdentityGuard && phoneColIdx !== -1) {
+        const expectedRaw = updates._expectedPhone || '';
+        const expected10 = normPhone10(expectedRaw);
+        const actual10 = normPhone10(rowValues[phoneColIdx]);
+        if (expected10.length >= 7 && actual10.length >= 7 && expected10 !== actual10) {
+            const msg = `IDENTITY_MISMATCH fila ${rowNumber}: OneDrive tiene ${actual10} pero MariaDB esperaba ${expected10} (posible corrimiento de filas). Escritura BLOQUEADA para no pisar a otro cliente.`;
+            console.error(`[MS Graph Blindaje] 🛑 ${msg}`);
+            const nowMs = Date.now();
+            if (!global.__lastGraphMismatchAlertAt || (nowMs - global.__lastGraphMismatchAlertAt) > 30 * 60 * 1000) {
+                global.__lastGraphMismatchAlertAt = nowMs;
+                if (global.client && typeof global.client.sendMessage === 'function') {
+                    global.client.sendMessage('120363427163636523@g.us', `🛑 *[BLINDAJE ONEDRIVE — ESCRITURA BLOQUEADA]*\n\n${msg}`, { sendSeen: false }).catch(() => {});
+                }
+            }
+            const err = new Error(msg);
+            err.code = 'IDENTITY_MISMATCH';
+            throw err;
+        }
+    }
+
+    // 3. Modificar columnas (ignorando flags internos con prefijo '_')
     for (const [key, value] of Object.entries(updates)) {
+        if (key.startsWith('_')) continue;
         let colIndex = headers.findIndex(h => h && h.toLowerCase().trim() === key.toLowerCase().trim());
         if (colIndex === -1 && (key === "numero" || key === "Column1" || key === "Numero")) {
             const fallbacks = ["numero", "column1", "numero"];
@@ -1277,6 +1301,10 @@ async function drainGraphBackgroundQueue() {
           synced = true;
           break;
         } catch (gErr) {
+          if (gErr && gErr.code === 'IDENTITY_MISMATCH') {
+            console.error(`[API Service] 🛑 Sync BG Graph abortada sin reintento (Fila ${job.rowNumber}): ${gErr.message}`);
+            break;
+          }
           if (attempt < 3) await new Promise(r => setTimeout(r, attempt * 2000));
           else console.warn(`[API Service] ⚠️ Sync BG Graph falló (Fila ${job.rowNumber}): ${gErr.message}`);
         }
@@ -1311,9 +1339,20 @@ async function updateExcelData(rowNumber, updates, options = {}) {
     }
 
     let dbResult = null;
+    // Capturar teléfono esperado ANTES de mutar la fila para blindar el espejo OneDrive
+    const cachedRow = Array.isArray(rawDataCache)
+      ? rawDataCache.find(r => r && Number(r._rowNumber || r.rowNumber) === Number(rowNumber))
+      : null;
+    const expectedPhoneForGuard = cachedRow?.numero || cachedRow?.Numero || cachedRow?.Column1 || '';
+
     if (USE_MARIADB_INVENTORY) {
       dbResult = await updateInventorySlot(rowNumber, updates);
     }
+
+    const graphUpdates = {
+      ...updates,
+      ...(expectedPhoneForGuard && !updates._expectedPhone ? { _expectedPhone: expectedPhoneForGuard } : {})
+    };
 
     // Modo rápido por defecto cuando MariaDB está activo (salvo que se pida { syncGraphNow: true }):
     // actualiza MariaDB + caché en memoria al instante y difiere excel_cache.json y Excel Online en segundo plano.
@@ -1324,7 +1363,7 @@ async function updateExcelData(rowNumber, updates, options = {}) {
       pendingExcelCachePatches.set(rowNumber, { ...prevPatch, ...updates });
       scheduleExcelCacheFlush();
 
-      graphBackgroundQueue.push({ rowNumber, updates: { ...updates } });
+      graphBackgroundQueue.push({ rowNumber, updates: graphUpdates });
       setImmediate(() => { drainGraphBackgroundQueue().catch(() => {}); });
 
       return { ...(dbResult || { success: true }), rowNumber, excelSynced: 'queued', updates };
@@ -1337,11 +1376,12 @@ async function updateExcelData(rowNumber, updates, options = {}) {
     let lastGraphErr = null;
     for (let graphAttempt = 1; graphAttempt <= 3; graphAttempt++) {
       try {
-        result = await writeRowToGraphDirect(rowNumber, updates);
+        result = await writeRowToGraphDirect(rowNumber, graphUpdates);
         isWriteSuccess = true;
         break;
       } catch (graphErr) {
         lastGraphErr = graphErr;
+        if (graphErr && graphErr.code === 'IDENTITY_MISMATCH') break;
         if (graphAttempt < 3) {
           const waitMs = graphAttempt * 2000;
           console.warn(`[API Service] ⚠️ Intento ${graphAttempt}/3 en Graph (Fila ${rowNumber}) falló: ${graphErr.message}. Reintentando en ${waitMs / 1000}s...`);
