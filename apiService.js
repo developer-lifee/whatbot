@@ -180,7 +180,7 @@ async function fetchDirectFromGraph() {
     const accessToken = await getGraphAccessToken();
     if (!accessToken) return null;
 
-    const graphEndpoint = "https://graph.microsoft.com/v1.0/me/drive/root:/Documentos/neflis_negro.xlsx:/workbook/worksheets('Hoja1')/usedRange";
+    const graphEndpoint = "https://graph.microsoft.com/v1.0/me/drive/root:/Documentos/neflis_negro.xlsx:/workbook/worksheets('Hoja1')/usedRange(valuesOnly=true)";
     let graphRes = null;
     let graphJson = null;
 
@@ -188,7 +188,7 @@ async function fetchDirectFromGraph() {
         try {
             graphRes = await fetch(graphEndpoint, {
                 headers: { Authorization: `Bearer ${accessToken}` },
-                signal: AbortSignal.timeout(6500)
+                signal: AbortSignal.timeout(20000)
             });
             graphJson = await graphRes.json();
             if (graphRes.ok && graphJson.values) break;
