@@ -18,7 +18,7 @@
 2. **Flujo de Despliegue**: Al realizar cambios en el bot:
    - Hacer commit local.
    - Hacer `git push origin main` localmente.
-   - Conectarse al VPS via SSH, ejecutar `git pull origin main` y reiniciar el bot con `pm2 restart whatbot` (únicamente bajo autorización).
+   - Conectarse al VPS via SSH, ejecutar `git pull origin main` y reiniciar el servicio PM2 correspondiente (`pm2 restart sheerit-api` / `whatbot` / `sheerit-claude`) tras validar sintaxis.
 3. **Flujo de Despliegue Web (Frontend)**:
    - Compilar localmente con `npm run build` en `sheeritpage`.
    - Transferir la carpeta generada: `scp -r dist/assets dist/index.html root@147.79.75.135:/var/www/sheerit.com.co/`.
@@ -26,9 +26,8 @@
 4. **Limpieza de Sesión WhatsApp**: Si WhatsApp Web falla al iniciar (`Target closed`), hacer backup de `.wwebjs_auth`, limpiar archivos de bloqueo (`SingletonLock`, `SingletonSocket`) y reiniciar el servicio PM2.
 
 ## Reglas del Asistente CLI y Flujo con Grupo 'Errors bot'
-1. **PROHIBICIÓN ESTRICTA DE REINICIO AUTOMÁTICO**:
-   - El CLI / agente NUNCA debe ejecutar automáticamente `pm2 start` ni `pm2 restart` en el VPS sin autorización explícita previa del usuario.
-   - El servidor permanecerá corriendo para permitir la acumulación y revisión de soluciones sin interrupciones.
+1. **REINICIO DE PM2 TRAS CAMBIOS VERIFICADOS** *(actualizado 22/12/2026 por solicitud de Esteban)*:
+   - Se elimina la prohibición estricta de reinicio automático. El agente/CLI **puede ejecutar `pm2 restart`** del servicio afectado (`sheerit-api`, `whatbot`, `sheerit-claude`) inmediatamente después de validar sintaxis (`node -c`), hacer commit y push.
 2. **COMMITS ALTAMENTE DETALLADOS**:
    - Cada cambio de código debe registrarse en Git con un commit altamente descriptivo que especifique:
      * Causa raíz del error.
@@ -365,3 +364,7 @@ CREATE TABLE IF NOT EXISTS streaming_costs (
 - **CRM (`DemoLeadsPanel.tsx`, `SaasBotsAdminTab.tsx`):** endpoints `GET /api/admin/demo-leads` y `POST /api/admin/demo-leads/update` con escritura atómica sobre `demo_leads.json`. UI responsive con búsqueda, filtros (`Todos/Negocio/Pareja/Sin contactar`), enlace directo a WhatsApp, estado CRM y notas.
 - **Simulador (`WhatsAppBotSimulatorModal.tsx`):** 6 plantillas 1-clic, analizador local de exportación de chat WhatsApp (`.txt`, 100% en navegador), prueba rápida `3 msjs sin número`, preguntas rápidas sugeridas y aviso/oferta automática **Early User (-33%)** en `remaining === 5` y `remaining === 0`.
 - **Outreach ejecutado (22/12/2026):** **9/9 leads reales** contactados (`HTTP 200`, excluidos 2 teléfonos falsos y Johann/Kromex que ya es cliente) con bot activo para cierre automático. Pendiente reiniciar `sheerit-api` únicamente si se desea cargar el aviso `remaining === 5` del commit `e8ba8f5`.
+
+### 34. Puente `sheerit-api → whatbot` para Tickets de Bugs SaaS y Actualización de Regla de Reinicio PM2
+- **`services/saasBotManager.js`:** agrega helper `sendToErrorsBot()` que usa `waClient` si existe y, cuando el ticket se crea desde `sheerit-api` (sin Chromium), delega el envío a `Errors bot` vía `http://127.0.0.1:3001/api/admin/chat-messages/send` con `authService.signSessionToken`. Además ejecuta el auto-diagnóstico con `Antigravity CLI` siempre (no solo cuando existe `waClient`).
+- **`.agents/AGENTS.md`:** se retira la prohibición estricta de reinicio automático de PM2 por autorización explícita del usuario (22/12/2026), permitiendo reiniciar el proceso afectado tras verificar sintaxis, commit y push.
