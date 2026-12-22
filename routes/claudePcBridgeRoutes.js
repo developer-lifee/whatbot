@@ -1702,19 +1702,19 @@ function mapProxyModel(requestedModel, allowedModels, defaultModel) {
   const raw = String(requestedModel || '').trim().toLowerCase();
   const allowed = Array.isArray(allowedModels) && allowedModels.length > 0
     ? allowedModels
-    : ['claude-sonnet-5-5', 'claude-haiku-5-5'];
+    : ['claude-sonnet-5-6', 'claude-haiku-5-5'];
 
-  let target = defaultModel || allowed[0] || 'claude-sonnet-5-5';
+  let target = defaultModel || allowed[0] || 'claude-sonnet-5-6';
   if (raw.includes('haiku')) {
     target = allowed.includes('claude-haiku-5-5') ? 'claude-haiku-5-5' : allowed[0];
   } else if (raw.includes('opus')) {
-    target = allowed.includes('claude-opus-5-5')
-      ? 'claude-opus-5-5'
-      : (allowed.includes('claude-sonnet-5-5') ? 'claude-sonnet-5-5' : allowed[0]);
+    target = allowed.includes('claude-opus-5-6')
+      ? 'claude-opus-5-6'
+      : (allowed.includes('claude-sonnet-5-6') ? 'claude-sonnet-5-6' : allowed[0]);
   } else if (raw.includes('fable') && allowed.includes('claude-fable-5-2')) {
     target = 'claude-fable-5-2';
   } else if (raw.includes('sonnet')) {
-    target = allowed.includes('claude-sonnet-5-5') ? 'claude-sonnet-5-5' : allowed[0];
+    target = allowed.includes('claude-sonnet-5-6') ? 'claude-sonnet-5-6' : allowed[0];
   } else if (allowed.includes(requestedModel)) {
     target = requestedModel;
   }

@@ -1330,7 +1330,7 @@ async function executeManageClaudeWorkspace(params, ctx) {
           monthlyPrice,
           expiresAt,
           budgetUsd,
-          JSON.stringify(['claude-sonnet-5-5', 'claude-haiku-5-5']),
+          JSON.stringify(['claude-sonnet-5-6', 'claude-haiku-5-5']),
           notes ? notes.slice(0, 1000) : `Creado por Asistente IA (${agentName}) ${todayIso}`,
           (agentEmail || agentName || 'Admin').slice(0, 120)
         ]

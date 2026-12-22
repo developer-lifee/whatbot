@@ -26,12 +26,12 @@ const {
 
 const CLAUDE_MODELS = [
   {
-    id: 'claude-sonnet-5-5',
-    name: 'Claude Sonnet 5.5',
-    badge: 'Recomendado',
-    description: 'Equilibrio ideal de inteligencia, velocidad, visión y Artifacts',
-    inputUsdPerM: 3.0,
-    outputUsdPerM: 15.0,
+    id: 'claude-sonnet-5-6',
+    name: 'Claude Sonnet 5.6',
+    badge: 'Nuevo · Recomendado',
+    description: 'Más potente que el antiguo Opus 5.5 a menor costo por token, visión y Artifacts',
+    inputUsdPerM: 2.0,
+    outputUsdPerM: 10.0,
     supportsVision: true,
     supportsThinking: true,
     thinkingMode: 'adaptive',
@@ -50,12 +50,12 @@ const CLAUDE_MODELS = [
     supportsDisabledThinking: true
   },
   {
-    id: 'claude-opus-5-5',
-    name: 'Claude Opus 5.5',
-    badge: 'Máxima potencia',
-    description: 'Razonamiento profundo, arquitectura compleja y análisis avanzado',
-    inputUsdPerM: 15.0,
-    outputUsdPerM: 75.0,
+    id: 'claude-opus-5-6',
+    name: 'Claude Opus 5.6',
+    badge: 'Nuevo · Máxima potencia',
+    description: 'Lo último en razonamiento profundo, arquitectura compleja y visión espacial',
+    inputUsdPerM: 4.0,
+    outputUsdPerM: 20.0,
     supportsVision: true,
     supportsThinking: true,
     thinkingMode: 'adaptive',
@@ -76,7 +76,11 @@ const CLAUDE_MODELS = [
 ];
 
 const MODEL_MAP = new Map(CLAUDE_MODELS.map((m) => [m.id, m]));
-const DEFAULT_CLAUDE_MODEL = 'claude-sonnet-5-5';
+const LEGACY_MODEL_UPGRADES = {
+  'claude-sonnet-5-5': 'claude-sonnet-5-6',
+  'claude-opus-5-5': 'claude-opus-5-6'
+};
+const DEFAULT_CLAUDE_MODEL = 'claude-sonnet-5-6';
 let USD_TO_COP = 3475; // Tasa efectiva en vivo (refrescada desde accountingService.getUsdToCopRate)
 const DEFAULT_MONTHLY_CREDIT_COP = 120000; // Promoción vigente: $60.000 COP recibe $120.000 COP en créditos reales
 let DEFAULT_MONTHLY_BUDGET_USD = Number((DEFAULT_MONTHLY_CREDIT_COP / USD_TO_COP).toFixed(2)); // ~$34.53 USD a $3.475
@@ -771,7 +775,7 @@ async function ensureClaudeWorkspaceTables() {
         id VARCHAR(64) PRIMARY KEY,
         user_id INT NOT NULL,
         title VARCHAR(200) NOT NULL DEFAULT 'Nuevo chat',
-        model VARCHAR(80) NOT NULL DEFAULT 'claude-sonnet-5-5',
+        model VARCHAR(80) NOT NULL DEFAULT 'claude-sonnet-5-6',
         system_prompt TEXT NULL,
         pinned TINYINT(1) NOT NULL DEFAULT 0,
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -1377,8 +1381,9 @@ function parseAllowedModels(raw) {
       list = [];
     }
   }
-  const valid = list.filter((id) => MODEL_MAP.has(id));
-  return valid.length > 0 ? valid : ['claude-sonnet-5-5', 'claude-haiku-5-5'];
+  const mapped = list.map((id) => LEGACY_MODEL_UPGRADES[id] || id);
+  const valid = [...new Set(mapped.filter((id) => MODEL_MAP.has(id)))];
+  return valid.length > 0 ? valid : ['claude-sonnet-5-6', 'claude-haiku-5-5'];
 }
 
 async function getUserQuotaSnapshot(user) {
@@ -3889,7 +3894,7 @@ async function provisionClaudeWorkspaceAccount({
       const mergedNotes = [existing.notes, notes || appendNote].filter(Boolean).join(' | ').slice(0, 1000);
 
       if (wasDemo && !isDemoPlan) {
-        const promoModels = JSON.stringify(['claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-opus-5-5']);
+        const promoModels = JSON.stringify(['claude-sonnet-5-6', 'claude-haiku-5-5', 'claude-opus-5-6']);
         const upgradePrice = safePrice >= 50000 ? safePrice : 60000;
         const upgradeBudget = upgradePrice <= 60000 ? DEFAULT_MONTHLY_BUDGET_USD : Number((upgradePrice / USD_TO_COP).toFixed(2));
         await pool.query(
@@ -3983,8 +3988,8 @@ async function provisionClaudeWorkspaceAccount({
   const finalPlanName = isDemoPlan ? 'Claude Demo 48h' : 'Claude Personal 60K';
   const finalDailyLimit = isDemoPlan ? 150 : 2000;
   const defaultModels = isDemoPlan
-    ? JSON.stringify(['claude-sonnet-5-5', 'claude-haiku-5-5'])
-    : JSON.stringify(['claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-opus-5-5']);
+    ? JSON.stringify(['claude-sonnet-5-6', 'claude-haiku-5-5'])
+    : JSON.stringify(['claude-sonnet-5-6', 'claude-haiku-5-5', 'claude-opus-5-6']);
   const finalNotes = (notes || `Auto ${isDemoPlan ? 'Demo 48h ' : ''}(${paymentMethod}) - ${new Date().toISOString().slice(0, 10)}`).slice(0, 1000);
 
   const [ins] = await pool.query(
