@@ -164,11 +164,145 @@ async function runRpaRecipe(recipe, variables = {}, jobId = null) {
         return handle.asElement();
     };
 
+    const captureInteractiveElements = async () => {
+        const viewport = page.viewport() || { width: 1280, height: 800 };
+        let currentUrl = '';
+        try {
+            currentUrl = page.url() || '';
+        } catch (_) {}
+
+        try {
+            const elements = await Promise.race([
+                page.evaluate(() => {
+                    const isSafeVisible = (el) => {
+                        const rect = el.getBoundingClientRect();
+                        if (rect.width < 4 || rect.height < 4) return false;
+                        if (rect.bottom < 0 || rect.top > window.innerHeight) return false;
+                        if (rect.right < 0 || rect.left > window.innerWidth) return false;
+                        const style = window.getComputedStyle(el);
+                        if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') === 0) {
+                            return false;
+                        }
+                        return true;
+                    };
+
+                    const isChallengeElement = (el) => {
+                        const marker = [
+                            el.id || '',
+                            typeof el.className === 'string' ? el.className : '',
+                            el.getAttribute('name') || '',
+                            el.getAttribute('title') || '',
+                            el.getAttribute('data-sitekey') || ''
+                        ].join(' ').toLowerCase();
+                        if (/turnstile|cf-challenge|recaptcha|hcaptcha|captcha/.test(marker)) return true;
+                        let node = el.parentElement;
+                        for (let i = 0; i < 4 && node; i++) {
+                            const pMarker = [node.id || '', typeof node.className === 'string' ? node.className : ''].join(' ').toLowerCase();
+                            if (/turnstile|cf-challenge|recaptcha|hcaptcha|captcha/.test(pMarker)) return true;
+                            node = node.parentElement;
+                        }
+                        return false;
+                    };
+
+                    const escapeAttr = (val) => String(val || '').replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+                    const isUnique = (selector) => {
+                        try {
+                            return document.querySelectorAll(selector).length === 1;
+                        } catch (_) {
+                            return false;
+                        }
+                    };
+
+                    const buildSelector = (el) => {
+                        const tag = el.tagName.toLowerCase();
+                        if (el.id) {
+                            const idSel = typeof CSS !== 'undefined' && CSS.escape ? `#${CSS.escape(el.id)}` : `#${el.id}`;
+                            if (isUnique(idSel)) return idSel;
+                        }
+                        const dataTestId = el.getAttribute('data-testid') || el.getAttribute('data-test');
+                        if (dataTestId) {
+                            const sel = `[data-testid="${escapeAttr(dataTestId)}"]`;
+                            if (isUnique(sel)) return sel;
+                        }
+                        const name = el.getAttribute('name');
+                        if (name) {
+                            const sel = `${tag}[name="${escapeAttr(name)}"]`;
+                            if (isUnique(sel)) return sel;
+                        }
+                        const aria = el.getAttribute('aria-label');
+                        if (aria) {
+                            const sel = `${tag}[aria-label="${escapeAttr(aria)}"]`;
+                            if (isUnique(sel)) return sel;
+                        }
+                        const placeholder = el.getAttribute('placeholder');
+                        if (placeholder) {
+                            const sel = `${tag}[placeholder="${escapeAttr(placeholder)}"]`;
+                            if (isUnique(sel)) return sel;
+                        }
+                        const rawText = (el.innerText || el.value || '').trim().replace(/\s+/g, ' ');
+                        if ((tag === 'button' || tag === 'a' || el.getAttribute('role') === 'button') && rawText && rawText.length <= 45) {
+                            const cleanText = rawText.replace(/'/g, '');
+                            return `${tag}:has-text('${cleanText}')`;
+                        }
+                        if (typeof el.className === 'string' && el.className.trim()) {
+                            const classes = el.className.trim().split(/\s+/).filter(c => c && !c.includes(':') && !c.includes('[') && c.length <= 40).slice(0, 2);
+                            if (classes.length > 0) {
+                                const clsSel = `${tag}.${classes.join('.')}`;
+                                if (isUnique(clsSel)) return clsSel;
+                            }
+                        }
+                        return tag;
+                    };
+
+                    const candidates = Array.from(document.querySelectorAll('input:not([type="hidden"]), button, a[href], select, textarea, [role="button"]'));
+                    const collected = [];
+                    for (const el of candidates) {
+                        if (!isSafeVisible(el) || isChallengeElement(el)) continue;
+                        const rect = el.getBoundingClientRect();
+                        const text = (el.innerText || el.value || '').trim().replace(/\s+/g, ' ').slice(0, 80);
+                        collected.push({
+                            tag: el.tagName.toLowerCase(),
+                            type: el.getAttribute('type') || '',
+                            id: el.id || '',
+                            name: el.getAttribute('name') || '',
+                            placeholder: el.getAttribute('placeholder') || '',
+                            ariaLabel: el.getAttribute('aria-label') || '',
+                            text,
+                            selector: buildSelector(el),
+                            rect: {
+                                x: Math.round(rect.left),
+                                y: Math.round(rect.top),
+                                width: Math.round(rect.width),
+                                height: Math.round(rect.height)
+                            }
+                        });
+                    }
+                    collected.sort((a, b) => (a.rect.y - b.rect.y) || (a.rect.x - b.rect.x));
+                    return collected.slice(0, 120);
+                }),
+                new Promise((_, reject) => setTimeout(() => reject(new Error('Timeout capturando elementos')), 4000))
+            ]);
+            return { url: currentUrl, viewport, elements };
+        } catch (err) {
+            return { url: currentUrl, viewport, elements: [] };
+        }
+    };
+
+    let currentStepIdx = 0;
+    let currentStepMeta = null;
+
     try {
         let lastWaitSelectorFailed = false;
         for (let stepIdx = 0; stepIdx < recipe.steps.length; stepIdx++) {
+            currentStepIdx = stepIdx;
             const rawStep = recipe.steps[stepIdx];
             const step = { ...rawStep };
+            currentStepMeta = {
+                step: stepIdx + 1,
+                action: step.action || '',
+                selector: step.selector || '',
+                description: step.description || ''
+            };
             console.log(`[RPA Runner] Ejecutando paso: ${step.action} - ${step.description || ''}`);
 
             const replaceVars = (val) => {
@@ -379,13 +513,18 @@ async function runRpaRecipe(recipe, variables = {}, jobId = null) {
                     console.warn(`[RPA Runner] Acción desconocida: ${step.action}`);
             }
 
-            // Capture step screenshot in real-time
+            // Capture step screenshot + interactive DOM elements in real-time
             try {
                 const screenshotBase64 = await page.screenshot({ encoding: 'base64', type: 'jpeg', quality: 40 });
+                const snapshot = await captureInteractiveElements();
                 const item = {
                     step: stepIdx + 1,
                     action: step.action,
+                    selector: step.selector || '',
                     description: step.description || '',
+                    url: snapshot.url,
+                    viewport: snapshot.viewport,
+                    elements: snapshot.elements,
                     img: `data:image/jpeg;base64,${screenshotBase64}`
                 };
                 screenshots.push(item);
@@ -406,15 +545,26 @@ async function runRpaRecipe(recipe, variables = {}, jobId = null) {
     } catch (err) {
         console.error(`[RPA Runner Error] Falla en la receta '${recipe.name}':`, err.message);
 
+        const failedStep = currentStepMeta?.step || (currentStepIdx + 1);
+        const failedAction = currentStepMeta?.action || '';
+        const failedSelector = currentStepMeta?.selector || '';
+        const failedDescription = currentStepMeta?.description || '';
         let failureScreenshot = null;
+        let failureSnapshot = { url: '', viewport: { width: 1280, height: 800 }, elements: [] };
         try {
             const screenshotBase64 = await page.screenshot({ encoding: 'base64', type: 'jpeg', quality: 60 });
+            failureSnapshot = await captureInteractiveElements();
             failureScreenshot = `data:image/jpeg;base64,${screenshotBase64}`;
 
             const item = {
-                step: recipe.steps.length + 1,
-                action: 'failure_capture',
-                description: 'Captura del momento de falla',
+                step: failedStep,
+                action: failedAction || 'failure_capture',
+                selector: failedSelector,
+                description: failedDescription ? `Fallo en: ${failedDescription}` : 'Captura del momento de falla',
+                isFailure: true,
+                url: failureSnapshot.url,
+                viewport: failureSnapshot.viewport,
+                elements: failureSnapshot.elements,
                 img: failureScreenshot
             };
             screenshots.push(item);
@@ -423,6 +573,14 @@ async function runRpaRecipe(recipe, variables = {}, jobId = null) {
                 const job = rpaJobs.get(jobId);
                 if (job) {
                     job.screenshots = [...screenshots];
+                    job.failureScreenshot = failureScreenshot;
+                    job.failedStep = failedStep;
+                    job.failedAction = failedAction;
+                    job.failedSelector = failedSelector;
+                    job.failedDescription = failedDescription;
+                    job.currentUrl = failureSnapshot.url;
+                    job.viewport = failureSnapshot.viewport;
+                    job.elements = failureSnapshot.elements;
                 }
             }
         } catch (screenshotErr) {
@@ -433,7 +591,14 @@ async function runRpaRecipe(recipe, variables = {}, jobId = null) {
             success: false,
             error: err.message,
             screenshots,
-            failureScreenshot
+            failureScreenshot,
+            failedStep,
+            failedAction,
+            failedSelector,
+            failedDescription,
+            currentUrl: failureSnapshot.url,
+            viewport: failureSnapshot.viewport,
+            elements: failureSnapshot.elements
         };
     } finally {
         await Promise.race([
@@ -2851,6 +3016,14 @@ app.post('/api/admin/rpa/run', express.json(), async (req, res) => {
                     job.result = result.data;
                     job.screenshots = result.screenshots || [];
                     job.error = result.error || null;
+                    job.failureScreenshot = result.failureScreenshot || null;
+                    job.failedStep = result.failedStep || null;
+                    job.failedAction = result.failedAction || null;
+                    job.failedSelector = result.failedSelector || null;
+                    job.failedDescription = result.failedDescription || null;
+                    job.currentUrl = result.currentUrl || null;
+                    job.viewport = result.viewport || null;
+                    job.elements = result.elements || [];
                 }
             })
             .catch(err => {
@@ -2859,6 +3032,7 @@ app.post('/api/admin/rpa/run', express.json(), async (req, res) => {
                     job.status = 'failed';
                     job.error = err.message;
                     job.screenshots = err.screenshots || [];
+                    job.failureScreenshot = err.failureScreenshot || null;
                 }
             });
 
