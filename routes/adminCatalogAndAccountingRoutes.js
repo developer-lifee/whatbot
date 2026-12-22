@@ -626,9 +626,26 @@ app.post('/api/public/track-visit', async (req, res) => {
     }
 });
 
+let __pageClicksColsEnsured = false;
+async function ensurePageClicksTrackingColumns() {
+    if (__pageClicksColsEnsured) return;
+    __pageClicksColsEnsured = true;
+    try {
+        await pool.query('ALTER TABLE page_clicks ADD COLUMN is_authenticated TINYINT(1) NOT NULL DEFAULT 0');
+    } catch (e) {
+        if (e && e.code !== 'ER_DUP_FIELDNAME') console.warn('[page_clicks] is_authenticated migration:', e.message);
+    }
+    try {
+        await pool.query("ALTER TABLE page_clicks ADD COLUMN event_type VARCHAR(40) NOT NULL DEFAULT 'click'");
+    } catch (e) {
+        if (e && e.code !== 'ER_DUP_FIELDNAME') console.warn('[page_clicks] event_type migration:', e.message);
+    }
+}
+
 app.post('/api/public/track-click', async (req, res) => {
     try {
-        const { pagePath, xPct, yPct, elementSelector, screenWidth, screenHeight } = req.body;
+        await ensurePageClicksTrackingColumns();
+        const { pagePath, xPct, yPct, elementSelector, screenWidth, screenHeight, isAuthenticated, eventType } = req.body;
         const cleanPath = String(pagePath || '/').trim().slice(0, 150);
         if (!cleanPath.startsWith('/') || isScannerPayload(cleanPath)) {
             return res.status(400).json({ success: false, error: 'Invalid pagePath' });
@@ -661,9 +678,12 @@ app.post('/api/public/track-click', async (req, res) => {
             return res.status(400).json({ success: false, error: 'Invalid elementSelector' });
         }
 
+        const isAuthFlag = isAuthenticated === true || isAuthenticated === 1 || isAuthenticated === '1' ? 1 : 0;
+        const cleanEventType = eventType === 'click_buy_plan' ? 'click_buy_plan' : 'click';
+
         await pool.query(
-            'INSERT INTO page_clicks (page_path, x_pct, y_pct, element_selector, screen_width, screen_height) VALUES (?, ?, ?, ?, ?, ?)',
-            [cleanPath, x, y, cleanSelector, sw, sh]
+            'INSERT INTO page_clicks (page_path, x_pct, y_pct, element_selector, screen_width, screen_height, is_authenticated, event_type) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+            [cleanPath, x, y, cleanSelector, sw, sh, isAuthFlag, cleanEventType]
         );
         res.json({ success: true });
     } catch (e) {
@@ -1165,7 +1185,8 @@ app.get('/api/admin/visit-stats', async (req, res) => {
 
 app.get('/api/admin/click-heatmap', async (req, res) => {
     try {
-        const { page, device, timeframe } = req.query;
+        await ensurePageClicksTrackingColumns();
+        const { page, device, timeframe, visitor } = req.query;
         const pagePath = page || '/';
         const timeFilter = getTimeframeFilter(timeframe, 'clicked_at');
         let deviceWhere = '';
@@ -1174,11 +1195,17 @@ app.get('/api/admin/click-heatmap', async (req, res) => {
         } else if (device === 'desktop') {
             deviceWhere = ' AND screen_width >= 768';
         }
+        let visitorWhere = '';
+        if (visitor === 'anonymous') {
+            visitorWhere = ' AND is_authenticated = 0';
+        } else if (visitor === 'logged_in') {
+            visitorWhere = ' AND is_authenticated = 1';
+        }
 
         const [clicks] = await pool.query(
-            `SELECT x_pct, y_pct, element_selector, screen_width, screen_height, clicked_at
+            `SELECT x_pct, y_pct, element_selector, screen_width, screen_height, is_authenticated, event_type, clicked_at
              FROM page_clicks
-             WHERE page_path = ? AND ${timeFilter}${deviceWhere}
+             WHERE page_path = ? AND ${timeFilter}${deviceWhere}${visitorWhere}
              ORDER BY clicked_at DESC LIMIT 2000`,
             [pagePath]
         );
@@ -1187,9 +1214,12 @@ app.get('/api/admin/click-heatmap', async (req, res) => {
         const [[totalsRow]] = await pool.query(
             `SELECT COUNT(*) AS total_clicks,
                     SUM(CASE WHEN screen_width IS NULL OR screen_width < 768 THEN 1 ELSE 0 END) AS mobile_clicks,
-                    SUM(CASE WHEN screen_width >= 768 THEN 1 ELSE 0 END) AS desktop_clicks
+                    SUM(CASE WHEN screen_width >= 768 THEN 1 ELSE 0 END) AS desktop_clicks,
+                    SUM(CASE WHEN is_authenticated = 0 THEN 1 ELSE 0 END) AS anonymous_clicks,
+                    SUM(CASE WHEN is_authenticated = 1 THEN 1 ELSE 0 END) AS logged_in_clicks,
+                    SUM(CASE WHEN event_type = 'click_buy_plan' THEN 1 ELSE 0 END) AS buy_plan_clicks
              FROM page_clicks
-             WHERE page_path = ? AND ${timeFilter}`,
+             WHERE page_path = ? AND ${timeFilter}${visitorWhere}`,
             [pagePath]
         );
 
@@ -1200,7 +1230,7 @@ app.get('/api/admin/click-heatmap', async (req, res) => {
                     SUM(CASE WHEN screen_width IS NULL OR screen_width < 768 THEN 1 ELSE 0 END) AS mobile_clicks,
                     SUM(CASE WHEN screen_width >= 768 THEN 1 ELSE 0 END) AS desktop_clicks
              FROM page_clicks
-             WHERE page_path = ? AND ${timeFilter}${deviceWhere}
+             WHERE page_path = ? AND ${timeFilter}${deviceWhere}${visitorWhere}
              GROUP BY raw_element
              ORDER BY total_clicks DESC
              LIMIT 15`,
@@ -1262,6 +1292,11 @@ app.get('/api/admin/click-heatmap', async (req, res) => {
                 mobile: Number(totalsRow?.mobile_clicks || 0),
                 desktop: Number(totalsRow?.desktop_clicks || 0)
             },
+            visitorBreakdown: {
+                anonymous: Number(totalsRow?.anonymous_clicks || 0),
+                logged_in: Number(totalsRow?.logged_in_clicks || 0)
+            },
+            buyPlanClicks: Number(totalsRow?.buy_plan_clicks || 0),
             topElements,
             rageClicks,
             deadClickPct
