@@ -451,10 +451,41 @@ async function executeCheckStockAvailability(params) {
         : '  • 🔴 **AGOTADA (0 cupos libres)**';
       return `**${p}** — **${info.libres} libres** de ${info.total} cupos:\n${accList}`;
     }).join('\n\n');
+
+    // Capacidad potencial NETFLIX EXTRA (<2 miembros extra en cuentas matriz NETFLIX)
+    let extraCapacityBlock = '';
+    if (matchedPlats.some(([p]) => p.includes('NETFLIX')) || platformFilter.includes('EXTRA')) {
+      const nfMasters = new Set();
+      const extraCountByMail = new Map();
+      const rawMailByKey = new Map();
+      for (const r of rows) {
+        const mailClean = String(r.correo || '').trim();
+        const mailLow = mailClean.toLowerCase();
+        if (!mailLow) continue;
+        if (r.plat === 'NETFLIX') {
+          nfMasters.add(mailLow);
+          if (!rawMailByKey.has(mailLow)) rawMailByKey.set(mailLow, mailClean);
+        } else if (r.plat === 'NETFLIX EXTRA') {
+          extraCountByMail.set(mailLow, (extraCountByMail.get(mailLow) || 0) + Number(r.total || 0));
+          if (!rawMailByKey.has(mailLow)) rawMailByKey.set(mailLow, mailClean);
+        }
+      }
+      const expandable = [];
+      for (const mailLow of nfMasters) {
+        const used = extraCountByMail.get(mailLow) || 0;
+        if (used < 2) expandable.push({ correo: rawMailByKey.get(mailLow) || mailLow, used, freeCap: 2 - used });
+      }
+      if (expandable.length > 0) {
+        extraCapacityBlock = `\n\n💡 **Capacidad NETFLIX EXTRA sin pagar/activar (< 2 Extras en cuenta matriz):**\n` +
+          expandable.slice(0, 10).map(e => `  • \`${e.correo}\`: **${e.freeCap}** cupo(s) por activar (${e.used}/2 ocupados)`).join('\n') +
+          `\n  _Nota: estas plazas NO están pagadas ni creadas todavía en \`inventory_slots\`; al activar el miembro extra en Netflix se agrega el cupo al sistema._`;
+      }
+    }
+
     return {
       executed: true,
       action: 'check_stock_availability',
-      answer: `📦 **Stock en tiempo real (${platformFilter})**\n\n${detail}`,
+      answer: `📦 **Stock en tiempo real (${platformFilter})**\n\n${detail}${extraCapacityBlock}`,
       buttons: [{ label: '📦 Ir a Disponibilidad Stock', tab: 'availability' }]
     };
   }
