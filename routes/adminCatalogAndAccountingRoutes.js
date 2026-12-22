@@ -1331,6 +1331,66 @@ app.get('/api/admin/cro/weekly-report', async (req, res) => {
     }
 });
 
+app.get('/api/admin/demo-leads', async (req, res) => {
+    try {
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
+        const leadsFile = path.join(ROOT_DIR, 'demo_leads.json');
+        if (!fs.existsSync(leadsFile)) return res.json({ success: true, leads: [] });
+        const raw = JSON.parse(fs.readFileSync(leadsFile, 'utf8'));
+        const list = (Array.isArray(raw) ? raw : Object.values(raw || {}))
+            .map((l) => {
+                const rem = typeof l.remaining === 'number' ? l.remaining : 20;
+                return {
+                    ...l,
+                    phone: String(l.phone || '').replace(/\D/g, ''),
+                    remaining: rem,
+                    usedMessages: Math.max(0, 20 - rem),
+                    crmStatus: l.crmStatus || (l.offerSent ? 'contacted' : 'new'),
+                    crmNotes: l.crmNotes || ''
+                };
+            })
+            .sort((a, b) => new Date(b.updatedAt || b.createdAt || 0).getTime() - new Date(a.updatedAt || a.createdAt || 0).getTime());
+        res.json({ success: true, leads: list });
+    } catch (e) {
+        console.error('Error reading demo_leads:', e.message);
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.post('/api/admin/demo-leads/update', async (req, res) => {
+    try {
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
+        const cleanPhone = String(req.body?.phone || '').replace(/\D/g, '');
+        if (!cleanPhone) return res.status(400).json({ success: false, error: 'phone requerido' });
+        const leadsFile = path.join(ROOT_DIR, 'demo_leads.json');
+        if (!fs.existsSync(leadsFile)) return res.status(404).json({ success: false, error: 'demo_leads.json no encontrado' });
+
+        const raw = JSON.parse(fs.readFileSync(leadsFile, 'utf8'));
+        const isArr = Array.isArray(raw);
+        const list = isArr ? raw : Object.values(raw || {});
+        const idx = list.findIndex((l) => String(l.phone || '').replace(/\D/g, '') === cleanPhone);
+        if (idx === -1) return res.status(404).json({ success: false, error: 'Lead no encontrado' });
+
+        const allowed = ['new', 'contacted', 'negotiating', 'closed', 'discarded'];
+        const nextStatus = allowed.includes(req.body?.crmStatus) ? req.body.crmStatus : list[idx].crmStatus || 'new';
+        list[idx] = {
+            ...list[idx],
+            crmStatus: nextStatus,
+            offerSent: nextStatus !== 'new' ? true : Boolean(list[idx].offerSent),
+            crmNotes: typeof req.body?.crmNotes === 'string' ? req.body.crmNotes.slice(0, 500) : (list[idx].crmNotes || ''),
+            crmUpdatedAt: new Date().toISOString()
+        };
+
+        const tmpFile = `${leadsFile}.tmp`;
+        fs.writeFileSync(tmpFile, JSON.stringify(list, null, 2), 'utf8');
+        fs.renameSync(tmpFile, leadsFile);
+        res.json({ success: true, lead: list[idx] });
+    } catch (e) {
+        console.error('Error updating demo_leads:', e.message);
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
 app.get('/api/admin/element-clicks', async (req, res) => {
     try {
         const { timeframe } = req.query;
