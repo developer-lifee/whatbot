@@ -1389,7 +1389,13 @@ async function sendHumanVoiceNote(client, chatId, oggBuffer, durationSec = 5) {
         'Timeout enviando nota de voz PTT (35s)'
       );
     } catch (pttErr) {
-      console.warn(`[SaaS Bot] Falló envío PTT (${pttErr.message}), reintentando como audio estándar...`);
+      const errMsg = String(pttErr?.message || '');
+      // FIX Bug #28/#29: NO reintentar a ciegas ante timeout porque WhatsApp Web puede ya haber entregado la nota PTT
+      if (/timeout/i.test(errMsg)) {
+        console.error(`[SaaS Bot] Timeout enviando PTT (${errMsg}); se omite reintento automático para evitar notas de voz duplicadas.`);
+        throw pttErr;
+      }
+      console.warn(`[SaaS Bot] Falló envío PTT (${errMsg}), reintentando como audio estándar...`);
       try {
         sent = await withTimeout(
           client.sendMessage(chatId, media, { sendAudioAsVoice: false, sendSeen: false }),
@@ -2242,7 +2248,12 @@ async function startTenantSession(tenantId, options = {}) {
 
     client.on('message_create', async (msg) => {
       try {
-        if (!msg || !msg.fromMe) return;
+        if (!msg) return;
+        // FIX Bug #33: capturar mensajes entrantes (ej. primer mensaje de anuncio CTWA) que a veces no disparan 'message'
+        if (!msg.fromMe) {
+          handleIncomingTenantMessage(id, msg);
+          return;
+        }
         const msgId = msg.id?._serialized;
         if (msgId && botSentMessageIds.has(msgId)) return;
         if (msgId && markHumanMsgProcessed(`out:${msgId}`)) return;
@@ -2490,6 +2501,9 @@ async function sendTenantAudioOrText(tenantId, targetPhone, { text, oggBuffer, d
   }
 }
 
+const manualFlowInFlight = new Set();
+const recentManualFlowSends = new Map();
+
 async function sendManualFlowToChat(tenantId, chatId, { audioIds = [], text = '' } = {}) {
   const id = Number(tenantId);
   const mem = sessions.get(id);
@@ -2502,6 +2516,18 @@ async function sendManualFlowToChat(tenantId, chatId, { audioIds = [], text = ''
   if (cleanIds.length === 0 && !cleanText) {
     throw new Error('Selecciona un audio/flujo o escribe un mensaje.');
   }
+
+  // FIX Bug #28/#29: lock de concurrencia + deduplicación de 12s para evitar doble envío por doble clic o reintento de red
+  const dedupKey = `${id}:${chatId}:${cleanIds.join(',')}:${cleanText}`;
+  if (manualFlowInFlight.has(dedupKey)) {
+    throw new Error('Ya hay un envío idéntico en progreso para este chat. Espera unos segundos.');
+  }
+  const lastSentAt = recentManualFlowSends.get(dedupKey);
+  if (lastSentAt && (Date.now() - lastSentAt) < 12000) {
+    throw new Error('Este audio/mensaje ya se envió hace menos de 12 segundos.');
+  }
+  manualFlowInFlight.add(dedupKey);
+  try {
 
   let logSummary = '';
   let msgType = 'human';
@@ -2579,7 +2605,11 @@ async function sendManualFlowToChat(tenantId, chatId, { audioIds = [], text = ''
       console.warn(`[SaaS Bot #${id}] Error en aprendizaje automático desde respuesta manual:`, learnErr.message);
     });
   }
+  recentManualFlowSends.set(dedupKey, Date.now());
   return { sent: true, summary: logSummary, pauseState: getChatPauseState(id, chatId) };
+  } finally {
+    manualFlowInFlight.delete(dedupKey);
+  }
 }
 
 async function autoRestoreSavedSessions() {
