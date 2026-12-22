@@ -286,26 +286,71 @@ async function writeRowToGraphDirect(rowNumber, updates) {
     }
     let rowValues = [...rowJson.values[0]];
 
-    // 2.5 BLINDAJE ANTI-DESFASE: verificar que la fila en OneDrive corresponda al mismo teléfono antes de escribir
+    // 2.5 BLINDAJE + SMART RESOLVE: verificar que la fila en OneDrive corresponda al mismo teléfono;
+    // si las filas se corrieron, buscar la fila real por teléfono (+ plataforma) en vez de pisar a otro cliente.
     const normPhone10 = (v) => String(v || '').replace(/\D/g, '').slice(-10);
+    const normPlat = (v) => String(v || '').trim().toUpperCase().replace(/\s+/g, ' ');
     const phoneColIdx = headers.findIndex(h => h && ['numero', 'column1'].includes(h.toLowerCase().trim()));
+    const platColIdx = headers.findIndex(h => h && h.toLowerCase().trim() === 'streaming');
+    let targetRowNumber = rowNumber;
+    let targetRowUrl = rowUrl;
+
     if (!updates._skipIdentityGuard && phoneColIdx !== -1) {
         const expectedRaw = updates._expectedPhone || '';
         const expected10 = normPhone10(expectedRaw);
+        const expectedPlat = normPlat(updates._expectedPlatform || updates.Streaming || '');
         const actual10 = normPhone10(rowValues[phoneColIdx]);
+
         if (expected10.length >= 7 && actual10.length >= 7 && expected10 !== actual10) {
-            const msg = `IDENTITY_MISMATCH fila ${rowNumber}: OneDrive tiene ${actual10} pero MariaDB esperaba ${expected10} (posible corrimiento de filas). Escritura BLOQUEADA para no pisar a otro cliente.`;
-            console.error(`[MS Graph Blindaje] 🛑 ${msg}`);
-            const nowMs = Date.now();
-            if (!global.__lastGraphMismatchAlertAt || (nowMs - global.__lastGraphMismatchAlertAt) > 30 * 60 * 1000) {
-                global.__lastGraphMismatchAlertAt = nowMs;
-                if (global.client && typeof global.client.sendMessage === 'function') {
-                    global.client.sendMessage('120363427163636523@g.us', `🛑 *[BLINDAJE ONEDRIVE — ESCRITURA BLOQUEADA]*\n\n${msg}`, { sendSeen: false }).catch(() => {});
+            let resolvedRow = null;
+            let resolvedValues = null;
+            try {
+                const usedUrl = `https://graph.microsoft.com/v1.0/me/drive/root:/${filePath}:/workbook/worksheets('${worksheetName}')/usedRange(valuesOnly=true)`;
+                const usedRes = await fetch(usedUrl, { headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(20000) });
+                const usedJson = await usedRes.json();
+                const allRows = (usedRes.ok && Array.isArray(usedJson.values)) ? usedJson.values : [];
+                let phoneOnlyFallback = null;
+                for (let i = 1; i < allRows.length; i++) {
+                    const candidate = allRows[i] || [];
+                    if (normPhone10(candidate[phoneColIdx]) !== expected10) continue;
+                    const candPlat = platColIdx !== -1 ? normPlat(candidate[platColIdx]) : '';
+                    if (expectedPlat && candPlat && candPlat === expectedPlat) {
+                        resolvedRow = i + 1;
+                        resolvedValues = [...candidate];
+                        break;
+                    }
+                    if (!phoneOnlyFallback) {
+                        phoneOnlyFallback = { row: i + 1, values: [...candidate] };
+                    }
                 }
+                if (!resolvedRow && phoneOnlyFallback && !expectedPlat) {
+                    resolvedRow = phoneOnlyFallback.row;
+                    resolvedValues = phoneOnlyFallback.values;
+                }
+            } catch (resolveErr) {
+                console.warn(`[MS Graph Smart Resolve] Falló búsqueda por teléfono (${expected10}):`, resolveErr.message);
             }
-            const err = new Error(msg);
-            err.code = 'IDENTITY_MISMATCH';
-            throw err;
+
+            if (resolvedRow && resolvedValues) {
+                console.log(`[MS Graph Smart Resolve] 🔄 Fila ${rowNumber} → ${resolvedRow} resuelta por teléfono (${expected10}${expectedPlat ? ' / ' + expectedPlat : ''}).`);
+                targetRowNumber = resolvedRow;
+                targetRowUrl = `https://graph.microsoft.com/v1.0/me/drive/root:/${filePath}:/workbook/worksheets('${worksheetName}')/range(address='A${targetRowNumber}:Z${targetRowNumber}')`;
+                // Asegurar longitud exacta de 26 columnas (A..Z) para el PATCH
+                rowValues = Array.from({ length: headers.length }, (_, idx) => (resolvedValues[idx] !== undefined ? resolvedValues[idx] : ''));
+            } else {
+                const msg = `IDENTITY_MISMATCH fila ${rowNumber}: OneDrive tiene ${actual10} pero MariaDB esperaba ${expected10} y no se encontró coincidencia en Hoja1. Escritura BLOQUEADA.`;
+                console.error(`[MS Graph Blindaje] 🛑 ${msg}`);
+                const nowMs = Date.now();
+                if (!global.__lastGraphMismatchAlertAt || (nowMs - global.__lastGraphMismatchAlertAt) > 30 * 60 * 1000) {
+                    global.__lastGraphMismatchAlertAt = nowMs;
+                    if (global.client && typeof global.client.sendMessage === 'function') {
+                        global.client.sendMessage('120363427163636523@g.us', `🛑 *[BLINDAJE ONEDRIVE — ESCRITURA BLOQUEADA]*\n\n${msg}`, { sendSeen: false }).catch(() => {});
+                    }
+                }
+                const err = new Error(msg);
+                err.code = 'IDENTITY_MISMATCH';
+                throw err;
+            }
         }
     }
 
@@ -329,7 +374,7 @@ async function writeRowToGraphDirect(rowNumber, updates) {
     }
 
     // 4. Guardar fila actualizada vía PATCH
-    const patchRes = await fetch(rowUrl, {
+    const patchRes = await fetch(targetRowUrl, {
         method: 'PATCH',
         headers: {
             Authorization: `Bearer ${token}`,
@@ -339,10 +384,10 @@ async function writeRowToGraphDirect(rowNumber, updates) {
     });
     const patchJson = await patchRes.json();
     if (!patchRes.ok) {
-        throw new Error(`Error guardando fila ${rowNumber} en Graph: ${patchJson.error ? patchJson.error.message : patchRes.statusText}`);
+        throw new Error(`Error guardando fila ${targetRowNumber} en Graph: ${patchJson.error ? patchJson.error.message : patchRes.statusText}`);
     }
 
-    console.log(`[MS Graph Direct Write] ✅ Fila ${rowNumber} escrita exitosamente en Excel Online.`);
+    console.log(`[MS Graph Direct Write] ✅ Fila ${targetRowNumber} escrita exitosamente en Excel Online.`);
     return patchJson;
 }
 
@@ -1344,6 +1389,7 @@ async function updateExcelData(rowNumber, updates, options = {}) {
       ? rawDataCache.find(r => r && Number(r._rowNumber || r.rowNumber) === Number(rowNumber))
       : null;
     const expectedPhoneForGuard = cachedRow?.numero || cachedRow?.Numero || cachedRow?.Column1 || '';
+    const expectedPlatformForGuard = cachedRow?.Streaming || cachedRow?.streaming || '';
 
     if (USE_MARIADB_INVENTORY) {
       dbResult = await updateInventorySlot(rowNumber, updates);
@@ -1351,7 +1397,8 @@ async function updateExcelData(rowNumber, updates, options = {}) {
 
     const graphUpdates = {
       ...updates,
-      ...(expectedPhoneForGuard && !updates._expectedPhone ? { _expectedPhone: expectedPhoneForGuard } : {})
+      ...(expectedPhoneForGuard && !updates._expectedPhone ? { _expectedPhone: expectedPhoneForGuard } : {}),
+      ...(expectedPlatformForGuard && !updates._expectedPlatform ? { _expectedPlatform: expectedPlatformForGuard } : {})
     };
 
     // Modo rápido por defecto cuando MariaDB está activo (salvo que se pida { syncGraphNow: true }):
