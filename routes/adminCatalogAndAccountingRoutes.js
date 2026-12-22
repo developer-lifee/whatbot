@@ -975,7 +975,7 @@ app.post('/api/public/bot-demo/chat', express.json(), async (req, res) => {
         if (isNaN(currentRemaining) || currentRemaining <= 0) {
             return res.json({
                 success: true,
-                reply: "🎉 ¡Has completado tus 20 mensajes de prueba gratuita!\n\nTu bot ya aprendió las reglas de tu negocio y está listo para atender en tu WhatsApp oficial 24/7 sin dejar a nadie en visto.\n\n👉 Activa tu Plan Starter por solo $10.000 COP/mes (incluye 50 mensajes IA + respuestas automáticas ilimitadas).",
+                reply: "🎉 ¡Has completado tus mensajes de prueba gratuita!\n\nTu bot ya aprendió tus reglas y está listo para atender en tu WhatsApp oficial 24/7.\n\n🔥 Tarifa Early User (-33%):\n• Bot Personal / Recordatorios / Desvío: *$10.000 COP/mes* (≈ $3 USD)\n• Negocio Esencial: ~~$90.000~~ *$60.000 COP/mes* (≈ $17 USD)\n\n👉 Actívalo ahora en https://sheerit.co/software",
                 remaining: 0,
                 isLimitReached: true
             });
@@ -1060,17 +1060,28 @@ REGLAS DE RESPUESTA EN WHATSAPP:
                 lead.remaining = nextRemaining;
                 lead.updatedAt = new Date().toISOString();
 
+                // Aviso suave en 5 mensajes restantes (Early User -33%)
+                if (nextRemaining === 5 && !lead.fiveLeftOfferSent) {
+                    lead.fiveLeftOfferSent = true;
+                    const softNotice = `⏳ Te quedan *5 mensajes* gratis de prueba.\n\nSi te gustó cómo responde *${botName}*, puedes dejarlo activo hoy con tarifa *Early User (-33%)*:\n• Personal / Recordatorios: *$10.000/mes*\n• Negocio: *$60.000/mes* (≈ $17 USD)\n👉 https://sheerit.co/software`;
+                    reply = `${reply ? reply.trim() : ''}\n\n---\n${softNotice}`;
+                }
+
                 // Si se le acabaron los 20 mensajes y no se le ha enviado la oferta
                 if (nextRemaining === 0 && !lead.offerSent) {
                     lead.offerSent = true;
                     // Enviar WhatsApp al cliente si client está activo
                     if (ctx.getClient() && ctx.getClient().sendMessage) {
                         const targetChatId = `${normalizedPhone}@c.us`;
-                        const autoOfferText = `¡Hola ${botName}! 👋\n\n🎉 Vimos que acabas de configurar y probar tu bot de WhatsApp para *${personaConfig.name || 'tu negocio'}* en Sheerit.\n\nTus 20 mensajes de prueba gratuita terminaron con éxito. 🚀\n\n¿Te gustaría dejarlo conectado 24/7 a tu WhatsApp oficial por solo *$10.000 COP al mes*? Responde a este mensaje y un asesor te lo activará de una vez.`;
+                        const isPersonal = botType === 'pareja' || botType === 'recordatorios';
+                        const offerLine = isPersonal
+                            ? `por solo *$10.000 COP al mes* (≈ $3 USD)`
+                            : `con tarifa *Early User (-33%)* desde *$60.000 COP al mes* (antes $90.000 · ≈ $17 USD)`;
+                        const autoOfferText = `¡Hola ${botName}! 👋\n\n🎉 Vimos que acabas de configurar y probar tu bot de WhatsApp en Sheerit.\n\nTus 20 mensajes de prueba gratuita terminaron con éxito. 🚀\n\n¿Te gustaría dejarlo conectado 24/7 a tu WhatsApp oficial ${offerLine}?\n👉 Actívalo aquí: https://sheerit.co/software o responde a este mensaje y un asesor te ayuda de una vez.`;
                         ctx.getClient().sendMessage(targetChatId, autoOfferText).catch(err => console.error("Error enviando oferta automática WhatsApp:", err.message));
 
                         // Notificar a asesores en grupo de ventas / errores
-                        const adminNotice = `🔥 *NUEVO PROSPECTO BOT WHATSAPP*\n- Cliente: +${normalizedPhone}\n- Propósito: ${botType} (${botName})\n- Acaba de agotar sus 20 mensajes de prueba.\n- Oferta de Plan Starter ($10k) enviada automáticamente. ¡Hacer seguimiento y venta cruzada!`;
+                        const adminNotice = `🔥 *NUEVO PROSPECTO BOT WHATSAPP*\n- Cliente: +${normalizedPhone}\n- Propósito: ${botType} (${botName})\n- Acaba de agotar sus 20 mensajes de prueba.\n- Oferta Early User enviada automáticamente. ¡Hacer seguimiento!`;
                         ctx.getClient().sendMessage('120363427163636523@g.us', adminNotice).catch(() => {});
                     }
                 }
