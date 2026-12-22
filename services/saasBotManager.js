@@ -1214,7 +1214,7 @@ Responde ÚNICAMENTE con el objeto JSON.`;
 function getColombiaDateTimeContext() {
   try {
     const now = new Date();
-    const dateStr = new Intl.DateTimeFormat('es-CO', {
+    const fmtFull = new Intl.DateTimeFormat('es-CO', {
       timeZone: 'America/Bogota',
       weekday: 'long',
       year: 'numeric',
@@ -1223,8 +1223,22 @@ function getColombiaDateTimeContext() {
       hour: '2-digit',
       minute: '2-digit',
       hour12: true
-    }).format(now);
-    return `FECHA Y HORA ACTUAL EN COLOMBIA (America/Bogota): ${dateStr}.`;
+    });
+    const fmtDay = new Intl.DateTimeFormat('es-CO', {
+      timeZone: 'America/Bogota',
+      weekday: 'long',
+      day: 'numeric',
+      month: 'long'
+    });
+    const tomorrow = new Date(now.getTime() + 86400000);
+    const dayAfter = new Date(now.getTime() + 2 * 86400000);
+    return (
+      `FECHA Y HORA ACTUAL EN COLOMBIA (America/Bogota): ${fmtFull.format(now)}.\n` +
+      `REFERENCIA DE CALENDARIO RELATIVO:\n` +
+      `- HOY = ${fmtDay.format(now)}\n` +
+      `- MAÑANA = ${fmtDay.format(tomorrow)}\n` +
+      `- PASADO MAÑANA = ${fmtDay.format(dayAfter)}`
+    );
   } catch {
     return '';
   }
@@ -1279,7 +1293,8 @@ Reglas para decidir:
 4. Si el cliente responde de forma breve afirmativa o negativa ("Sí", "Dale", "Sí, porfa", "Claro", "No"), interprétalo como respuesta directa a la pregunta o invitación descrita en la última nota de voz del historial y avanza al siguiente paso del flujo.
 5. No repitas un audio_id que ya fue enviado en el turno inmediatamente anterior del historial, salvo que el cliente vuelva a pedir explícitamente esa misma información.
 6. Si el cliente pide hablar con un asesor humano o el caso debe derivarse a revisión humana sin respuesta automática, usa "mode": "handoff", deja "audio_ids": [] y "reply_text": "".
-7. Conserva en memoria la cantidad o promoción elegida por el cliente en turnos anteriores (ej. "la promoción de los tres" = 3 unidades) y cotízala directamente sin reenviar audios de cobertura si no preguntó por cobertura. Si el precio/total ya fue informado y el cliente confirma la compra, pide únicamente los datos pendientes.`
+7. Conserva en memoria la cantidad o promoción elegida por el cliente en turnos anteriores (ej. "la promoción de los tres" = 3 unidades) y cotízala directamente sin reenviar audios de cobertura si no preguntó por cobertura. Si el precio/total ya fue informado y el cliente confirma la compra, pide únicamente los datos pendientes.
+8. VALIDACIÓN ESTRICTA DE CALENDARIO Y DÍAS SIN REPARTO: Antes de seleccionar un audio, contrasta lo que dice su título/descripción con la REFERENCIA DE CALENDARIO RELATIVO (HOY, MAÑANA, PASADO MAÑANA) y las reglas de operación del negocio. Si un audio dice "mañana", "pasado mañana", "hoy" o un día específico que coincida con un día NO hábil o sin reparto (ej. domingo), NO elijas ese audio: usa "mode": "text", deja "audio_ids": [] y responde aclarando con precisión el siguiente día hábil de entrega.`
   ].filter(Boolean).join('\n\n');
 
   const llmMessages = [
