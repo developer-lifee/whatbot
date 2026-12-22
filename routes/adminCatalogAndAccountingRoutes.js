@@ -1168,19 +1168,104 @@ app.get('/api/admin/click-heatmap', async (req, res) => {
         const { page, device, timeframe } = req.query;
         const pagePath = page || '/';
         const timeFilter = getTimeframeFilter(timeframe, 'clicked_at');
-        let query = `SELECT x_pct, y_pct, element_selector, screen_width, screen_height, clicked_at FROM page_clicks WHERE page_path = ? AND ${timeFilter}`;
-        const params = [pagePath];
-
+        let deviceWhere = '';
         if (device === 'mobile') {
-            query += ' AND (screen_width IS NULL OR screen_width < 768)';
+            deviceWhere = ' AND (screen_width IS NULL OR screen_width < 768)';
         } else if (device === 'desktop') {
-            query += ' AND screen_width >= 768';
+            deviceWhere = ' AND screen_width >= 768';
         }
 
-        query += ' ORDER BY clicked_at DESC LIMIT 2000';
+        const [clicks] = await pool.query(
+            `SELECT x_pct, y_pct, element_selector, screen_width, screen_height, clicked_at
+             FROM page_clicks
+             WHERE page_path = ? AND ${timeFilter}${deviceWhere}
+             ORDER BY clicked_at DESC LIMIT 2000`,
+            [pagePath]
+        );
 
-        const [clicks] = await pool.query(query, params);
-        res.json({ clicks });
+        // Resumen real sin el tope de LIMIT 2000
+        const [[totalsRow]] = await pool.query(
+            `SELECT COUNT(*) AS total_clicks,
+                    SUM(CASE WHEN screen_width IS NULL OR screen_width < 768 THEN 1 ELSE 0 END) AS mobile_clicks,
+                    SUM(CASE WHEN screen_width >= 768 THEN 1 ELSE 0 END) AS desktop_clicks
+             FROM page_clicks
+             WHERE page_path = ? AND ${timeFilter}`,
+            [pagePath]
+        );
+
+        // Top elementos clickeados en esta página
+        const [elementRows] = await pool.query(
+            `SELECT COALESCE(NULLIF(TRIM(element_selector), ''), 'Área General de Página') AS raw_element,
+                    COUNT(*) AS total_clicks,
+                    SUM(CASE WHEN screen_width IS NULL OR screen_width < 768 THEN 1 ELSE 0 END) AS mobile_clicks,
+                    SUM(CASE WHEN screen_width >= 768 THEN 1 ELSE 0 END) AS desktop_clicks
+             FROM page_clicks
+             WHERE page_path = ? AND ${timeFilter}${deviceWhere}
+             GROUP BY raw_element
+             ORDER BY total_clicks DESC
+             LIMIT 15`,
+            [pagePath]
+        );
+
+        const isDeadTarget = (raw) => {
+            const lower = String(raw || '').toLowerCase().trim();
+            if (!lower || lower === 'área general de página' || lower === 'body' || lower === 'html' || lower === 'main' || lower === 'section') return true;
+            if (lower === 'svg' || lower === 'path' || lower === 'div' || lower === 'span' || lower === 'p' || lower === 'h1' || lower === 'h2' || lower === 'h3' || lower === 'img') return true;
+            return /^div(\.[a-z0-9_-]+)?$|^span(\.[a-z0-9_-]+)?$|^section(\.[a-z0-9_-]+)?$/.test(lower);
+        };
+
+        let deadClicksInSample = 0;
+        const rageCountBySelector = new Map();
+        const bucketsByKey = new Map();
+
+        // Detección de rage clicks (3+ clics en el mismo selector y ancho similar dentro de 2s)
+        const sortedForRage = [...clicks].sort((a, b) => new Date(a.clicked_at).getTime() - new Date(b.clicked_at).getTime());
+        for (const c of sortedForRage) {
+            const sel = String(c.element_selector || '').trim() || 'Área General de Página';
+            if (isDeadTarget(sel)) deadClicksInSample++;
+            const bucketKey = `${sel}::${c.screen_width || 0}`;
+            const ts = new Date(c.clicked_at).getTime();
+            if (!bucketsByKey.has(bucketKey)) bucketsByKey.set(bucketKey, []);
+            const arr = bucketsByKey.get(bucketKey);
+            while (arr.length && ts - arr[0] > 2000) arr.shift();
+            arr.push(ts);
+            if (arr.length === 3) {
+                rageCountBySelector.set(sel, (rageCountBySelector.get(sel) || 0) + 1);
+            }
+        }
+
+        const topElements = elementRows.map(r => {
+            const sel = String(r.raw_element || 'Área General de Página');
+            return {
+                element: sel,
+                total_clicks: Number(r.total_clicks || 0),
+                mobile_clicks: Number(r.mobile_clicks || 0),
+                desktop_clicks: Number(r.desktop_clicks || 0),
+                is_dead_target: isDeadTarget(sel),
+                rage_bursts: rageCountBySelector.get(sel) || 0
+            };
+        });
+
+        const rageClicks = Array.from(rageCountBySelector.entries())
+            .map(([element, bursts]) => ({ element, bursts }))
+            .sort((a, b) => b.bursts - a.bursts)
+            .slice(0, 10);
+
+        const deadClickPct = clicks.length > 0
+            ? Math.round((deadClicksInSample / clicks.length) * 1000) / 10
+            : 0;
+
+        res.json({
+            clicks,
+            totalClicksInPeriod: Number(totalsRow?.total_clicks || 0),
+            deviceBreakdown: {
+                mobile: Number(totalsRow?.mobile_clicks || 0),
+                desktop: Number(totalsRow?.desktop_clicks || 0)
+            },
+            topElements,
+            rageClicks,
+            deadClickPct
+        });
     } catch (e) {
         console.error('Error fetching admin click heatmap:', e.message);
         res.status(500).json({ error: e.message });

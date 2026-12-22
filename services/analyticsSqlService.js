@@ -443,45 +443,115 @@ async function getDeepDataMinesAnalytics({ days = 90 } = {}) {
   }
 
   // =========================================================================
-  // MINA 1: MAPA DE CALOR DE MENSAJES Y SOPORTE
+  // MINA 1: MAPA DE CALOR DE MENSAJES Y SOPORTE (1:1 REALES + COBERTURA)
   // =========================================================================
   const [msgHeatmapRows] = await pool.query(
     `SELECT DAYOFWEEK(created_at) AS dow, HOUR(created_at) AS hr, COUNT(*) AS cnt
      FROM messages
-     WHERE is_from_me = 0 AND created_at >= DATE_SUB(NOW(), INTERVAL ? DAY)
+     WHERE is_from_me = 0
+       AND chat_id NOT LIKE '%@g.us'
+       AND chat_id != 'status@broadcast'
+       AND created_at >= DATE_SUB(NOW(), INTERVAL ? DAY)
      GROUP BY dow, hr`,
     [safeDays]
   ).catch(() => [[]]);
+
+  const [excludedGrpRows] = await pool.query(
+    `SELECT COUNT(*) AS cnt
+     FROM messages
+     WHERE is_from_me = 0
+       AND (chat_id LIKE '%@g.us' OR chat_id = 'status@broadcast')
+       AND created_at >= DATE_SUB(NOW(), INTERVAL ? DAY)`,
+    [safeDays]
+  ).catch(() => [[{ cnt: 0 }]]);
+  const excludedGroupMessages = Number(excludedGrpRows?.[0]?.cnt || 0);
 
   const [ticketHeatmapRows] = await pool.query(
-    `SELECT DAYOFWEEK(resolvedAt) AS dow, HOUR(resolvedAt) AS hr, COUNT(*) AS cnt
+    `SELECT DAYOFWEEK(COALESCE(claimedAt, resolvedAt)) AS dow,
+            HOUR(COALESCE(claimedAt, resolvedAt)) AS hr,
+            COUNT(*) AS cnt,
+            AVG(CASE WHEN durationSeconds BETWEEN 10 AND 14400 THEN durationSeconds END) AS avgDurSec
      FROM resolved_tickets_log
-     WHERE resolvedAt >= DATE_SUB(NOW(), INTERVAL ? DAY)
+     WHERE COALESCE(claimedAt, resolvedAt) >= DATE_SUB(NOW(), INTERVAL ? DAY)
      GROUP BY dow, hr`,
     [safeDays]
   ).catch(() => [[]]);
 
+  // Última semana vigente en agent_schedules para superponer cobertura real
+  const [latestWeekRows] = await pool.query(
+    `SELECT week_start FROM agent_schedules ORDER BY week_start DESC LIMIT 1`
+  ).catch(() => [[]]);
+  const coverageWeekStart = latestWeekRows?.[0]?.week_start || null;
+  let scheduleRows = [];
+  if (coverageWeekStart) {
+    const [sRows] = await pool.query(
+      `SELECT agent_id, day_of_week, start_time, end_time, break_type, break_start
+       FROM agent_schedules
+       WHERE week_start = ?`,
+      [coverageWeekStart]
+    ).catch(() => [[]]);
+    scheduleRows = sRows || [];
+  }
+
   const daysOrder = [
-    { dow: 2, label: 'Lun' },
-    { dow: 3, label: 'Mar' },
-    { dow: 4, label: 'Mié' },
-    { dow: 5, label: 'Jue' },
-    { dow: 6, label: 'Vie' },
-    { dow: 7, label: 'Sáb' },
-    { dow: 1, label: 'Dom' }
+    { dow: 2, schedDow: 1, label: 'Lun' },
+    { dow: 3, schedDow: 2, label: 'Mar' },
+    { dow: 4, schedDow: 3, label: 'Mié' },
+    { dow: 5, schedDow: 4, label: 'Jue' },
+    { dow: 6, schedDow: 5, label: 'Vie' },
+    { dow: 7, schedDow: 6, label: 'Sáb' },
+    { dow: 1, schedDow: 0, label: 'Dom' }
   ];
+
+  const parseHourFloat = (hhmm) => {
+    if (!hhmm || typeof hhmm !== 'string') return null;
+    const parts = hhmm.split(':');
+    if (parts.length < 2) return null;
+    const h = Number(parts[0]);
+    const m = Number(parts[1]);
+    if (Number.isNaN(h) || Number.isNaN(m)) return null;
+    return h + m / 60;
+  };
+
+  const coverageGrid = new Map();
+  daysOrder.forEach(d => {
+    coverageGrid.set(d.dow, new Array(24).fill(0));
+  });
+  const schedDowToMysqlDow = new Map(daysOrder.map(d => [d.schedDow, d.dow]));
+
+  for (const s of scheduleRows) {
+    const mysqlDow = schedDowToMysqlDow.get(Number(s.day_of_week));
+    if (!mysqlDow || !coverageGrid.has(mysqlDow)) continue;
+    const startH = parseHourFloat(s.start_time);
+    const endH = parseHourFloat(s.end_time);
+    if (startH === null || endH === null) continue;
+    const bStart = parseHourFloat(s.break_start);
+    const bLen = s.break_type === 'lunch_120' ? 2 : (s.break_type === 'lunch_60' ? 1 : (s.break_type === 'break_30' ? 0.5 : 0));
+    const arr = coverageGrid.get(mysqlDow);
+    for (let hr = 0; hr < 24; hr++) {
+      const slotMid = hr + 0.5;
+      if (slotMid < startH || slotMid > endH) continue;
+      if (bStart !== null && bLen > 0 && slotMid >= bStart && slotMid < bStart + bLen) continue;
+      arr[hr] += 1;
+    }
+  }
 
   const msgGrid = new Map();
   const tktGrid = new Map();
+  const durGrid = new Map();
   daysOrder.forEach(d => {
     msgGrid.set(d.dow, new Array(24).fill(0));
     tktGrid.set(d.dow, new Array(24).fill(0));
+    durGrid.set(d.dow, new Array(24).fill(null));
   });
 
   const msgByHour = new Array(24).fill(0);
   const tktByHour = new Array(24).fill(0);
+  const covByHour = new Array(24).fill(0);
   let totalIncomingMessages = 0;
   let totalResolvedTickets = 0;
+  let totalCoveredMessages = 0;
+  let totalUncoveredMessages = 0;
   let maxCellValue = 0;
 
   for (const r of msgHeatmapRows) {
@@ -492,6 +562,8 @@ async function getDeepDataMinesAnalytics({ days = 90 } = {}) {
       msgGrid.get(dow)[hr] += cnt;
       msgByHour[hr] += cnt;
       totalIncomingMessages += cnt;
+      if (coverageGrid.get(dow)[hr] > 0) totalCoveredMessages += cnt;
+      else totalUncoveredMessages += cnt;
       if (msgGrid.get(dow)[hr] > maxCellValue) maxCellValue = msgGrid.get(dow)[hr];
     }
   }
@@ -504,26 +576,53 @@ async function getDeepDataMinesAnalytics({ days = 90 } = {}) {
       tktGrid.get(dow)[hr] += cnt;
       tktByHour[hr] += cnt;
       totalResolvedTickets += cnt;
+      if (r.avgDurSec != null && !Number.isNaN(Number(r.avgDurSec))) {
+        durGrid.get(dow)[hr] = Math.round((Number(r.avgDurSec) / 60) * 10) / 10;
+      }
     }
   }
 
   let peakDay = 'Lun';
   let peakDayCount = -1;
+  const uncoveredCandidates = [];
   const heatmapMatrix = daysOrder.map(d => {
     const hours = msgGrid.get(d.dow);
+    const coverage = coverageGrid.get(d.dow);
+    const avgDurationMin = durGrid.get(d.dow);
+    const tickets = tktGrid.get(d.dow);
+    for (let hr = 0; hr < 24; hr++) {
+      if (coverage[hr] > 0) covByHour[hr] += coverage[hr];
+      if (coverage[hr] === 0 && hours[hr] > 0) {
+        uncoveredCandidates.push({
+          day: d.label,
+          hour: `${String(hr).padStart(2, '0')}:00`,
+          messages: hours[hr],
+          tickets: tickets[hr]
+        });
+      }
+    }
     const total = hours.reduce((acc, v) => acc + v, 0);
     if (total > peakDayCount) {
       peakDayCount = total;
       peakDay = d.label;
     }
-    return { day: d.label, hours, total };
+    return { day: d.label, hours, coverage, tickets, avgDurationMin, total };
   });
+
+  const uncoveredPeakSlots = uncoveredCandidates
+    .sort((a, b) => b.messages - a.messages)
+    .slice(0, 6);
+
+  const coveragePct = totalIncomingMessages > 0
+    ? Math.round((totalCoveredMessages / totalIncomingMessages) * 1000) / 10
+    : 0;
 
   let peakHourIdx = 0;
   let peakHourCount = -1;
   const hourlyComparison = Array.from({ length: 24 }, (_, hr) => {
     const messages = msgByHour[hr];
     const tickets = tktByHour[hr];
+    const coveredDays = covByHour[hr];
     if (messages > peakHourCount) {
       peakHourCount = messages;
       peakHourIdx = hr;
@@ -531,7 +630,8 @@ async function getDeepDataMinesAnalytics({ days = 90 } = {}) {
     return {
       hour: `${String(hr).padStart(2, '0')}h`,
       messages,
-      tickets
+      tickets,
+      coveredDays
     };
   });
 
@@ -1037,7 +1137,13 @@ async function getDeepDataMinesAnalytics({ days = 90 } = {}) {
     daysWindow: safeDays,
     supportHeatmap: {
       totalIncomingMessages,
+      excludedGroupMessages,
       totalResolvedTickets,
+      totalCoveredMessages,
+      totalUncoveredMessages,
+      coveragePct,
+      coverageWeekStart,
+      uncoveredPeakSlots,
       peakDay,
       peakHour,
       maxCellValue,
