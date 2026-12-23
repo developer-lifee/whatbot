@@ -1752,6 +1752,7 @@ function registerClaudeWorkspaceRoutes(app) {
         defaultModel,
         backupKeysCount: backups.length,
         backupMaskedKeys: backups.map(maskApiKey),
+        usdToCop: USD_TO_COP,
         models: CLAUDE_MODELS
       });
     } catch (err) {
@@ -3983,9 +3984,9 @@ async function provisionClaudeWorkspaceAccount({
     ? new Date(Date.now() + 48 * 3600 * 1000)
     : new Date(Date.now() + safeMonths * 30 * 86400000);
   const resolvedBudgetUsd = isDemoPlan
-    ? 1.90
+    ? 2.10
     : (safePrice <= 60000 ? DEFAULT_MONTHLY_BUDGET_USD : Number((safePrice / USD_TO_COP).toFixed(2)));
-  const finalPlanName = isDemoPlan ? 'Claude Demo 48h ($8k)' : 'Claude Personal 60K';
+  const finalPlanName = isDemoPlan ? 'Claude Demo 48h ($7.3k)' : 'Claude Personal 60K';
   const finalDailyLimit = isDemoPlan ? 120 : 2000;
   const defaultModels = isDemoPlan
     ? JSON.stringify(['claude-sonnet-5-6', 'claude-haiku-5-5', 'claude-opus-5-6', 'claude-fable-5-2'])

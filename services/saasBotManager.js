@@ -1008,7 +1008,7 @@ function getGeminiKeys() {
 const DEEPSEEK_PRICE_INPUT_MISS_PER_M = 0.27;
 const DEEPSEEK_PRICE_INPUT_HIT_PER_M = 0.07;
 const DEEPSEEK_PRICE_OUTPUT_PER_M = 1.10;
-const DEFAULT_USD_TO_COP = 4200;
+const DEFAULT_USD_TO_COP = 3475;
 
 function computeAiCostUsd(provider, promptTokens, cachedTokens, completionTokens) {
   const p = Math.max(0, Number(promptTokens) || 0);
