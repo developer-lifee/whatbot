@@ -1519,6 +1519,19 @@ async function handleAdvisorErrorReport(message, client, userStates) {
         let accountsFound = [];
         let stockAvailable = null;
         let diagnosticNotes = [];
+        try {
+            const { buildComplexCaseContext, formatComplexCaseContextForPrompt } = require('./services/complexCaseContextService');
+            const targetPhone = extractedInfo.clientPhone || '';
+            if (targetPhone && String(targetPhone).replace(/\D/g, '').length >= 7) {
+                const autoCtx = await buildComplexCaseContext({ phone: targetPhone, limitMessages: 12 });
+                const formattedAutoCtx = formatComplexCaseContextForPrompt(autoCtx);
+                if (formattedAutoCtx) {
+                    diagnosticNotes.push(`--- CONTEXTO AUTOMÁTICO BD + CHAT ---\n${formattedAutoCtx}\n--- FIN CONTEXTO AUTOMÁTICO ---`);
+                }
+            }
+        } catch (autoCtxErr) {
+            console.warn('[ErrorDiagnostic] No se pudo armar contexto automático BD/chat:', autoCtxErr.message);
+        }
         let catalogPlatform = null;
 
         const INVALID_PLATFORMS = ['WHATSAPP', 'GENERAL', 'BOT', 'SOPORTE', 'CHAT', 'DESCONOCIDO', 'N/A'];

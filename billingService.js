@@ -1557,7 +1557,7 @@ async function processCheckPrices(message, userId, userStates, inputToUse = "", 
         let accountsToProcess = validUserAccounts;
 
         // Detección de múltiples plataformas en la entrada del usuario (ej: "disney y spotify")
-        const platformKeywords = ['netflix', 'disney', 'max', 'hbo', 'prime', 'amazon', 'spotify', 'youtube', 'apple', 'crunchyroll', 'vix', 'paramount', 'canva', 'chatgpt', 'gpt', 'claude', 'gemini', 'microsoft'];
+        const platformKeywords = ['netflix', 'disney', 'max', 'hbo', 'prime', 'amazon', 'spotify', 'youtube', 'apple', 'crunchyroll', 'crunchy', 'vix', 'paramount', 'canva', 'chatgpt', 'gpt', 'claude', 'gemini', 'microsoft'];
         const inputLower = (inputToUse || "").toLowerCase();
         const matchedKeywords = platformKeywords.filter(p => inputLower.includes(p) || (detectedPlatform && detectedPlatform.toLowerCase().includes(p)));
 
