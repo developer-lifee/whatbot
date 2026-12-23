@@ -5016,6 +5016,7 @@ app.post('/api/admin/chat-messages/send-media', express.json({ limit: '10mb' }),
         }
 
         const targetChatId = await resolveJidForPhone(phone);
+        const { MessageMedia } = require('whatsapp-web.js');
         const media = MessageMedia.fromFilePath(absPath);
         await client.sendMessage(targetChatId, media, caption ? { caption: String(caption) } : undefined);
 
