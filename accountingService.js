@@ -881,6 +881,143 @@ async function getRefunds(filters = {}) {
   return rows;
 }
 
+async function lookupLastVerifiedPayment(phone, platform = '') {
+  const digits = String(phone || '').replace(/\D/g, '');
+  const p10 = digits.slice(-10);
+  if (p10.length < 7) return null;
+  const platClean = String(platform || '').trim().toUpperCase();
+  try {
+    const [rows] = await pool.query(
+      `SELECT id, client_name, platform, amount, duration_months, receipt_date, created_at
+       FROM validated_payments_log
+       WHERE REPLACE(REPLACE(REPLACE(COALESCE(phone, ''), ' ', ''), '+', ''), '-', '') LIKE ?
+       ORDER BY id DESC
+       LIMIT 10`,
+      [`%${p10}%`]
+    );
+    if (!rows || rows.length === 0) return null;
+    const platMatch = platClean
+      ? rows.find(r => String(r.platform || '').toUpperCase().includes(platClean) || platClean.includes(String(r.platform || '').toUpperCase()))
+      : null;
+    const picked = platMatch || rows[0];
+    return {
+      id: picked.id,
+      client_name: picked.client_name,
+      platform: picked.platform,
+      amount: Number(picked.amount) || 0,
+      duration_months: Number(picked.duration_months) || 1,
+      receipt_date: picked.receipt_date
+    };
+  } catch (err) {
+    console.warn('[Refunds] Error consultando validated_payments_log:', err.message);
+    return null;
+  }
+}
+
+async function updateRefund(id, data, waClient = null) {
+  await ensureRefundsTable();
+  const refundId = Number(id);
+  if (!Number.isFinite(refundId) || refundId <= 0) {
+    throw new Error('ID de reembolso inválido.');
+  }
+  const [[existing]] = await pool.query('SELECT * FROM refunds_log WHERE id = ? LIMIT 1', [refundId]);
+  if (!existing) {
+    throw new Error(`No se encontró el reembolso #${refundId}.`);
+  }
+
+  const customerName = String(data.customer_name ?? existing.customer_name ?? '').trim();
+  const customerPhone = String(data.customer_phone ?? existing.customer_phone ?? '').trim();
+  const platform = String(data.platform ?? existing.platform ?? '').trim().toUpperCase();
+  const reason = String(data.reason ?? existing.reason ?? '').trim();
+  if (!customerName || !platform || !reason) {
+    throw new Error('Completa cliente, plataforma y razón del reembolso.');
+  }
+
+  const origAmt = Math.max(0, Number(data.original_amount ?? existing.original_amount) || 0);
+  const totalDays = Math.max(1, Number(data.total_days) || Math.max(30, Number(existing.days_used || 0) + Number(existing.days_refunded || 0)) || 30);
+  const usedDays = Math.max(0, Math.min(totalDays, Number(data.days_used ?? existing.days_used) || 0));
+  const rule = ['proportional', 'full', 'manual'].includes(data.rule_applied) ? data.rule_applied : (existing.rule_applied || 'proportional');
+  const daysRefunded = rule === 'full' ? totalDays : Math.max(0, totalDays - usedDays);
+
+  let grossAmount = 0;
+  if (rule === 'full') {
+    grossAmount = Math.round(origAmt);
+  } else if (rule === 'manual') {
+    grossAmount = Math.max(0, Math.round(Number(data.manual_amount ?? existing.gross_refund_amount) || 0));
+  } else {
+    grossAmount = Math.round(origAmt * (daysRefunded / totalDays));
+  }
+  if (grossAmount <= 0) {
+    throw new Error('El monto bruto del reembolso debe ser mayor a $0 COP.');
+  }
+
+  const apply4x1000 = data.apply_4x1000 !== false && data.apply_4x1000 !== 0 && data.apply_4x1000 !== 'false';
+  const fee4x1000 = apply4x1000 ? Math.round(grossAmount * 0.004) : 0;
+  const netAmount = Math.max(0, grossAmount - fee4x1000);
+  const paymentMethod = String(data.payment_method ?? existing.payment_method ?? 'Nequi / Transferencia').trim();
+  const editedBy = String(data.registered_by || data.edited_by || 'Admin').trim();
+
+  await pool.query(
+    `UPDATE refunds_log
+     SET customer_name = ?, customer_phone = ?, platform = ?, original_amount = ?,
+         days_used = ?, days_refunded = ?, rule_applied = ?, apply_4x1000 = ?,
+         fee_4x1000 = ?, gross_refund_amount = ?, net_refund_amount = ?,
+         reason = ?, payment_method = ?
+     WHERE id = ?`,
+    [
+      customerName,
+      customerPhone || null,
+      platform,
+      origAmt,
+      usedDays,
+      daysRefunded,
+      rule,
+      apply4x1000 ? 1 : 0,
+      fee4x1000,
+      grossAmount,
+      netAmount,
+      reason,
+      paymentMethod,
+      refundId
+    ]
+  );
+
+  if (existing.cash_flow_entry_id) {
+    const cfDesc = `Reembolso ${platform} - ${customerName}${customerPhone ? ` (${customerPhone})` : ''} | ${daysRefunded}d | ${apply4x1000 ? 'Con 4x1000' : 'Sin 4x1000'} | ${reason.slice(0, 100)} [Editado]`;
+    await pool.query(
+      'UPDATE cash_flow_entries SET amount = ?, description = ? WHERE id = ?',
+      [netAmount, cfDesc, existing.cash_flow_entry_id]
+    );
+  }
+
+  let whatsappNotified = false;
+  if (waClient && typeof waClient.sendMessage === 'function') {
+    const ruleLabel = rule === 'full' ? 'Total 100%' : rule === 'manual' ? 'Monto manual' : `Proporcional (${daysRefunded}/${totalDays} días)`;
+    const groupMsg =
+      `✏️ *REEMBOLSO CORREGIDO (#${refundId})*\n\n` +
+      `👤 *Cliente:* ${customerName}${customerPhone ? ` (${customerPhone})` : ''}\n` +
+      `📺 *Plataforma:* ${platform}\n` +
+      `📝 *Razón:* ${reason}\n\n` +
+      `📊 *Nuevo Cálculo:*\n` +
+      `• Antes: *$${Number(existing.net_refund_amount || 0).toLocaleString('es-CO')} COP*\n` +
+      `• Valor original: $${origAmt.toLocaleString('es-CO')} COP\n` +
+      `• Regla: ${ruleLabel} (${usedDays} usados → *${daysRefunded}d*)\n` +
+      `• Bruto: $${grossAmount.toLocaleString('es-CO')} COP\n` +
+      `• Descuento 4×1.000: ${apply4x1000 ? `-$${fee4x1000.toLocaleString('es-CO')} COP` : '$0'}\n` +
+      `✅ *NUEVO TOTAL NETO:* *$${netAmount.toLocaleString('es-CO')} COP*\n\n` +
+      `💳 *Medio:* ${paymentMethod} | *Editado por:* ${editedBy}`;
+    try {
+      await waClient.sendMessage(REFUNDS_GROUP_ID, groupMsg);
+      whatsappNotified = true;
+    } catch (waErr) {
+      console.warn('[Refunds] No se pudo enviar corrección al grupo reembolsos:', waErr.message);
+    }
+  }
+
+  const [[updated]] = await pool.query('SELECT * FROM refunds_log WHERE id = ? LIMIT 1', [refundId]);
+  return { success: true, refund: updated, whatsapp_notified: whatsappNotified };
+}
+
 async function deleteRefund(id) {
   await ensureRefundsTable();
   const [rows] = await pool.query('SELECT cash_flow_entry_id FROM refunds_log WHERE id = ? LIMIT 1', [id]);
@@ -2143,6 +2280,8 @@ module.exports = {
   deleteAccountRenewal,
   ensureRefundsTable,
   recordRefund,
+  updateRefund,
+  lookupLastVerifiedPayment,
   getRefunds,
   deleteRefund,
   getUsdToCopRate

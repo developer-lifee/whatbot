@@ -1779,6 +1779,28 @@ app.post('/api/admin/accounting/refunds/save', async (req, res) => {
     }
 });
 
+app.get('/api/admin/accounting/refunds/lookup-payment', async (req, res) => {
+    try {
+        const { phone, platform } = req.query;
+        const payment = await accountingService.lookupLastVerifiedPayment(phone, platform);
+        res.json({ success: true, payment });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.post('/api/admin/accounting/refunds/update', async (req, res) => {
+    try {
+        const { id, refundData } = req.body;
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
+        const waClient = typeof getClient === 'function' ? getClient() : null;
+        const result = await accountingService.updateRefund(id, refundData || {}, waClient);
+        res.json(result);
+    } catch (e) {
+        res.status(400).json({ success: false, error: e.message });
+    }
+});
+
 app.post('/api/admin/accounting/refunds/delete', async (req, res) => {
     try {
         const { id, password } = req.body;
