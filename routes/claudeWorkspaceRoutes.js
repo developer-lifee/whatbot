@@ -3983,13 +3983,13 @@ async function provisionClaudeWorkspaceAccount({
     ? new Date(Date.now() + 48 * 3600 * 1000)
     : new Date(Date.now() + safeMonths * 30 * 86400000);
   const resolvedBudgetUsd = isDemoPlan
-    ? 1.20
+    ? 1.90
     : (safePrice <= 60000 ? DEFAULT_MONTHLY_BUDGET_USD : Number((safePrice / USD_TO_COP).toFixed(2)));
-  const finalPlanName = isDemoPlan ? 'Claude Demo 48h' : 'Claude Personal 60K';
-  const finalDailyLimit = isDemoPlan ? 150 : 2000;
+  const finalPlanName = isDemoPlan ? 'Claude Demo 48h ($8k)' : 'Claude Personal 60K';
+  const finalDailyLimit = isDemoPlan ? 120 : 2000;
   const defaultModels = isDemoPlan
-    ? JSON.stringify(['claude-sonnet-5-6', 'claude-haiku-5-5'])
-    : JSON.stringify(['claude-sonnet-5-6', 'claude-haiku-5-5', 'claude-opus-5-6']);
+    ? JSON.stringify(['claude-sonnet-5-6', 'claude-haiku-5-5', 'claude-opus-5-6', 'claude-fable-5-2'])
+    : JSON.stringify(['claude-sonnet-5-6', 'claude-haiku-5-5', 'claude-opus-5-6', 'claude-fable-5-2']);
   const finalNotes = (notes || `Auto ${isDemoPlan ? 'Demo 48h ' : ''}(${paymentMethod}) - ${new Date().toISOString().slice(0, 10)}`).slice(0, 1000);
 
   const [ins] = await pool.query(
