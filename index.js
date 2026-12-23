@@ -2735,9 +2735,11 @@ app.get('/api/admin/tickets', async (req, res) => {
                 if (!pendingStates.includes(stateStr)) return null;
 
                 // Si el estado fue puesto por mensaje saliente del asesor (recordatorio/cobro manual)
-                // y el cliente aun NO ha respondido (clientWaitingSince es null), SOLO se excluye si NO está asignado a un asesor.
+                // y el cliente aun NO ha respondido (clientWaitingSince es null), SOLO se excluye si NO está asignado a un asesor
+                // y tampoco tiene un mensaje reciente del cliente sin resolver.
                 // Si ya está asignado a un asesor (state.agent), debe verse en "Mis Tickets" del asesor correspondiente.
-                if (typeof state === 'object' && state.waiting_human_mode === 'advisor' && !state.clientWaitingSince && !state.agent) {
+                const hasRecentClientMsg = typeof state === 'object' && state.lastMessageTime && !String(state.lastMessage || '').startsWith('🤖');
+                if (typeof state === 'object' && state.waiting_human_mode === 'advisor' && !state.clientWaitingSince && !state.agent && !hasRecentClientMsg) {
                     return null;
                 }
 
@@ -8352,8 +8354,16 @@ async function baseProcessIncomingMessage(messages) {
     );
     const effectiveMessages = nonEmptyMessages.length > 0 ? nonEmptyMessages : validMessages;
 
-    const message = effectiveMessages[effectiveMessages.length - 1];
-    let isMedia = effectiveMessages.some(m => m.hasMedia || m.type === 'image' || m.type === 'document');
+    const isOnlyEmojiText = (txt) => {
+        const clean = String(txt || '').trim();
+        return clean !== '' && /^[\p{Emoji}\s]+$/u.test(clean) && !/[a-zA-Z0-9]/.test(clean);
+    };
+    const mediaMessages = effectiveMessages.filter(m => m.hasMedia || m.type === 'image' || m.type === 'document');
+    const nonEmojiMessages = effectiveMessages.filter(m => m.body && m.body.trim() !== '' && !isOnlyEmojiText(m.body));
+    const message = mediaMessages.length > 0
+        ? mediaMessages[mediaMessages.length - 1]
+        : (nonEmojiMessages.length > 0 ? nonEmojiMessages[nonEmojiMessages.length - 1] : effectiveMessages[effectiveMessages.length - 1]);
+    let isMedia = mediaMessages.length > 0;
     const combinedBody = effectiveMessages.map(m => m.body || "").filter(b => b !== "").join("\n");
     message.combinedBody = combinedBody;
 
@@ -8821,6 +8831,11 @@ async function baseProcessIncomingMessage(messages) {
                 console.log(`[BOT MUTE] Detectada intervención manual para ${userId}. Silenciando bot.`);
             }
             const existingData = typeof currentStateData === 'object' ? currentStateData : {};
+            const preservedWaitingSince = existingData.clientWaitingSince || (
+                !existingData.agent && existingData.lastMessageTime && !String(existingData.lastMessage || '').startsWith('🤖')
+                    ? existingData.lastMessageTime
+                    : null
+            );
             const muteObj = {
                 ...existingData,
                 state: 'waiting_human',
@@ -8829,7 +8844,7 @@ async function baseProcessIncomingMessage(messages) {
                 claimedAt: resolveClaimedTimestamp(existingData),
                 lastHumanInteraction: Date.now(),
                 waiting_human_mode: 'advisor',
-                clientWaitingSince: null,
+                clientWaitingSince: preservedWaitingSince,
                 chatJid: userId,
                 realPhone: realPhone
             };
@@ -8856,11 +8871,12 @@ async function baseProcessIncomingMessage(messages) {
         return;
     }
 
-    // Ignorar mensajes que son exclusivamente emojis (pero PERMITIMOS números y letras)
-    const isEmojiOnly = /^[\p{Emoji}\s]+$/u.test(cleanBodyText);
-    const hasAlphaNumeric = /[a-zA-Z0-9]/.test(cleanBodyText);
+    // Ignorar mensajes que son exclusivamente emojis (pero PERMITIMOS números, letras y lotes con multimedia)
+    const textForEmojiCheck = (combinedBody && combinedBody.trim() !== "") ? combinedBody.trim() : cleanBodyText;
+    const isEmojiOnly = /^[\p{Emoji}\s]+$/u.test(textForEmojiCheck);
+    const hasAlphaNumeric = /[a-zA-Z0-9]/.test(textForEmojiCheck);
 
-    if (isEmojiOnly && !hasAlphaNumeric) {
+    if (!isMedia && !message.hasMedia && isEmojiOnly && !hasAlphaNumeric) {
         console.log(`[Ignorado] Mensaje solo contiene emojis de ${userId}.`);
         return;
     }
