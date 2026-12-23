@@ -2424,6 +2424,12 @@ async function handleAwaitingCobrosConfirmation(message, userId, userStates, pen
 
   if (!pendingData) {
     clearConfirmState();
+    const rawMsgBody = String((message && message.body) || '').toLowerCase();
+    const isGroupChat = String(userId || '').includes('@g.us');
+    const hasExplicitCall = /[@!]bot\b/i.test(rawMsgBody);
+    if (isGroupChat && !hasExplicitCall) {
+      return;
+    }
     await safeSend(message, '🤖 No hay cobros pendientes para confirmar.', userId, activeClient);
     return;
   }

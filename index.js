@@ -9299,8 +9299,7 @@ REGLAS:
     const cobrosLookupKey = originalChatJid || userId;
     const hasPendingCobrosConfirmation = Boolean(
         (pendingConfirmations.has(cobrosLookupKey) && (Date.now() - (pendingConfirmations.get(cobrosLookupKey)?.timestamp || 0) < 2 * 60 * 60 * 1000)) ||
-        (pendingConfirmations.has(userId) && (Date.now() - (pendingConfirmations.get(userId)?.timestamp || 0) < 2 * 60 * 60 * 1000)) ||
-        currentState === 'awaiting_cobros_confirmation'
+        (pendingConfirmations.has(userId) && (Date.now() - (pendingConfirmations.get(userId)?.timestamp || 0) < 2 * 60 * 60 * 1000))
     );
 
     if (effectiveHasRecentHuman && !isAdminGroupChat && !hasPendingCobrosConfirmation && !isAwaitingNetflixOperator && currentState !== 'awaiting_code_account_selection' && !message.body?.toLowerCase().includes('@bot') && message.body?.trim().toLowerCase() !== 'menu') {
@@ -15137,7 +15136,17 @@ client.on('message', async (message) => {
         let groupState = userStates.get(message.from);
         if (groupState && typeof groupState === 'object') groupState = groupState.state;
 
-        if (isBotCommand || groupState === 'awaiting_cobros_confirmation' || b.includes('liberar masivo') || b.startsWith('!liberar') || b.startsWith('liberar ') || b.startsWith('confirmar_cobros ')) {
+        const hasActiveGroupCobros = pendingConfirmations.has(message.from) &&
+            (Date.now() - (pendingConfirmations.get(message.from)?.timestamp || 0) < 2 * 60 * 60 * 1000);
+        if (groupState === 'awaiting_cobros_confirmation' && !hasActiveGroupCobros) {
+            userStates.delete(message.from);
+            groupState = null;
+        }
+        const isDirectGroupCobrosReply = groupState === 'awaiting_cobros_confirmation' &&
+            hasActiveGroupCobros &&
+            /^(1|2|s[ií]|no|cancelar(\s+cobros?)?|anular(\s+cobros?)?|confirmar\s+cobros?(\s+(forzar|force|repetir|reintentar|todos))?)$/i.test(b);
+
+        if (isBotCommand || isDirectGroupCobrosReply || b.includes('liberar masivo') || b.startsWith('!liberar') || b.startsWith('liberar ') || b.startsWith('confirmar_cobros ')) {
             await processIncomingMessage([message]);
         }
         return;
