@@ -205,7 +205,7 @@ function getMaskedAccessData(acc) {
 }
 
 const MODELS = [
-  "gemini-4-hydrogen",         // Modelo principal familia Gemini 4 (verificado 200 OK, rápido y multimodal)
+  "gemini-4-helium",           // Modelo principal familia Gemini 4 (reemplaza a hydrogen al mismo precio)
   "gemini-flash-lite-latest",  // Respaldo inmediato de alta disponibilidad (verificado 200 OK)
   "gemini-3.8-flash",          // Respaldo Flash 3.8
   "gemini-3.7-flash",          // Respaldo Flash 3.7
