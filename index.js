@@ -4814,8 +4814,39 @@ app.get('/api/admin/chat-messages', async (req, res) => {
             type: m.message_type || (m.media_path ? 'media' : 'text'),
             hasMedia: !!m.media_path,
             mediaPath: m.media_path,
-            mediaMime: m.media_mime
+            mediaMime: m.media_mime,
+            reactions: []
         })).reverse();
+
+        // Adjuntar reacciones de WhatsApp si existen
+        const msgIds = formatted.map(m => m.id).filter(id => id && !String(id).startsWith('msg_'));
+        if (msgIds.length > 0) {
+            try {
+                await ensureMessageReactionsTable();
+                const [reactRows] = await pool.query(
+                    `SELECT message_id, emoji, is_from_me FROM message_reactions WHERE message_id IN (?)`,
+                    [msgIds]
+                );
+                if (reactRows && reactRows.length > 0) {
+                    const reactMap = new Map();
+                    for (const rr of reactRows) {
+                        if (!rr.emoji) continue;
+                        if (!reactMap.has(rr.message_id)) reactMap.set(rr.message_id, new Map());
+                        const emMap = reactMap.get(rr.message_id);
+                        const prev = emMap.get(rr.emoji) || { emoji: rr.emoji, count: 0, fromMe: false };
+                        prev.count += 1;
+                        if (rr.is_from_me === 1) prev.fromMe = true;
+                        emMap.set(rr.emoji, prev);
+                    }
+                    for (const fm of formatted) {
+                        const emMap = reactMap.get(fm.id);
+                        if (emMap) fm.reactions = Array.from(emMap.values());
+                    }
+                }
+            } catch (reactErr) {
+                console.warn('[Reactions] Error cargando reacciones:', reactErr.message);
+            }
+        }
 
         return res.json(formatted);
     } catch (err) {
@@ -5147,6 +5178,67 @@ app.post('/api/admin/chat-messages/delete', express.json(), async (req, res) => 
         res.json({ success: true, message: 'Mensaje eliminado correctamente de WhatsApp y la base de datos' });
     } catch (e) {
         console.error('[Delete Message] Error:', e.message);
+        res.status(500).json({ success: false, message: e.message });
+    }
+});
+
+let __reactionsTableReady = false;
+async function ensureMessageReactionsTable() {
+    if (__reactionsTableReady) return;
+    await pool.query(`
+        CREATE TABLE IF NOT EXISTS message_reactions (
+            message_id VARCHAR(191) NOT NULL,
+            sender_id VARCHAR(128) NOT NULL,
+            emoji VARCHAR(32) NOT NULL,
+            is_from_me TINYINT(1) NOT NULL DEFAULT 0,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+            PRIMARY KEY (message_id, sender_id),
+            KEY idx_msg_react_id (message_id)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    `);
+    __reactionsTableReady = true;
+}
+
+app.post('/api/admin/chat-messages/react', express.json(), async (req, res) => {
+    try {
+        const { messageId, emoji } = req.body || {};
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
+        if (!messageId) return res.status(400).json({ success: false, message: 'Falta el id del mensaje' });
+
+        const cleanEmoji = typeof emoji === 'string' ? emoji.trim() : '';
+
+        // Enviar reacción en WhatsApp Web (cadena vacía quita la reacción)
+        let waReacted = false;
+        try {
+            if (client && client.info) {
+                const msg = await client.getMessageById(messageId);
+                if (msg && typeof msg.react === 'function') {
+                    await msg.react(cleanEmoji);
+                    waReacted = true;
+                }
+            }
+        } catch (waErr) {
+            console.error('[React Message WA] Error reaccionando en WhatsApp:', waErr.message);
+        }
+
+        await ensureMessageReactionsTable();
+        if (!cleanEmoji) {
+            await pool.query(
+                'DELETE FROM message_reactions WHERE message_id = ? AND sender_id = ?',
+                [messageId, 'me']
+            );
+        } else {
+            await pool.query(
+                `INSERT INTO message_reactions (message_id, sender_id, emoji, is_from_me)
+                 VALUES (?, 'me', ?, 1)
+                 ON DUPLICATE KEY UPDATE emoji = VALUES(emoji), is_from_me = 1, updated_at = NOW()`,
+                [messageId, cleanEmoji]
+            );
+        }
+
+        res.json({ success: true, waReacted, emoji: cleanEmoji });
+    } catch (e) {
+        console.error('[React Message] Error:', e.message);
         res.status(500).json({ success: false, message: e.message });
     }
 });
@@ -6716,6 +6808,36 @@ client.on('message_ack', (msg, ack) => {
             recordWinbackMessageAck(waId, ack).catch(() => {});
         }
     } catch (_) {}
+});
+
+client.on('message_reaction', async (reaction) => {
+    try {
+        if (!reaction) return;
+        const messageId = reaction.msgId && reaction.msgId._serialized
+            ? reaction.msgId._serialized
+            : (typeof reaction.msgId === 'string' ? reaction.msgId : null);
+        if (!messageId) return;
+        const isFromMe = Boolean(reaction.id && reaction.id.fromMe);
+        const senderId = isFromMe ? 'me' : String(reaction.senderId || 'unknown');
+        const cleanEmoji = typeof reaction.reaction === 'string' ? reaction.reaction.trim() : '';
+
+        await ensureMessageReactionsTable();
+        if (!cleanEmoji) {
+            await pool.query(
+                'DELETE FROM message_reactions WHERE message_id = ? AND sender_id = ?',
+                [messageId, senderId]
+            );
+        } else {
+            await pool.query(
+                `INSERT INTO message_reactions (message_id, sender_id, emoji, is_from_me)
+                 VALUES (?, ?, ?, ?)
+                 ON DUPLICATE KEY UPDATE emoji = VALUES(emoji), is_from_me = VALUES(is_from_me), updated_at = NOW()`,
+                [messageId, senderId, cleanEmoji, isFromMe ? 1 : 0]
+            );
+        }
+    } catch (reactErr) {
+        console.warn('[WA Reaction Event] Error guardando reacción:', reactErr.message);
+    }
 });
 
 client.on('change_state', (state) => {
