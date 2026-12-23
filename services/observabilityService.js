@@ -69,7 +69,26 @@ async function runTwiceDailyCliAudit(client, slotLabel = 'manual') {
       null,
       { timeoutMs: 120000 }
     );
-    const clean = String(analysis || '').trim().slice(0, 1800);
+    const rawAnalysis = String(analysis || '').trim();
+    let readableText = rawAnalysis;
+    try {
+      const parsed = JSON.parse(rawAnalysis);
+      if (parsed && typeof parsed.response === 'string' && parsed.response.trim()) {
+        readableText = parsed.response.trim();
+      }
+    } catch (_) {
+      // Si viene truncado pero contiene el campo "response":"..."
+      const match = rawAnalysis.match(/"response"\s*:\s*"([\s\S]*?)(?:"\s*,\s*"duration_seconds"|"\s*}$|$)/);
+      if (match && match[1]) {
+        readableText = match[1]
+          .replace(/\\n/g, '\n')
+          .replace(/\\"/g, '"')
+          .replace(/\\u003c/gi, '<')
+          .replace(/\\u003e/gi, '>')
+          .trim();
+      }
+    }
+    const clean = readableText.replace(/\*\*/g, '*').trim().slice(0, 1800);
     if (clean && client && typeof client.sendMessage === 'function') {
       await client.sendMessage(
         ERRORS_BOT_GROUP_ID,
