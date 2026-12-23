@@ -574,6 +574,50 @@ async function recordNewSale(userId, userState, paymentMethod, overrideMonths = 
             }
         }
 
+        // Respaldo inteligente para pagos de Claude Personal (Prueba 48h $4k y Plan $60k) fuera del carrito
+        // Ej: cliente preguntó en chat libre, pidió la Llave Bre-V y envió comprobante sin pasar por menú "1".
+        if (expandedItems.length === 0) {
+            const paidAmt = Number(userState.total || userState.checkAmount || userState.ocrAmount || 0);
+            const isDemoAmt = paidAmt >= 3500 && paidAmt <= 4500;
+            const isFullAmt = paidAmt >= 58000 && paidAmt <= 62000;
+            if (isDemoAmt || isFullAmt) {
+                try {
+                    const { pool } = require('./database');
+                    const p10 = String(phone || userId || '').replace(/\D/g, '').slice(-10);
+                    const targetJid = String(userId || '').includes('@') ? String(userId) : '';
+                    const [recentMsgs] = await pool.query(
+                        `SELECT body FROM messages
+                         WHERE ((? <> '' AND chat_id = ?) OR (? <> '' AND chat_id LIKE ?))
+                           AND created_at >= NOW() - INTERVAL 24 HOUR
+                         ORDER BY id DESC LIMIT 12`,
+                        [targetJid, targetJid, p10, `%${p10}%`]
+                    );
+                    const recentText = (recentMsgs || []).map(m => String(m.body || '')).join(' \n ').toLowerCase();
+                    if (isDemoAmt && /claude/.test(recentText) && /(prueba|demo|48\s*h|48\s*hora|4\.?000|4k)/.test(recentText)) {
+                        console.log(`[Sales Registry] 🎁 Recuperado ítem Claude Personal Prueba 48h ($${paidAmt}) desde historial de chat para ${userId}.`);
+                        expandedItems.push({
+                            name: 'Claude Personal Prueba 48h',
+                            Streaming: 'Claude Personal',
+                            chosenPlan: 'Prueba 48h',
+                            price: paidAmt,
+                            months: 1
+                        });
+                    } else if (isFullAmt && /claude/.test(recentText) && /(personal|privad|espacio|workspace|60\.?000|60k)/.test(recentText)) {
+                        console.log(`[Sales Registry] 🚀 Recuperado ítem Claude Personal 60K ($${paidAmt}) desde historial de chat para ${userId}.`);
+                        expandedItems.push({
+                            name: 'Claude Personal',
+                            Streaming: 'Claude Personal',
+                            chosenPlan: 'Personal 60K',
+                            price: paidAmt,
+                            months: 1
+                        });
+                    }
+                } catch (recovErr) {
+                    console.warn('[Sales Registry] Error recuperando intención Claude Personal desde chat:', recovErr.message);
+                }
+            }
+        }
+
         const results = [];
         for (const item of expandedItems) {
             const rawPlan = item.chosenPlan || item.plan;
