@@ -87,17 +87,21 @@ async function executeDailyCobros({ client, userStates, pendingConfirmations, gr
         return;
     }
 
-    const runCheck = await hasCobrosAlreadyRunToday(todayStr);
-    if (runCheck.alreadyRun) {
-        console.log(`[AUTOMATION] Los cobros de hoy (${todayStr}) ya fueron ejecutados previamente (${runCheck.source}).`);
-        return;
+    if (reason !== 'auto-resume') {
+        const runCheck = await hasCobrosAlreadyRunToday(todayStr);
+        if (runCheck.alreadyRun) {
+            console.log(`[AUTOMATION] Los cobros de hoy (${todayStr}) ya fueron ejecutados previamente (${runCheck.source}).`);
+            return;
+        }
     }
 
     await markCobrosExecutedToday(todayStr);
 
-    const triggerLabel = reason === 'catch-up'
-        ? `CATCH-UP tras reinicio (hora programada ${cobrosInfo.timeStr})`
-        : `${cobrosInfo.timeStr} (hora exacta de entrada ${cobrosInfo.openingTimeStr})`;
+    const triggerLabel = reason === 'auto-resume'
+        ? `AUTO-RESUME tras reinicio (sin repetir ya cobrados)`
+        : reason === 'catch-up'
+            ? `CATCH-UP tras reinicio (hora programada ${cobrosInfo.timeStr})`
+            : `${cobrosInfo.timeStr} (hora exacta de entrada ${cobrosInfo.openingTimeStr})`;
     console.log(`🚀 [${triggerLabel}] Iniciando proceso automático de cobros...`);
 
     try {
