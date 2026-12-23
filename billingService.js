@@ -1819,6 +1819,36 @@ async function processCheckPrices(message, userId, userStates, inputToUse = "", 
  */
 const BOT_SLEEP_STATE_FILE = path.join(__dirname, 'bot_sleep_state.json');
 const BILLING_SENT_TODAY_FILE = path.join(__dirname, 'billing_sent_today.json');
+const BILLING_RUN_STATE_FILE = path.join(__dirname, 'billing_run_state.json');
+
+function saveBillingRunState(stateObj) {
+  try {
+    fs.writeFileSync(
+      BILLING_RUN_STATE_FILE,
+      JSON.stringify({ ...stateObj, updatedAt: new Date().toISOString() }, null, 2)
+    );
+  } catch (err) {
+    console.warn('[Auto-Billing] Error guardando billing_run_state.json:', err.message);
+  }
+}
+
+function getPendingBillingResumeState() {
+  try {
+    if (!fs.existsSync(BILLING_RUN_STATE_FILE)) return null;
+    const todayIso = getBogotaTodayIso();
+    const parsed = JSON.parse(fs.readFileSync(BILLING_RUN_STATE_FILE, 'utf8'));
+    if (parsed && parsed.date === todayIso && parsed.active === true) {
+      const remainingWaitMs = Math.max(15000, Number(parsed.nextResumeAt || 0) - Date.now());
+      return {
+        ...parsed,
+        remainingWaitMs
+      };
+    }
+    return null;
+  } catch (_) {
+    return null;
+  }
+}
 
 function getBogotaTodayIso(tsMs = Date.now()) {
   try {
@@ -1895,6 +1925,14 @@ async function sendBulkCharges(client, records, requesterId = null, userStates =
   const forceResend = Boolean(options && options.forceResend);
   const todayIso = getBogotaTodayIso();
   const sentTodaySet = loadBillingSentTodaySet(todayIso);
+
+  saveBillingRunState({
+    date: todayIso,
+    active: true,
+    totalRecords: Array.isArray(records) ? records.length : 0,
+    sentInRun: 0,
+    nextResumeAt: Date.now()
+  });
 
   // Load platform pricing definitions once to save DB/filesystem operations in the loop
   let platforms = [];
@@ -2237,13 +2275,34 @@ async function sendBulkCharges(client, records, requesterId = null, userStates =
     if (exitosos > 0 && exitosos % 10 === 0) {
         const batchCooldownMs = Math.round((22 + Math.random() * 6) * 60 * 1000);
         const minsLabel = (batchCooldownMs / 60000).toFixed(1);
+        saveBillingRunState({
+            date: todayIso,
+            active: true,
+            totalRecords: Array.isArray(records) ? records.length : 0,
+            sentInRun: exitosos,
+            nextResumeAt: Date.now() + batchCooldownMs
+        });
         console.log(`🛡️ [Billing Anti-Ban] Ronda de ${exitosos} cobros completada. Siguiente ronda en ~${minsLabel} min (aleatorio dentro de la media hora)...`);
         await new Promise(resolve => setTimeout(resolve, batchCooldownMs));
     } else {
+        saveBillingRunState({
+            date: todayIso,
+            active: true,
+            totalRecords: Array.isArray(records) ? records.length : 0,
+            sentInRun: exitosos,
+            nextResumeAt: Date.now() + 30000
+        });
         const humanDelayMs = 20000 + Math.floor(Math.random() * 25000);
         await new Promise(resolve => setTimeout(resolve, humanDelayMs));
     }
   }
+  saveBillingRunState({
+    date: todayIso,
+    active: false,
+    totalRecords: Array.isArray(records) ? records.length : 0,
+    sentInRun: exitosos,
+    completedAt: new Date().toISOString()
+  });
   return exitosos;
 }
 
@@ -2834,5 +2893,7 @@ module.exports = {
   getClientDisplayInfo,
   isNameMatch,
   isStreamingMatch,
-  extractPlatformFromText
+  extractPlatformFromText,
+  getPendingBillingResumeState,
+  saveBillingRunState
 };

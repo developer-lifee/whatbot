@@ -162,6 +162,36 @@ async function scheduleDailyCobros(client, userStates, pendingConfirmations, gro
         const nowMinutes = nowBogota.getHours() * 60 + nowBogota.getMinutes();
         const targetMinutes = cobrosInfo.hour * 60 + cobrosInfo.minute;
 
+        // 0. AUTO-RESUME: si un reinicio de PM2 cortó una corrida de cobros en curso hoy,
+        // reanudar automáticamente respetando la pausa anti-ban pendiente (sin repetir los ya en billing_sent_today.json).
+        try {
+            const { getPendingBillingResumeState } = require('./billingService');
+            const resumeState = getPendingBillingResumeState();
+            if (resumeState && resumeState.active) {
+                if (typeof isBotSleeping === 'function' && isBotSleeping()) {
+                    console.log(`⏸️ [AUTOMATION] Corrida de cobros pendiente detectada (${todayStr}), pero el bot está en pausa.`);
+                } else {
+                    const waitSec = Math.round((resumeState.remainingWaitMs || 15000) / 1000);
+                    console.log(`🔄 [AUTOMATION] Corrida de cobros interrumpida detectada (${todayStr}, enviados en tanda previa: ${resumeState.sentInRun || 0}). Reanudando automáticamente en ${waitSec}s (sin repetir ya cobrados)...`);
+                    cobrosCatchupTimer = setTimeout(async () => {
+                        cobrosCatchupTimer = null;
+                        await executeDailyCobros({
+                            client,
+                            userStates,
+                            pendingConfirmations,
+                            groupId,
+                            isBotSleeping,
+                            cobrosInfo,
+                            reason: 'auto-resume'
+                        });
+                    }, Math.max(15000, resumeState.remainingWaitMs || 15000));
+                    return;
+                }
+            }
+        } catch (resumeErr) {
+            console.warn('[AUTOMATION] Error verificando auto-resume de cobros:', resumeErr.message);
+        }
+
         if (nowMinutes >= targetMinutes && nowMinutes < CATCHUP_CUTOFF_MINUTES) {
             const runCheck = await hasCobrosAlreadyRunToday(todayStr);
             if (runCheck.alreadyRun) {
