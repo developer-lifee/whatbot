@@ -5002,6 +5002,35 @@ app.post('/api/admin/chat-messages/send', async (req, res) => {
     }
 });
 
+app.post('/api/admin/chat-messages/send-media', express.json({ limit: '10mb' }), async (req, res) => {
+    try {
+        const { phone, mediaPath, caption } = req.body || {};
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
+        if (!phone || !mediaPath) return res.status(400).json({ success: false, message: 'Faltan phone o mediaPath' });
+        if (!client || !client.info) return res.status(503).json({ success: false, message: 'WhatsApp client (311) is not ready' });
+
+        const uploadsRoot = path.resolve(__dirname, 'uploads', 'media');
+        const absPath = path.resolve(__dirname, String(mediaPath));
+        if (!absPath.startsWith(uploadsRoot + path.sep) || !fs.existsSync(absPath)) {
+            return res.status(400).json({ success: false, message: 'Archivo media inválido o no encontrado' });
+        }
+
+        const targetChatId = await resolveJidForPhone(phone);
+        const media = MessageMedia.fromFilePath(absPath);
+        await client.sendMessage(targetChatId, media, caption ? { caption: String(caption) } : undefined);
+
+        return res.json({
+            success: true,
+            message: 'Media enviado correctamente',
+            sentTo: targetChatId,
+            sentFromLine: '311'
+        });
+    } catch (e) {
+        console.error('[send-media] Error:', e.message);
+        return res.status(500).json({ success: false, message: e.message });
+    }
+});
+
 app.post('/api/admin/chat-messages/send-audio', express.json({ limit: '10mb' }), async (req, res) => {
     try {
         const { phone, audio, mimetype, agentName, password, fromLine } = req.body;
