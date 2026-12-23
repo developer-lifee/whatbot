@@ -7,7 +7,7 @@
  */
 
 const SIMPLE_REGEX = /^(hola|buenas?|buenos\s+d[ií]as|buenas\s+tardes|buenas\s+noches|hey|saludos|ok|okey|listo|dale|gracias|muchas\s+gracias|perfecto|si|s[ií]|no|claro|vale|\d{1,2})[\s!.,?¿¡]*$/i;
-const COMPLEX_REGEX = /(reembols|devoluci[oó]n|estaf|queja|reclam|demanda|abogado|no\s+me\s+(sirve|funciona|llega)|se\s+me\s+(cay[oó]|bloque[oó]|cerr[oó])|ya\s+pagu[eé]|doble\s+cobro|error|bug|falla|no\s+puedo\s+entrar|soporte\s+t[eé]cnico|factura|impuesto|descuento\s+especial|alianza|api|webhook|integraci[oó]n)/i;
+const COMPLEX_REGEX = /(reembols|devoluci[oó]n|estaf|queja|reclam|demanda|abogado|no\s+me\s+(sirve|funciona|llega)|se\s+me\s+(cay[oó]|bloque[oó]|cerr[oó])|ya\s+pagu[eé]|doble\s+cobro|valor\s+restante|no\s+es\s+ese|otro\s+servicio|equivoc|error|bug|falla|no\s+puedo\s+entrar|soporte\s+t[eé]cnico|factura|impuesto|descuento\s+especial|alianza|api|webhook|integraci[oó]n)/i;
 
 /**
  * Evalúa la complejidad de una entrada y sugiere el tier de modelo y si conviene
@@ -25,8 +25,8 @@ function classifyComplexity(text, context = {}) {
       tier: 'complex',
       reason: 'cascade_escalation',
       primaryProvider: 'deepseek',
-      deepseekModel: process.env.DEEPSEEK_VISION_MODEL || 'deepseek-flash',
-      fallbackGeminiModels: ['gemini-4-hydrogen', 'gemini-3.8-flash'],
+      deepseekModel: process.env.DEEPSEEK_REASONER_MODEL || 'deepseek-reasoner',
+      fallbackGeminiModels: ['gemini-4-neon-medium', 'gemini-4-hydrogen', 'gemini-3.8-flash'],
       shouldFlagForCli: true
     };
   }
@@ -36,8 +36,8 @@ function classifyComplexity(text, context = {}) {
       tier: 'complex',
       reason: COMPLEX_REGEX.test(raw) ? 'high_stakes_keyword' : 'long_or_multimodal',
       primaryProvider: 'deepseek',
-      deepseekModel: process.env.DEEPSEEK_VISION_MODEL || 'deepseek-flash',
-      fallbackGeminiModels: ['gemini-4-hydrogen', 'gemini-3.8-flash'],
+      deepseekModel: process.env.DEEPSEEK_REASONER_MODEL || 'deepseek-reasoner',
+      fallbackGeminiModels: ['gemini-4-neon-medium', 'gemini-4-hydrogen', 'gemini-3.8-flash'],
       shouldFlagForCli: COMPLEX_REGEX.test(raw) || len >= 360
     };
   }
