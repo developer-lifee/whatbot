@@ -54,6 +54,50 @@ async function logValidatedPayment(entry) {
       entry.auto_validated_by_key
     );
 
+    const cleanRef = entry.transaction_reference ? String(entry.transaction_reference).trim() : null;
+    const cleanPlatform = String(entry.platform || 'DESCONOCIDA').slice(0, 120);
+    const cleanAmount = Number(entry.amount || 0);
+
+    // Deduplicación: evitar doble registro del mismo comprobante + plataforma + monto en 24h
+    // (permite múltiples plataformas distintas bajo la misma referencia en combos).
+    if (cleanRef) {
+      const [existing] = await pool.query(
+        `SELECT id, new_expiration, account_email, excel_row
+         FROM validated_payments_log
+         WHERE transaction_reference = ?
+           AND UPPER(TRIM(platform)) = UPPER(TRIM(?))
+           AND ROUND(amount) = ROUND(?)
+           AND created_at >= DATE_SUB(NOW(), INTERVAL 24 HOUR)
+         ORDER BY id ASC
+         LIMIT 1`,
+        [cleanRef, cleanPlatform, cleanAmount]
+      );
+      if (existing && existing.length > 0) {
+        const prev = existing[0];
+        if (
+          (!prev.new_expiration && entry.new_expiration) ||
+          (!prev.account_email && entry.account_email) ||
+          (!prev.excel_row && entry.excel_row)
+        ) {
+          await pool.query(
+            `UPDATE validated_payments_log
+             SET new_expiration = COALESCE(new_expiration, ?),
+                 account_email = COALESCE(account_email, ?),
+                 excel_row = COALESCE(excel_row, ?)
+             WHERE id = ?`,
+            [
+              entry.new_expiration || null,
+              entry.account_email || null,
+              entry.excel_row ? Number(entry.excel_row) : null,
+              prev.id
+            ]
+          );
+        }
+        console.log(`[PaymentLog] ⏭️ Duplicado omitido (ref=${cleanRef}, plat=${cleanPlatform}, $${cleanAmount}, ya existe #${prev.id})`);
+        return;
+      }
+    }
+
     await pool.query(
       `INSERT INTO validated_payments_log (
         phone, user_id, client_name, payment_type, platform, account_email,
@@ -66,16 +110,16 @@ async function logValidatedPayment(entry) {
         entry.user_id || null,
         entry.client_name || null,
         entry.payment_type || 'new_sale',
-        String(entry.platform || 'DESCONOCIDA').slice(0, 120),
+        cleanPlatform,
         entry.account_email || null,
         entry.excel_row ? Number(entry.excel_row) : null,
-        Number(entry.amount || 0),
+        cleanAmount,
         Number(entry.duration_months || 1),
         entry.payment_method || null,
         entry.bank || null,
         entry.destination_key || null,
         entry.destination_name || null,
-        entry.transaction_reference || null,
+        cleanRef,
         entry.receipt_date || null,
         entry.gmail_match_id || null,
         entry.new_expiration || null,
