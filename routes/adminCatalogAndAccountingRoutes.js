@@ -2708,8 +2708,9 @@ app.post('/api/admin/accounts/add', express.json(), async (req, res) => {
             : '';
 
         const { fetchRawData, updateExcelData, getTodayInBogota } = require('../apiService');
-        const allRows = await fetchRawData();
-        const startRow = allRows.length + 2;
+        const allRows = await fetchRawData(3, 2000, true);
+        const maxRow = allRows.reduce((max, r) => Math.max(max, Number(r.rowNumber || r._rowNumber || 0)), 1);
+        const startRow = maxRow + 1;
 
         const combinedPayMethod = proveedor
             ? `${String(proveedor).trim()}${paymentMethod ? ` - ${String(paymentMethod).trim()}` : ''}`
@@ -2722,9 +2723,15 @@ app.post('/api/admin/accounts/add', express.json(), async (req, res) => {
                 "correo": cleanEmail,
                 "contraseña": cleanPass,
                 "Nombre": "",
+                "apellido": "",
                 "whatsapp": "",
                 "numero": "",
-                "deben": ""
+                "customer mail": "",
+                "operador ": "",
+                "Pin perfil": "",
+                "deben": "",
+                "Columna4": "",
+                "observaciones": ""
             };
             if (vencimiento) updates["vencimiento"] = String(vencimiento).trim();
             if (combinedPayMethod) updates["Metodo de pago"] = combinedPayMethod;
@@ -2739,9 +2746,15 @@ app.post('/api/admin/accounts/add', express.json(), async (req, res) => {
                     "correo": cleanEmail,
                     "contraseña": cleanPass,
                     "Nombre": "",
+                    "apellido": "",
                     "whatsapp": "",
                     "numero": "",
-                    "deben": ""
+                    "customer mail": "",
+                    "operador ": "",
+                    "Pin perfil": "",
+                    "deben": "",
+                    "Columna4": "",
+                    "observaciones": ""
                 };
                 if (vencimiento) extraUpdates["vencimiento"] = String(vencimiento).trim();
                 if (combinedPayMethod) extraUpdates["Metodo de pago"] = combinedPayMethod;
