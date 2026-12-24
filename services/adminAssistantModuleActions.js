@@ -359,7 +359,11 @@ async function saveAccountFamilyInfo({ email, platform = '', inviteLink, familyA
 
   const matchRow = cleanPlat
     ? (existingRows.find(r => r.plat_up === cleanPlat) || existingRows.find(r => !r.plat_up) || existingRows[0])
-    : existingRows[0];
+    : (
+        existingRows.find(r => (r.invite_link && String(r.invite_link).trim()) || (r.family_address && String(r.family_address).trim())) ||
+        existingRows.find(r => ['SPOTIFY', 'YOUTUBE', 'APPLE ONE', 'GEMINI'].includes(r.plat_up)) ||
+        existingRows[0]
+      );
 
   const nextLink = inviteLink !== undefined ? String(inviteLink || '').trim() : (matchRow ? String(matchRow.invite_link || '').trim() : '');
   const nextAddress = familyAddress !== undefined ? String(familyAddress || '').trim() : (matchRow ? String(matchRow.family_address || '').trim() : '');

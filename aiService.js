@@ -1282,6 +1282,38 @@ function formatVencimientoDate(venceVal) {
   return venceVal;
 }
 
+let _familyInfoCache = { map: null, ts: 0 };
+const FAMILY_INFO_CACHE_TTL_MS = 2 * 60 * 1000;
+
+async function attachFamilyInfoToAccounts(userAccounts) {
+  if (!Array.isArray(userAccounts) || userAccounts.length === 0) return userAccounts;
+  try {
+    const now = Date.now();
+    if (!_familyInfoCache.map || (now - _familyInfoCache.ts) > FAMILY_INFO_CACHE_TTL_MS) {
+      const { getAccountFamilyInfoMap } = require('./services/adminAssistantModuleActions');
+      const map = await getAccountFamilyInfoMap();
+      _familyInfoCache = { map, ts: now };
+    }
+    const { byExact, byEmail } = _familyInfoCache.map || {};
+    if (!byExact && !byEmail) return userAccounts;
+
+    for (const acc of userAccounts) {
+      if (!acc || typeof acc !== 'object') continue;
+      const rawEmail = String(acc.Correo || acc.correo || acc.account_email || acc.email || '').trim().toLowerCase();
+      const rawPlat = String(acc.Streaming || acc.streaming_platform || acc.platform || '').trim().toUpperCase();
+      if (!rawEmail) continue;
+      const info = (rawPlat && byExact && byExact.get(`${rawPlat}__${rawEmail}`)) || (byEmail && byEmail.get(rawEmail)) || null;
+      if (info) {
+        if (info.inviteLink && !acc._inviteLink) acc._inviteLink = info.inviteLink;
+        if (info.familyAddress && !acc._familyAddress) acc._familyAddress = info.familyAddress;
+      }
+    }
+  } catch (e) {
+    console.warn('[aiService] No se pudo adjuntar info familiar (stream_accounts):', e.message);
+  }
+  return userAccounts;
+}
+
 /**
  * Generates a text summary of the user's accounts for prompt context.
  */
@@ -1292,7 +1324,11 @@ function summarizeAccounts(userAccounts) {
     const { streamingName, correo, clave, accessUrl } = getMaskedAccessData(acc);
     const vence = formatVencimientoDate(acc.deben || acc.vencimiento);
     const urlPart = accessUrl ? ` - Link/Servidor: ${accessUrl}` : '';
-    return `- ${streamingName} (Usuario/Correo de acceso: ${correo}) - Vence: ${vence} - Contraseña/Método: ${clave}${urlPart}`;
+    const familyParts = [];
+    if (acc._inviteLink) familyParts.push(`Link invitación familiar: ${acc._inviteLink}`);
+    if (acc._familyAddress) familyParts.push(`Dirección familiar: ${acc._familyAddress}`);
+    const familyPart = familyParts.length > 0 ? ` - [${familyParts.join(' | ')}]` : '';
+    return `- ${streamingName} (Usuario/Correo de acceso: ${correo}) - Vence: ${vence} - Contraseña/Método: ${clave}${urlPart}${familyPart}`;
   }).join("\n");
 }
 
@@ -1302,6 +1338,7 @@ const CHATGPT_2FA_SECURITY_NOTE =
   `2️⃣ Por seguridad, *NO* uses el acceso con código enviado al correo: al entrar con contraseña te pedirá el *código de autenticación en 2 pasos (2FA)*, que te entregamos aquí al instante escribiendo *"código gpt"*.`;
 
 async function generateCredentialsResponse(userAccounts, userMessage = "", chatHistory = "") {
+  await attachFamilyInfoToAccounts(userAccounts);
   let cuentasTexto = "";
   let hasActiveChatGpt = false;
   if (!userAccounts || userAccounts.length === 0) {
@@ -1345,7 +1382,10 @@ async function generateCredentialsResponse(userAccounts, userMessage = "", chatH
       }
 
       const urlTextLine = accessUrl ? `  Link/Servidor IPTV: ${accessUrl}\n` : '';
-      cuentasTexto += `- Plataforma: ${streamingName}\n  Correo/Usuario: ${correo}\n  Clave: ${displayClave}\n${urlTextLine}  Perfil/PIN: ${perfilCompleto}\n  Vencimiento: ${fechaVencimiento}\n\n`;
+      const familyTextLine = (!isExpired && (acc._inviteLink || acc._familyAddress))
+        ? `${acc._inviteLink ? `  Link invitación familiar: ${acc._inviteLink}\n` : ''}${acc._familyAddress ? `  Dirección familiar: ${acc._familyAddress}\n` : ''}`
+        : '';
+      cuentasTexto += `- Plataforma: ${streamingName}\n  Correo/Usuario: ${correo}\n  Clave: ${displayClave}\n${urlTextLine}${familyTextLine}  Perfil/PIN: ${perfilCompleto}\n  Vencimiento: ${fechaVencimiento}\n\n`;
     });
 
     if (cuentasTexto === "") {
@@ -1992,6 +2032,7 @@ async function generateEmpatheticFallback(messageContent, isMedia, chatHistory =
     }
   }
 
+  await attachFamilyInfoToAccounts(userAccounts);
   let accountSummary = summarizeAccounts(userAccounts);
 
   if (extraContext && extraContext.siblingProfilesText) {
@@ -2339,6 +2380,7 @@ ${isMedia ? (isAudioMedia ? `[El cliente envió una NOTA DE VOZ (audio). Lo que 
 }
 
 async function detectInitialIntent(messageContent, chatHistory = "", mediaData = null, userAccounts = []) {
+  await attachFamilyInfoToAccounts(userAccounts);
   const accountSummary = summarizeAccounts(userAccounts);
   const platformDocs = await getPlatformKnowledge();
   const platformContext = summarizePlatformKnowledge(platformDocs);
