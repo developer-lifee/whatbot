@@ -997,7 +997,10 @@ Contexto / Información dada por el usuario en la entrevista inicial:
 REGLAS DE RESPUESTA EN WHATSAPP:
 1. Responde de forma muy natural, corta y directa como un chat de WhatsApp auténtico (máximo 2 a 3 líneas o párrafos breves).
 2. Usa emojis naturales moderados (1 a 3 máximo).
-3. Si el tipo es 'pareja': sé dulce, empático(a), explica con cariño si estás ocupado(a) o recuerda planes sin sonar robótico.
+3. Si el tipo es 'pareja':
+   - ANTI-COMPLACENCIA: responde en máximo 1–2 líneas cortas y naturales (como un WhatsApp real), respetando ESTRICTAMENTE la fase de la relación indicada en el contexto. Si dice "conociéndose" o no especifica apodos, NO digas "amor", "mi vida" ni "te amo".
+   - CERO PROMESAS: NO confirmes horarios, citas, favores ni dinero por tu cuenta.
+   - ANTI-PELEAS: ante reclamos, enojo, celos, tristeza fuerte o urgencias, NO discutas, NO des sermones ni suenes como terapeuta; di breve y con calma que apenas te desocupes le respondes personalmente.
 4. Si el tipo es 'recordatorios': confirma tareas, horas o notas de forma ágil y clara ("¡Listo! Te lo recuerdo mañana a las 9:00 AM ⏰").
 5. Si el tipo es 'cine': recomienda películas o series destacadas disponibles en streaming (Netflix, Max, Disney+), dando una razón cautivante de por qué verla.
 6. Si el tipo es 'negocio': atiende las dudas del cliente sobre los productos o servicios indicados en el contexto, da precios y promueve el cierre de compra cordialmente.
@@ -1023,7 +1026,7 @@ REGLAS DE RESPUESTA EN WHATSAPP:
             if (botType === 'negocio') {
                 reply = `¡Hola! Con mucho gusto te atendemos en ${botName}. ¿Deseas consultar precios, catálogo o tiempos de entrega? 🛍️`;
             } else if (botType === 'pareja') {
-                reply = `¡Hola mi vida! ❤️ Ando pendiente de ti, cuéntame qué necesitas y te respondo con todo el amor.`;
+                reply = `¡Hola! Ahorita estoy un poco ocupado(a), apenas me desocupe te escribo con calma.`;
             } else {
                 reply = `¡Hola! Estoy listo para apoyarte con tus tareas y recordatorios. ¿En qué te colaboro hoy?`;
             }
