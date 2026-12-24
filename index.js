@@ -4595,6 +4595,71 @@ app.get('/api/admin/tickets/metrics', async (req, res) => {
         const realActivityToday = Array.from(mergedTodayMap.values())
             .sort((a, b) => Number(Boolean(a.isSystem)) - Number(Boolean(b.isSystem)) || b.totalRealActions - a.totalRealActions);
 
+        // Métricas automáticas de velocidad y atención real calculadas directo desde timestamps de messages (sin depender de clics en "Resolver")
+        let realMessageMetrics = {
+            today: { chats: 0, avgFirstResponseSec: null, avgHandlingSec: null },
+            last7d: { chats: 0, avgFirstResponseSec: null, avgHandlingSec: null },
+            byDay7d: []
+        };
+        try {
+            const [msgMetricRows] = await pool.query(`
+                SELECT
+                    DATE(DATE_SUB(m.created_at, INTERVAL 5 HOUR)) AS day_col,
+                    DATE_FORMAT(DATE_SUB(m.created_at, INTERVAL 5 HOUR), '%d/%m') AS day_label,
+                    m.chat_id,
+                    MIN(CASE WHEN m.is_from_me = 0 THEN m.created_at END) AS first_in_at,
+                    MIN(CASE WHEN m.is_from_me = 1 AND (m.bot_intent IS NULL OR m.bot_intent = '') AND COALESCE(m.body, '') NOT LIKE '%🤖%' THEN m.created_at END) AS first_out_at,
+                    MAX(CASE WHEN m.is_from_me = 1 AND (m.bot_intent IS NULL OR m.bot_intent = '') AND COALESCE(m.body, '') NOT LIKE '%🤖%' THEN m.created_at END) AS last_out_at
+                FROM messages m
+                WHERE m.created_at >= DATE_SUB(NOW(), INTERVAL 7 DAY)
+                  AND m.chat_id NOT LIKE '%@g.us'
+                GROUP BY day_col, day_label, m.chat_id
+                HAVING first_in_at IS NOT NULL AND first_out_at IS NOT NULL
+            `);
+
+            const todayCol = new Date(Date.now() - 5 * 3600 * 1000).toISOString().slice(0, 10);
+            const agg = (arr) => {
+                if (!arr.length) return { chats: 0, avgFirstResponseSec: null, avgHandlingSec: null };
+                const frs = arr.map(x => x.frSec).filter(v => v !== null && v >= 0 && v <= 86400);
+                const hds = arr.map(x => x.hdSec).filter(v => v !== null && v >= 0 && v <= 86400);
+                return {
+                    chats: arr.length,
+                    avgFirstResponseSec: frs.length ? Math.round(frs.reduce((a, b) => a + b, 0) / frs.length) : null,
+                    avgHandlingSec: hds.length ? Math.round(hds.reduce((a, b) => a + b, 0) / hds.length) : null
+                };
+            };
+
+            const allParsed = (msgMetricRows || []).map(r => {
+                const tIn = new Date(r.first_in_at).getTime();
+                const tFirstOut = new Date(r.first_out_at).getTime();
+                const tLastOut = new Date(r.last_out_at).getTime();
+                return {
+                    dayCol: r.day_col instanceof Date ? r.day_col.toISOString().slice(0, 10) : String(r.day_col).slice(0, 10),
+                    dayLabel: r.day_label,
+                    frSec: tFirstOut >= tIn ? Math.round((tFirstOut - tIn) / 1000) : null,
+                    hdSec: tLastOut >= tIn ? Math.round((tLastOut - tIn) / 1000) : null
+                };
+            });
+
+            const todayItems = allParsed.filter(x => x.dayCol === todayCol);
+            const byDayMap = new Map();
+            for (const x of allParsed) {
+                if (!byDayMap.has(x.dayCol)) byDayMap.set(x.dayCol, { label: x.dayLabel, items: [] });
+                byDayMap.get(x.dayCol).items.push(x);
+            }
+            const byDay7d = Array.from(byDayMap.entries())
+                .sort((a, b) => a[0].localeCompare(b[0]))
+                .map(([dayCol, obj]) => ({ day: dayCol, day_label: obj.label, ...agg(obj.items) }));
+
+            realMessageMetrics = {
+                today: agg(todayItems),
+                last7d: agg(allParsed),
+                byDay7d
+            };
+        } catch (msgMetErr) {
+            console.warn('[Tickets Metrics] Error calculando realMessageMetrics:', msgMetErr.message);
+        }
+
         res.json({
             success: true,
             summary: normalizedSummary,
@@ -4605,7 +4670,8 @@ app.get('/api/admin/tickets/metrics', async (req, res) => {
             dbActivity7d: normalizedDbActivity7d,
             engineeringActivity,
             coachingActivity,
-            contentActivity
+            contentActivity,
+            realMessageMetrics
         });
     } catch (e) {
         res.status(500).json({ error: e.message });
