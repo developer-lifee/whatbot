@@ -7029,6 +7029,10 @@ client.on('message_create', async (msg) => {
                     effectiveMsgText.includes('[DIAGNÓSTICO') ||
                     effectiveMsgText.includes('[REVISIÓN DE ERROR]') ||
                     effectiveMsgText.includes('[REVISIÓN PRELIMINAR]') ||
+                    effectiveMsgText.includes('[BLINDAJE ONEDRIVE') ||
+                    effectiveMsgText.includes('[AUDITORÍA AUTOMÁTICA') ||
+                    effectiveMsgText.includes('IDENTITY_MISMATCH') ||
+                    effectiveMsgText.includes('CASO YA RESUELTO Y ACTIVO') ||
                     effectiveMsgText.includes('DIAGNÓSTICO Y RESPUESTA') ||
                     effectiveMsgText.includes('Ticket #ERR-') ||
                     effectiveMsgText.includes('Ticket: #ERR-') ||
