@@ -3799,6 +3799,279 @@ function registerClaudeWorkspaceRoutes(app) {
     }
   });
 
+  // --- ⚡ Modo Orquestador Multi-Agente (Planner -> Workers en paralelo -> Sintetizador) ---
+  app.post('/api/claude-workspace/orchestrate', express.json({ limit: '50mb' }), requireClaudeUser, async (req, res) => {
+    let sseStarted = false;
+    const sendSse = (obj) => {
+      if (!res.writableEnded) {
+        res.write(`data: ${JSON.stringify(obj)}\n\n`);
+      }
+    };
+
+    try {
+      const user = req.claudeUser;
+      const quotaBefore = await getUserQuotaSnapshot(user);
+
+      if (quotaBefore.messagesRemainingToday <= 0) {
+        return res.status(429).json({
+          success: false,
+          message: `Alcanzaste tu límite diario de ${quotaBefore.dailyLimit} mensajes. Se restablece a medianoche.`
+        });
+      }
+      if (quotaBefore.remainingBudgetUsd <= 0) {
+        return res.status(429).json({
+          success: false,
+          message: `Alcanzaste el saldo mensual de tu plan ($${quotaBefore.monthlyBudgetCop.toLocaleString('es-CO')} COP / $${quotaBefore.monthlyBudgetUsd.toFixed(2)} USD).`
+        });
+      }
+
+      const apiCfg = await resolveAnthropicApiKey();
+      if (!apiCfg.key) {
+        return res.status(503).json({
+          success: false,
+          message: 'El motor Claude aún no tiene configurada la API Key de Anthropic en el servidor.'
+        });
+      }
+
+      const {
+        conversationId: rawConvId,
+        message = '',
+        model: reqModel = '',
+        system_prompt: reqSystemPrompt = '',
+        folder_id: reqFolderId = null
+      } = req.body || {};
+
+      const cleanText = String(message || '').trim();
+      if (!cleanText) {
+        return res.status(400).json({ success: false, message: 'Escribe la tarea que deseas orquestar.' });
+      }
+
+      const allowedModels = parseAllowedModels(user.allowed_models);
+      const defaultModel = await getDefaultClaudeModel();
+      const synthModel = allowedModels.includes(reqModel)
+        ? reqModel
+        : (allowedModels.includes(defaultModel) ? defaultModel : allowedModels[0]);
+
+      const pickTierModel = (tier) => {
+        if (tier === 'fast' && allowedModels.includes('claude-haiku-5-5')) return 'claude-haiku-5-5';
+        if (tier === 'deep' && allowedModels.includes('claude-opus-5-6')) return 'claude-opus-5-6';
+        if (allowedModels.includes('claude-sonnet-5-6')) return 'claude-sonnet-5-6';
+        return allowedModels[0];
+      };
+      const plannerModel = pickTierModel('fast');
+
+      let convId = rawConvId ? String(rawConvId).trim() : '';
+      let existingConv = null;
+      if (convId) {
+        const [cRows] = await pool.query(
+          'SELECT id, folder_id, title, model, system_prompt FROM claude_workspace_conversations WHERE id = ? AND user_id = ? LIMIT 1',
+          [convId, user.id]
+        );
+        if (cRows && cRows.length > 0) existingConv = cRows[0];
+        else convId = '';
+      }
+      let validReqFolderId = reqFolderId ? String(reqFolderId).trim() : null;
+      if (validReqFolderId) {
+        const [fRows] = await pool.query('SELECT id FROM claude_workspace_folders WHERE id = ? AND user_id = ? LIMIT 1', [validReqFolderId, user.id]);
+        if (!fRows || fRows.length === 0) validReqFolderId = null;
+      }
+
+      const autoTitle = '⚡ ' + cleanText.replace(/\s+/g, ' ').slice(0, 52) + (cleanText.length > 52 ? '…' : '');
+      if (!convId) {
+        convId = `cw_${Date.now().toString(36)}_${crypto.randomBytes(5).toString('hex')}`;
+        await pool.query(
+          'INSERT INTO claude_workspace_conversations (id, user_id, folder_id, title, model, system_prompt) VALUES (?, ?, ?, ?, ?, ?)',
+          [convId, user.id, validReqFolderId, autoTitle, synthModel, reqSystemPrompt ? String(reqSystemPrompt).slice(0, 3000) : null]
+        );
+      } else if (existingConv && existingConv.title === 'Nuevo chat') {
+        await pool.query('UPDATE claude_workspace_conversations SET title = ?, model = ? WHERE id = ?', [autoTitle, synthModel, convId]);
+      }
+
+      await pool.query(
+        `INSERT INTO claude_workspace_messages (conversation_id, user_id, role, content, model)
+         VALUES (?, ?, 'user', ?, ?)`,
+        [convId, user.id, cleanText, synthModel]
+      );
+
+      res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('Connection', 'keep-alive');
+      res.setHeader('X-Accel-Buffering', 'no');
+      res.flushHeaders?.();
+      sseStarted = true;
+
+      sendSse({ type: 'meta', conversationId: convId, model: synthModel, orchestrated: true });
+
+      const callOnce = async (modelId, systemText, userText, maxTokens = 2048) => {
+        let keyToUse = apiCfg.key;
+        const doFetch = async (k) => fetch('https://api.anthropic.com/v1/messages', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-api-key': k,
+            'anthropic-version': '2023-06-01'
+          },
+          body: JSON.stringify({
+            model: modelId,
+            max_tokens: maxTokens,
+            system: systemText,
+            messages: [{ role: 'user', content: userText }]
+          })
+        });
+        let upstream = await doFetch(keyToUse);
+        if (upstream.status === 401 && process.env.ANTHROPIC_API_KEY && process.env.ANTHROPIC_API_KEY.trim() !== keyToUse) {
+          keyToUse = process.env.ANTHROPIC_API_KEY.trim();
+          upstream = await doFetch(keyToUse);
+        }
+        if (!upstream.ok) {
+          const errBody = await upstream.text().catch(() => '');
+          throw new Error(`Anthropic HTTP ${upstream.status} (${modelId}): ${errBody.slice(0, 180)}`);
+        }
+        const data = await upstream.json();
+        const text = (data.content || []).filter(b => b.type === 'text').map(b => b.text).join('\n').trim();
+        const inTok = Number(data.usage?.input_tokens || 0);
+        const outTok = Number(data.usage?.output_tokens || 0);
+        const cost = computeCostUsd(modelId, inTok, outTok, 0, 0);
+        await pool.query(
+          `INSERT INTO claude_workspace_usage_logs (user_id, conversation_id, model, input_tokens, output_tokens, cache_read_tokens, cost_usd)
+           VALUES (?, ?, ?, ?, ?, 0, ?)`,
+          [user.id, convId, modelId, inTok, outTok, cost]
+        ).catch(() => {});
+        return { text, inTok, outTok, cost, modelId };
+      };
+
+      let totalIn = 0, totalOut = 0, totalCost = 0;
+      let assistantThinking = '';
+      const emitThinking = (line) => {
+        assistantThinking += line + '\n';
+        sendSse({ type: 'thinking', delta: line + '\n' });
+      };
+
+      // FASE 1: Planificador (modelo rápido y barato)
+      const initialTasks = [
+        { id: 'plan', title: `Planificar subtareas (${plannerModel})`, status: 'in_progress' },
+        { id: 'workers', title: 'Ejecutar especialistas en paralelo', status: 'pending' },
+        { id: 'synth', title: `Verificar y sintetizar (${synthModel})`, status: 'pending' }
+      ];
+      sendSse({ type: 'tasks', tasks: initialTasks });
+      emitThinking(`🧭 [1/3 Planner · ${plannerModel}] Dividiendo la tarea en subtareas especializadas...`);
+
+      const planRes = await callOnce(
+        plannerModel,
+        'Eres un Orquestador de IA. Responde ÚNICAMENTE con un JSON array válido (sin markdown ni texto extra) de 2 a 4 subtareas independientes para resolver la petición del usuario. Formato exacto: [{"title":"titulo corto","tier":"fast|balanced|deep","prompt":"instruccion concreta para el especialista"}]. Usa "fast" para investigación/estructura, "balanced" para desarrollo/redacción y "deep" solo para arquitectura/auditoría crítica.',
+        cleanText,
+        1024
+      );
+      totalIn += planRes.inTok; totalOut += planRes.outTok; totalCost += planRes.cost;
+
+      let subtasks = [];
+      try {
+        const cleaned = planRes.text.replace(/^```json\s*/i, '').replace(/```$/i, '').trim();
+        const parsed = JSON.parse(cleaned);
+        if (Array.isArray(parsed)) {
+          subtasks = parsed.slice(0, 4).filter(s => s && s.title && s.prompt).map((s, idx) => ({
+            id: `w${idx + 1}`,
+            title: String(s.title).slice(0, 72),
+            tier: ['fast', 'balanced', 'deep'].includes(s.tier) ? s.tier : 'balanced',
+            prompt: String(s.prompt).slice(0, 1500),
+            status: 'in_progress'
+          }));
+        }
+      } catch (_) {}
+
+      if (subtasks.length === 0) {
+        subtasks = [
+          { id: 'w1', title: 'Análisis y enfoque principal', tier: 'fast', prompt: `Analiza la solicitud y enumera puntos clave, riesgos y requisitos: ${cleanText}`, status: 'in_progress' },
+          { id: 'w2', title: 'Desarrollo de la solución', tier: 'balanced', prompt: `Elabora la solución concreta, completa y accionable para: ${cleanText}`, status: 'in_progress' }
+        ];
+      }
+
+      let liveTasks = [
+        { id: 'plan', title: `Plan listo (${subtasks.length} subtareas)`, status: 'done' },
+        ...subtasks.map(s => ({ id: s.id, title: `${s.title} · ${pickTierModel(s.tier)}`, status: 'in_progress' })),
+        { id: 'synth', title: `Verificar y sintetizar (${synthModel})`, status: 'pending' }
+      ];
+      sendSse({ type: 'tasks', tasks: liveTasks });
+      emitThinking(`📋 Subtareas lanzadas en paralelo:\n${subtasks.map((s, i) => `  ${i + 1}. ${s.title} → ${pickTierModel(s.tier)}`).join('\n')}`);
+
+      // FASE 2: Workers en paralelo
+      const workerResults = await Promise.all(subtasks.map(async (st) => {
+        const wModel = pickTierModel(st.tier);
+        try {
+          const r = await callOnce(
+            wModel,
+            `Eres un agente especialista dentro de un orquestador multi-agente. Responde directo, riguroso y accionable en español para tu subtarea asignada: "${st.title}".`,
+            `SOLICITUD ORIGINAL:\n${cleanText}\n\nTU SUBTAREA:\n${st.prompt}`,
+            2048
+          );
+          totalIn += r.inTok; totalOut += r.outTok; totalCost += r.cost;
+          liveTasks = liveTasks.map(t => t.id === st.id ? { ...t, status: 'done' } : t);
+          sendSse({ type: 'tasks', tasks: liveTasks });
+          emitThinking(`✅ [${st.title} · ${wModel}] completada (${r.outTok} tokens).`);
+          return { title: st.title, model: wModel, text: r.text, ok: true };
+        } catch (wErr) {
+          liveTasks = liveTasks.map(t => t.id === st.id ? { ...t, status: 'error' } : t);
+          sendSse({ type: 'tasks', tasks: liveTasks });
+          emitThinking(`⚠️ [${st.title}] falló: ${wErr.message}`);
+          return { title: st.title, model: wModel, text: `Error: ${wErr.message}`, ok: false };
+        }
+      }));
+
+      // FASE 3: Sintetizador / Verificador
+      liveTasks = liveTasks.map(t => t.id === 'synth' ? { ...t, status: 'in_progress' } : t);
+      sendSse({ type: 'tasks', tasks: liveTasks });
+      emitThinking(`🧠 [3/3 Sintetizador · ${synthModel}] Integrando y verificando resultados...`);
+
+      const workerDump = workerResults
+        .map((w, idx) => `### Subtarea ${idx + 1}: ${w.title} (${w.model})\n${w.text}`)
+        .join('\n\n---\n\n');
+
+      const extraSys = reqSystemPrompt ? `\nInstrucciones extra del usuario:\n${String(reqSystemPrompt).slice(0, 1500)}` : '';
+      const synthRes = await callOnce(
+        synthModel,
+        `Eres el agente Sintetizador y Verificador de un Orquestador multi-agente. Recibes la solicitud original y el trabajo de varios especialistas en paralelo. Combina todo en UNA sola respuesta final clara, coherente, sin repeticiones ni contradicciones, en español y lista para usar.${extraSys}`,
+        `SOLICITUD ORIGINAL:\n${cleanText}\n\nAPORTES DE ESPECIALISTAS:\n${workerDump}`,
+        4096
+      );
+      totalIn += synthRes.inTok; totalOut += synthRes.outTok; totalCost += synthRes.cost;
+
+      liveTasks = liveTasks.map(t => t.id === 'synth' ? { ...t, status: 'done' } : t);
+      sendSse({ type: 'tasks', tasks: liveTasks });
+
+      const finalAnswer = synthRes.text || 'No se pudo sintetizar una respuesta.';
+      // Emitir respuesta final en bloques para sensación fluida de stream
+      const chunkSize = 80;
+      for (let i = 0; i < finalAnswer.length; i += chunkSize) {
+        sendSse({ type: 'token', delta: finalAnswer.slice(i, i + chunkSize) });
+      }
+
+      await pool.query(
+        `INSERT INTO claude_workspace_messages
+         (conversation_id, user_id, role, content, thinking, model, input_tokens, output_tokens, cost_usd)
+         VALUES (?, ?, 'assistant', ?, ?, ?, ?, ?, ?)`,
+        [convId, user.id, finalAnswer, assistantThinking.trim() || null, synthModel, totalIn, totalOut, totalCost]
+      );
+      await pool.query('UPDATE claude_workspace_conversations SET updated_at = NOW() WHERE id = ?', [convId]);
+
+      const quotaAfter = await getUserQuotaSnapshot(user);
+      sendSse({
+        type: 'done',
+        conversationId: convId,
+        usage: { inputTokens: totalIn, outputTokens: totalOut, costUsd: totalCost },
+        quota: quotaAfter
+      });
+      res.end();
+    } catch (err) {
+      console.error('[Claude Workspace Orchestrate Error]:', err.message);
+      if (sseStarted) {
+        sendSse({ type: 'error', error: err.message || 'Error inesperado en el orquestador.' });
+        if (!res.writableEnded) res.end();
+      } else {
+        res.status(500).json({ success: false, message: err.message });
+      }
+    }
+  });
+
   // --- Descarga segura de documentos generados por Claude ---
   app.get('/api/claude-workspace/files/:docId', async (req, res) => {
     try {
