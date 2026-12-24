@@ -187,39 +187,129 @@ const { isAdminAuthorized } = require('../middleware/requireAdminAuth');
             dateFilterExcel = "WHERE vencimiento >= DATE_FORMAT(CURDATE(), '%Y-%m-01')";
         }
 
-        // Finanzas
+        // Finanzas (fusionando cash_flow_entries en vivo con snapshots consolidados para meses históricos parciales)
         try {
-            const [flowSummary] = await pool.query(`
-                SELECT 
-                    SUM(CASE WHEN type = 'income' THEN amount ELSE 0 END) as total_income,
-                    SUM(CASE WHEN type = 'expense' THEN amount ELSE 0 END) as total_expense
-                FROM cash_flow_entries
-                ${dateFilterCashFlow}
-            `);
-            if (flowSummary.length > 0) {
-                stats.financials.totalIncome = Math.round(flowSummary[0].total_income || 0);
-                stats.financials.totalExpense = Math.round(flowSummary[0].total_expense || 0);
-                stats.financials.netProfit = stats.financials.totalIncome - stats.financials.totalExpense;
-            }
+            const bogotaNow = new Date(Date.now() - 5 * 3600 * 1000);
+            const currentYm = `${bogotaNow.getUTCFullYear()}-${String(bogotaNow.getUTCMonth() + 1).padStart(2, '0')}`;
+            const MONTH_SHORT_ES = ['Ene', 'Feb', 'Mar', 'Abr', 'May', 'Jun', 'Jul', 'Ago', 'Sep', 'Oct', 'Nov', 'Dic'];
+            const formatYmLabel = (ym) => {
+                const [yy, mm] = String(ym || '').split('-');
+                const mIdx = Number(mm) - 1;
+                return (yy && mIdx >= 0 && mIdx < 12) ? `${MONTH_SHORT_ES[mIdx]} ${yy}` : ym;
+            };
 
-            const [flowTrend] = await pool.query(`
-                SELECT 
-                    DATE_FORMAT(entry_date, '%b %Y') as month_year,
-                    SUM(CASE WHEN type = 'income' THEN amount ELSE 0 END) as income,
-                    SUM(CASE WHEN type = 'expense' THEN amount ELSE 0 END) as expense,
-                    YEAR(entry_date) as y, MONTH(entry_date) as m
-                FROM cash_flow_entries
-                ${dateFilterCashFlow}
-                GROUP BY month_year, y, m
-                ORDER BY y ASC, m ASC
-                LIMIT 12
-            `);
-            stats.financials.trend = flowTrend.map(f => ({
-                name: f.month_year,
-                ingresos: Math.round(f.income || 0),
-                egresos: Math.round(f.expense || 0),
-                ganancias: Math.round((f.income || 0) - (f.expense || 0))
-            }));
+            const isMonthlyMergeRange = timeframe === 'all_time' || timeframe === 'last_6_months' || !timeframe;
+
+            if (isMonthlyMergeRange) {
+                let minYm = null;
+                let maxMonthsLimit = 120;
+                if (timeframe === 'last_6_months') {
+                    const startD = new Date(Date.UTC(bogotaNow.getUTCFullYear(), bogotaNow.getUTCMonth() - 5, 1));
+                    minYm = `${startD.getUTCFullYear()}-${String(startD.getUTCMonth() + 1).padStart(2, '0')}`;
+                    maxMonthsLimit = 12;
+                }
+
+                const cfWhere = minYm ? "WHERE DATE_FORMAT(entry_date, '%Y-%m') >= ?" : "";
+                const cfParams = minYm ? [minYm] : [];
+                const snapWhere = minYm ? "WHERE period_month >= ?" : "";
+                const snapParams = minYm ? [minYm] : [];
+
+                const [[cfMonthly], [snapMonthly]] = await Promise.all([
+                    pool.query(`
+                        SELECT
+                            DATE_FORMAT(entry_date, '%Y-%m') AS ym,
+                            SUM(CASE WHEN type = 'income' THEN amount ELSE 0 END) AS income,
+                            SUM(CASE WHEN type = 'expense' THEN amount ELSE 0 END) AS expense
+                        FROM cash_flow_entries
+                        ${cfWhere}
+                        GROUP BY ym
+                        ORDER BY ym ASC
+                        LIMIT ?
+                    `, [...cfParams, maxMonthsLimit]),
+                    pool.query(`
+                        SELECT period_month AS ym, estimated_income, estimated_expense
+                        FROM monthly_accounting_snapshots
+                        ${snapWhere}
+                        ORDER BY period_month ASC
+                        LIMIT ?
+                    `, [...snapParams, maxMonthsLimit]).catch(() => [[]])
+                ]);
+
+                const cfByYm = new Map();
+                for (const r of (cfMonthly || [])) {
+                    if (!r.ym) continue;
+                    cfByYm.set(r.ym, {
+                        income: Math.round(Number(r.income || 0)),
+                        expense: Math.round(Number(r.expense || 0))
+                    });
+                }
+                const snapByYm = new Map();
+                for (const s of (snapMonthly || [])) {
+                    if (!s.ym) continue;
+                    snapByYm.set(s.ym, {
+                        income: Math.round(Number(s.estimated_income || 0)),
+                        expense: Math.round(Number(s.estimated_expense || 0))
+                    });
+                }
+
+                const allYms = Array.from(new Set([...cfByYm.keys(), ...snapByYm.keys()]))
+                    .filter(ym => /^\d{4}-\d{2}$/.test(ym))
+                    .sort((a, b) => a.localeCompare(b));
+
+                let totalInc = 0;
+                let totalExp = 0;
+                stats.financials.trend = allYms.map(ym => {
+                    const cf = cfByYm.get(ym) || { income: 0, expense: 0 };
+                    const snap = snapByYm.get(ym) || null;
+                    const useSnap = ym < currentYm && snap && snap.income > 0 && cf.income < snap.income * 0.6;
+                    const ingresos = useSnap ? snap.income : cf.income;
+                    const egresos = useSnap ? snap.expense : cf.expense;
+                    totalInc += ingresos;
+                    totalExp += egresos;
+                    return {
+                        ym,
+                        name: formatYmLabel(ym),
+                        ingresos,
+                        egresos,
+                        ganancias: ingresos - egresos,
+                        source: useSnap ? 'snapshot' : 'cash_flow'
+                    };
+                });
+                stats.financials.totalIncome = totalInc;
+                stats.financials.totalExpense = totalExp;
+                stats.financials.netProfit = totalInc - totalExp;
+            } else {
+                const [flowSummary] = await pool.query(`
+                    SELECT
+                        SUM(CASE WHEN type = 'income' THEN amount ELSE 0 END) as total_income,
+                        SUM(CASE WHEN type = 'expense' THEN amount ELSE 0 END) as total_expense
+                    FROM cash_flow_entries
+                    ${dateFilterCashFlow}
+                `);
+                if (flowSummary.length > 0) {
+                    stats.financials.totalIncome = Math.round(flowSummary[0].total_income || 0);
+                    stats.financials.totalExpense = Math.round(flowSummary[0].total_expense || 0);
+                    stats.financials.netProfit = stats.financials.totalIncome - stats.financials.totalExpense;
+                }
+
+                const [flowTrend] = await pool.query(`
+                    SELECT
+                        DATE_FORMAT(entry_date, '%Y-%m') as ym,
+                        SUM(CASE WHEN type = 'income' THEN amount ELSE 0 END) as income,
+                        SUM(CASE WHEN type = 'expense' THEN amount ELSE 0 END) as expense
+                    FROM cash_flow_entries
+                    ${dateFilterCashFlow}
+                    GROUP BY ym
+                    ORDER BY ym ASC
+                `);
+                stats.financials.trend = flowTrend.map(f => ({
+                    ym: f.ym,
+                    name: formatYmLabel(f.ym),
+                    ingresos: Math.round(f.income || 0),
+                    egresos: Math.round(f.expense || 0),
+                    ganancias: Math.round((f.income || 0) - (f.expense || 0))
+                }));
+            }
         } catch (fErr) {
             console.error("[Stats API] Error calculating financials:", fErr.message);
         }

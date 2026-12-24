@@ -58,7 +58,7 @@ function resolveCatalogPrice(platform, priceMap) {
 
 async function getExecutiveAnalytics({ months = 6 } = {}) {
   const startMs = Date.now();
-  const safeMonths = Math.max(2, Math.min(24, Number(months) || 6));
+  const safeMonths = Math.max(2, Math.min(60, Number(months) || 6));
   const todayIso = getBogotaTodayIso();
   const currentMonth = todayIso.slice(0, 7);
 
@@ -228,40 +228,60 @@ async function getExecutiveAnalytics({ months = 6 } = {}) {
   }
   const minMonth = monthKeys[0];
 
-  const [cfRows] = await pool.query(
-    `SELECT DATE_FORMAT(entry_date, '%Y-%m') AS ym, type, SUM(amount) AS total
-     FROM cash_flow_entries
-     WHERE DATE_FORMAT(entry_date, '%Y-%m') >= ?
-     GROUP BY DATE_FORMAT(entry_date, '%Y-%m'), type`,
-    [minMonth]
-  ).catch(() => [[]]);
+  const [[cfRows], [snapRows], [payrollRows]] = await Promise.all([
+    pool.query(
+      `SELECT DATE_FORMAT(entry_date, '%Y-%m') AS ym, type, SUM(amount) AS total
+       FROM cash_flow_entries
+       WHERE DATE_FORMAT(entry_date, '%Y-%m') >= ?
+       GROUP BY DATE_FORMAT(entry_date, '%Y-%m'), type`,
+      [minMonth]
+    ).catch(() => [[]]),
+    pool.query(
+      `SELECT period_month AS ym, estimated_income, estimated_expense
+       FROM monthly_accounting_snapshots
+       WHERE period_month >= ?`,
+      [minMonth]
+    ).catch(() => [[]]),
+    pool.query(
+      `SELECT payroll_month AS ym, SUM(total_payment) AS total
+       FROM monthly_payroll
+       WHERE payroll_month >= ?
+       GROUP BY payroll_month`,
+      [minMonth]
+    ).catch(() => [[]])
+  ]);
 
-  const [payrollRows] = await pool.query(
-    `SELECT payroll_month AS ym, SUM(total_payment) AS total
-     FROM monthly_payroll
-     WHERE payroll_month >= ?
-     GROUP BY payroll_month`,
-    [minMonth]
-  ).catch(() => [[]]);
+  const snapByYm = new Map();
+  for (const s of (snapRows || [])) {
+    if (!s.ym) continue;
+    snapByYm.set(s.ym, {
+      ingresos: Math.round(Number(s.estimated_income || 0)),
+      egresos: Math.round(Number(s.estimated_expense || 0))
+    });
+  }
 
   const pnlMap = new Map();
   monthKeys.forEach(m => {
     pnlMap.set(m, { month: m, ingresos: 0, egresos: 0, nomina: 0, utilidadNeta: 0, margenPct: 0 });
   });
-  for (const r of cfRows) {
+  for (const r of (cfRows || [])) {
     if (!r.ym || !pnlMap.has(r.ym)) continue;
     const item = pnlMap.get(r.ym);
     if (r.type === 'income') item.ingresos += Math.round(Number(r.total || 0));
     else if (r.type === 'expense') item.egresos += Math.round(Number(r.total || 0));
   }
-  for (const r of payrollRows) {
+  for (const r of (payrollRows || [])) {
     if (!r.ym || !pnlMap.has(r.ym)) continue;
     pnlMap.get(r.ym).nomina += Math.round(Number(r.total || 0));
   }
   const monthlyPnL = Array.from(pnlMap.values()).map(m => {
-    const utilidad = m.ingresos - m.egresos - m.nomina;
-    const margen = m.ingresos > 0 ? Math.round((utilidad / m.ingresos) * 1000) / 10 : 0;
-    return { ...m, utilidadNeta: utilidad, margenPct: margen };
+    const snap = snapByYm.get(m.month);
+    const useSnap = m.month < currentMonth && snap && snap.ingresos > 0 && m.ingresos < snap.ingresos * 0.6;
+    const ingresos = useSnap ? snap.ingresos : m.ingresos;
+    const egresos = useSnap ? snap.egresos : m.egresos;
+    const utilidad = ingresos - egresos - m.nomina;
+    const margen = ingresos > 0 ? Math.round((utilidad / ingresos) * 1000) / 10 : 0;
+    return { ...m, ingresos, egresos, utilidadNeta: utilidad, margenPct: margen };
   });
 
   // 3. Desempeño del equipo (últimos 30 días)
