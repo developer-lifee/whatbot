@@ -10,6 +10,29 @@ const fs = require('fs');
 const recentSafeSends = new Map();
 const SAFE_SEND_DEDUP_TTL_MS = 20000;
 
+async function trySendVia310Line(phone, message) {
+    try {
+        const cleanDigits = String(phone || '').replace(/\D/g, '');
+        if (!cleanDigits || !message) return { success: false, reason: 'datos_invalidos' };
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 8000);
+        const res = await fetch('http://127.0.0.1:3005/send', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ phone: cleanDigits, message: String(message) }),
+            signal: controller.signal
+        });
+        clearTimeout(timeoutId);
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data.success) {
+            return { success: true, targetJid: data.targetJid || null };
+        }
+        return { success: false, reason: data.message || `HTTP ${res.status}` };
+    } catch (err) {
+        return { success: false, reason: err.message || 'error_310' };
+    }
+}
+
 async function safeSend(message, text, userId = null, clientInstance = null) {
     if (!text || typeof text !== 'string' || text.replace(/🤖|👍|👋|\s/g, '').length === 0) {
         console.log(`[safeSend] 🛑 Cancelado envío de mensaje vacío o solo emojis: "${text}"`);
@@ -2154,6 +2177,19 @@ async function sendBulkCharges(client, records, requesterId = null, userStates =
         const { checkBeforeProactiveSend } = require('./services/contactDeliveryGuardService');
         const deliverCheck = await checkBeforeProactiveSend(client, r.phone || dest, { customerName: r.name });
         if (!deliverCheck.allowed) {
+            if (deliverCheck.status === 'undeliverable_blocked') {
+                const greetingFn310 = greetingVariants[exitosos % greetingVariants.length];
+                const fallbackMsg310 = `${greetingFn310(r.name, vencimientoTxt)}\n\nServicio(s): ${servicesToPrint}${totalText}\n\nTe escribimos desde nuestra línea alterna porque no recibiste nuestros avisos en la línea principal. Por favor confírmanos si deseas renovar o cancelar. ¡Gracias por preferirnos!`;
+                const res310 = await trySendVia310Line(r.phone || dest, fallbackMsg310);
+                if (res310.success) {
+                    console.log(`[Billing Fallback 310] ✅ Cobro enviado por línea 310 a ${r.name} (${r.phone}) -> ${res310.targetJid || 'ok'}`);
+                    exitosos++;
+                    try { recordBillingSentToday(r.phone); } catch (_) {}
+                    await new Promise(resolve => setTimeout(resolve, 4000));
+                    continue;
+                }
+                console.warn(`[Billing Fallback 310] ⚠️ Falló envío por 310 a ${r.name} (${r.phone}): ${res310.reason}`);
+            }
             console.log(`[Billing Anti-Ban] 🛑 Omitido cobro a ${r.name} (${r.phone}): ${deliverCheck.reason}`);
             continue;
         }
@@ -2663,13 +2699,23 @@ async function handleAutoCobros(message, userId, userStates, pendingConfirmation
         try {
             const activeCl = client || (message && message._client);
             const { checkBeforeProactiveSend } = require('./services/contactDeliveryGuardService');
+            const suspendMsg = `⚠️ *AVISO DE CORTE INMINENTE* ⚠️\n\nHola ${r.name}, te informamos que por falta de respuesta, tus cuentas de *${r.services.join(', ')}* serán suspendidas el día de hoy a menos de que envíes el comprobante de pago en el transcurso del día.\n\nPor favor envíanos tu comprobante lo antes posible para evitar la interrupción del servicio.`;
             const deliverCheck = await checkBeforeProactiveSend(activeCl, r.phone, { customerName: r.name });
             if (!deliverCheck.allowed) {
+                if (deliverCheck.status === 'undeliverable_blocked') {
+                    const res310 = await trySendVia310Line(r.phone, `${suspendMsg}\n\n_(Te escribimos desde nuestra línea alterna porque la principal no registró entrega.)_`);
+                    if (res310.success) {
+                        console.log(`[Billing Fallback 310] ✅ Aviso de corte enviado por línea 310 a ${r.name} (${r.phone})`);
+                        exitososCorte++;
+                        await new Promise(res => setTimeout(res, 1500));
+                        continue;
+                    }
+                    console.warn(`[Billing Fallback 310] ⚠️ Falló aviso de corte por 310 a ${r.name} (${r.phone}): ${res310.reason}`);
+                }
                 console.log(`[Billing Anti-Ban] 🛑 Omitido aviso de corte a ${r.name} (${r.phone}): ${deliverCheck.reason}`);
                 continue;
             }
             const destId = r.phone + '@c.us';
-            const suspendMsg = `⚠️ *AVISO DE CORTE INMINENTE* ⚠️\n\nHola ${r.name}, te informamos que por falta de respuesta, tus cuentas de *${r.services.join(', ')}* serán suspendidas el día de hoy a menos de que envíes el comprobante de pago en el transcurso del día.\n\nPor favor envíanos tu comprobante lo antes posible para evitar la interrupción del servicio.`;
             await safeSend(null, suspendMsg, destId, activeCl);
             exitososCorte++;
             await new Promise(res => setTimeout(res, 1000));
