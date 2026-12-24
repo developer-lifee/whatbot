@@ -1444,7 +1444,7 @@ app.post('/api/admin/agents/schedule/save', express.json(), async (req, res) => 
                     ...existing.map(s => toColShiftMs(d, s.start_time)),
                     ...incoming.map(s => toColShiftMs(d, s.start_time))
                 ];
-                const isNearTerm = candidateStarts.some(ms => (ms - nowMs) < twentyFourHoursMs && (ms - nowMs) > -twentyFourHoursMs);
+                const isNearTerm = candidateStarts.some(ms => ms >= nowMs && (ms - nowMs) < twentyFourHoursMs);
                 if (isNearTerm) {
                     nearTermDays.push(getDayDateLabel(d, weekStartDate));
                 }
@@ -1472,6 +1472,29 @@ app.post('/api/admin/agents/schedule/save', express.json(), async (req, res) => 
                 `);
 
                 const summaryText = changeMessages.join('\n');
+                const [[existingPendingReq]] = await pool.query(
+                    `SELECT id FROM schedule_change_requests
+                     WHERE agent_id = ? AND week_start = ? AND summary_text = ? AND status = 'pending'
+                     ORDER BY id DESC LIMIT 1`,
+                    [agentId, weekStartStr, summaryText]
+                );
+
+                if (existingPendingReq) {
+                    await pool.query(
+                        `UPDATE schedule_change_requests
+                         SET changes_json = ?, proposed_schedule_json = ?, created_at = CURRENT_TIMESTAMP
+                         WHERE id = ?`,
+                        [JSON.stringify(changeMessages), JSON.stringify(schedule), existingPendingReq.id]
+                    );
+                    return res.json({
+                        success: true,
+                        requiresApproval: true,
+                        duplicate: true,
+                        requestId: existingPendingReq.id,
+                        message: 'Ya existe una solicitud pendiente idéntica para este cambio. Sigue en espera de aprobación por Esteban.'
+                    });
+                }
+
                 const [reqIns] = await pool.query(
                     `INSERT INTO schedule_change_requests (agent_id, agent_email, agent_name, week_start, changes_json, proposed_schedule_json, summary_text, status)
                      VALUES (?, ?, ?, ?, ?, ?, ?, 'pending')`,
