@@ -1471,27 +1471,46 @@ app.post('/api/admin/agents/schedule/save', express.json(), async (req, res) => 
                     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
                 `);
 
-                const summaryText = changeMessages.join('\n');
+                const baseSummary = changeMessages.join('\n');
+                const changeReason = String(req.body?.change_reason || '').trim();
+                const summaryText = changeReason ? `${baseSummary}\nMotivo: ${changeReason}` : baseSummary;
+
                 const [[existingPendingReq]] = await pool.query(
-                    `SELECT id FROM schedule_change_requests
-                     WHERE agent_id = ? AND week_start = ? AND summary_text = ? AND status = 'pending'
+                    `SELECT id, summary_text FROM schedule_change_requests
+                     WHERE agent_id = ? AND week_start = ? AND status = 'pending'
+                       AND (summary_text = ? OR summary_text LIKE ?)
                      ORDER BY id DESC LIMIT 1`,
-                    [agentId, weekStartStr, summaryText]
+                    [agentId, weekStartStr, baseSummary, `${baseSummary}\nMotivo:%`]
                 );
 
                 if (existingPendingReq) {
-                    await pool.query(
-                        `UPDATE schedule_change_requests
-                         SET changes_json = ?, proposed_schedule_json = ?, created_at = CURRENT_TIMESTAMP
-                         WHERE id = ?`,
-                        [JSON.stringify(changeMessages), JSON.stringify(schedule), existingPendingReq.id]
-                    );
+                    if (changeReason) {
+                        await pool.query(
+                            `UPDATE schedule_change_requests
+                             SET changes_json = ?, proposed_schedule_json = ?, summary_text = ?, created_at = CURRENT_TIMESTAMP
+                             WHERE id = ?`,
+                            [JSON.stringify(changeMessages), JSON.stringify(schedule), summaryText, existingPendingReq.id]
+                        );
+                    }
                     return res.json({
-                        success: true,
+                        success: false,
                         requiresApproval: true,
                         duplicate: true,
+                        nearTermDays,
+                        changes: changeMessages,
                         requestId: existingPendingReq.id,
-                        message: 'Ya existe una solicitud pendiente idéntica para este cambio. Sigue en espera de aprobación por Esteban.'
+                        message: 'Ya enviaste una solicitud pendiente para este mismo cambio. Comunícate directamente con Esteban por WhatsApp indicándole la razón para que te la apruebe o revise.'
+                    });
+                }
+
+                if (!changeReason) {
+                    return res.json({
+                        success: false,
+                        requiresApproval: true,
+                        requiresReason: true,
+                        nearTermDays,
+                        changes: changeMessages,
+                        message: 'Este cambio afecta un turno que inicia en menos de 24 horas. Según la regla de agenda pactada, escribe la razón del cambio/cancelación para enviarla a Esteban y solicitar su aprobación.'
                     });
                 }
 
@@ -1508,7 +1527,7 @@ app.post('/api/admin/agents/schedule/save', express.json(), async (req, res) => 
                         'estebanavila182@outlook.com',
                         `⏰ Solicitud de cambio de horario (<24h) — ${targetAgentName}`,
                         `${requesterName} solicitó modificar turno(s) con menos de 24h (${nearTermDays.join(', ')}):\n${summaryText}`,
-                        JSON.stringify({ request_id: reqIns.insertId, agent_id: agentId, week_start: weekStartStr })
+                        JSON.stringify({ request_id: reqIns.insertId, agent_id: agentId, week_start: weekStartStr, reason: changeReason })
                     ]
                 ).catch(() => {});
 
@@ -1519,6 +1538,7 @@ app.post('/api/admin/agents/schedule/save', express.json(), async (req, res) => 
                             `👤 *Colaborador:* ${targetAgentName} (solicitado por ${requesterName})\n` +
                             `📅 *Semana:* ${weekStartStr} (${nearTermDays.join(', ')})\n\n` +
                             changeMessages.map(m => `• ${m}`).join('\n') +
+                            `\n\n📝 *Motivo:* ${changeReason}` +
                             `\n\n✅ Aprueba o rechaza desde el panel web (sección Turnos y Horarios).`;
                         await ctx.getClient().sendMessage(GROUP_ID, msgText);
                     } catch (waErr) {
@@ -1530,7 +1550,7 @@ app.post('/api/admin/agents/schedule/save', express.json(), async (req, res) => 
                     success: true,
                     requiresApproval: true,
                     requestId: reqIns.insertId,
-                    message: 'Tu cambio afecta un turno que inicia en menos de 24 horas. Se envió una solicitud de aprobación a Esteban antes de aplicar el cambio.'
+                    message: 'Tu solicitud con el motivo fue enviada a Esteban. Comunícate con él por WhatsApp si necesitas una respuesta rápida.'
                 });
             }
         }
