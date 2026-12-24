@@ -269,11 +269,103 @@ async function evaluateMonthlyBonuses(monthStr = getCurrentMonthBogota(), { maxB
   };
 }
 
+function formatBonusReportWhatsApp(report) {
+  const header =
+    `📊 *EVALUACIÓN MENSUAL DE BONOS (${report.month}) — SOLO PROPUESTA*\n` +
+    `Flujo neto: *$${Math.round(report.budget.netCash).toLocaleString('es-CO')}* ` +
+    `(Ing $${Math.round(report.budget.income).toLocaleString('es-CO')} − Egr $${Math.round(report.budget.expense).toLocaleString('es-CO')})\n` +
+    `Tope bono disponible: *$${report.budget.capCop.toLocaleString('es-CO')}* (máx. $${DEFAULT_MAX_BONUS_COP.toLocaleString('es-CO')})\n`;
+
+  const blocks = (report.evaluations || []).map(ev => {
+    const pros = ev.pros.length ? ev.pros.map(p => `  ✅ ${p}`).join('\n') : '  • Sin pros registrados';
+    const cons = ev.cons.length ? ev.cons.map(c => `  ⚠️ ${c}`).join('\n') : '  • Sin contras registrados';
+    return (
+      `\n👤 *${ev.fullname}* — Score: *${ev.finalScore}/100* (base ${ev.basePoints} − pen ${ev.penaltyPoints})\n` +
+      `${pros}\n${cons}\n` +
+      `💰 *Bono sugerido:* *$${ev.suggestedBonus.toLocaleString('es-CO')} COP*`
+    );
+  });
+
+  const footer =
+    `\n\n_Solo propuesta: no modifica nómina hasta que tú lo apruebes._\n` +
+    `_Para aplicar por CLI:_ \`node services/monthlyBonusEvaluatorService.js ${report.month} --apply\``;
+
+  return `${header}${blocks.join('\n')}${footer}`;
+}
+
+let bonusReportSchedulerStarted = false;
+let bonusReportRunning = false;
+
+function initMonthlyBonusReportScheduler(getClient, getStatus, notifyJid) {
+  if (bonusReportSchedulerStarted) return;
+  bonusReportSchedulerStarted = true;
+
+  const fs = require('fs');
+  const path = require('path');
+  const statePath = path.join(__dirname, '..', 'data', 'last_bonus_report_month.json');
+
+  const readLastSent = () => {
+    try {
+      const raw = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+      return raw && raw.lastMonth ? String(raw.lastMonth) : '';
+    } catch {
+      return '';
+    }
+  };
+
+  const writeLastSent = (monthStr) => {
+    try {
+      fs.mkdirSync(path.dirname(statePath), { recursive: true });
+      fs.writeFileSync(statePath, JSON.stringify({ lastMonth: monthStr, sentAt: new Date().toISOString() }, null, 2));
+    } catch (e) {
+      console.warn('[BonusReport] No se pudo guardar estado:', e.message);
+    }
+  };
+
+  const checkAndSend = async () => {
+    if (bonusReportRunning) return;
+    const bogota = new Date(Date.now() - 5 * 3600 * 1000);
+    const day = bogota.getUTCDate();
+    const hour = bogota.getUTCHours();
+    const monthStr = `${bogota.getUTCFullYear()}-${String(bogota.getUTCMonth() + 1).padStart(2, '0')}`;
+
+    // En febrero no existe día 30; enviar el último día (28/29). Resto de meses: día 30 desde las 9:00 a.m. COT.
+    const lastDay = new Date(Date.UTC(bogota.getUTCFullYear(), bogota.getUTCMonth() + 1, 0)).getUTCDate();
+    const targetDay = Math.min(30, lastDay);
+    if (day !== targetDay || hour < 9) return;
+    if (readLastSent() === monthStr) return;
+
+    const client = typeof getClient === 'function' ? getClient() : null;
+    const status = typeof getStatus === 'function' ? getStatus() : '';
+    if (!client || status !== 'CONNECTED' || !notifyJid) return;
+
+    bonusReportRunning = true;
+    try {
+      const report = await evaluateMonthlyBonuses(monthStr, { apply: false });
+      const msg = formatBonusReportWhatsApp(report);
+      await client.sendMessage(notifyJid, msg);
+      writeLastSent(monthStr);
+      console.log(`[BonusReport] ✅ Reporte mensual de bonos (${monthStr}) enviado a ${notifyJid}.`);
+    } catch (err) {
+      console.error('[BonusReport] Error enviando reporte:', err?.message || err);
+    } finally {
+      bonusReportRunning = false;
+    }
+  };
+
+  // Revisión cada 30 minutos (y 1 chequeo al arrancar tras 45s)
+  setTimeout(checkAndSend, 45 * 1000);
+  setInterval(checkAndSend, 30 * 60 * 1000);
+  console.log('📊 [BONUS-REPORT] Reporte automático de bonos (día 30, 9:00 a.m. COT) inicializado.');
+}
+
 module.exports = {
   DEFAULT_MAX_BONUS_COP,
   getAvailableBonusBudget,
   evaluateAgentForMonth,
   evaluateMonthlyBonuses,
+  formatBonusReportWhatsApp,
+  initMonthlyBonusReportScheduler,
 };
 
 if (require.main === module) {

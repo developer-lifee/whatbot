@@ -6774,6 +6774,8 @@ client.on('ready', () => {
     try {
         const { initAutoPayrollScheduler } = require('./services/autoPayrollService');
         initAutoPayrollScheduler(() => client, () => currentWhatsappStatus, OPERATOR_NUMBER);
+        const { initMonthlyBonusReportScheduler } = require('./services/monthlyBonusEvaluatorService');
+        initMonthlyBonusReportScheduler(() => client, () => currentWhatsappStatus, OPERATOR_NUMBER);
     } catch (apErr) {
         console.error('❌ Error inicializando auto-liquidación de nómina:', apErr.message);
     }
