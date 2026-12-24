@@ -98,7 +98,7 @@ async function resolveCanonicalChatJid(tenantId, client, rawJid, msg = null) {
       pool.query(
         'UPDATE saas_bot_messages_log SET customer_jid = ? WHERE tenant_id = ? AND customer_jid = ?',
         [canonical, Number(tenantId), original]
-      ).catch(() => {});
+      ).catch(() => { });
     }
   });
 }
@@ -301,6 +301,9 @@ async function ensureSaasBotTables() {
   if (!colNames.has('human_pause_minutes')) {
     await pool.query('ALTER TABLE saas_bot_tenants ADD COLUMN human_pause_minutes INT DEFAULT 30 AFTER is_bot_active');
   }
+  if (!colNames.has('allowed_phones')) {
+    await pool.query('ALTER TABLE saas_bot_tenants ADD COLUMN allowed_phones TEXT NULL AFTER human_pause_minutes').catch(() => { });
+  }
   if (!colNames.has('dashboard_prefs')) {
     await pool.query('ALTER TABLE saas_bot_tenants ADD COLUMN dashboard_prefs LONGTEXT NULL');
   }
@@ -308,7 +311,7 @@ async function ensureSaasBotTables() {
     await pool.query('ALTER TABLE saas_bot_tenants ADD COLUMN enabled_modules LONGTEXT NULL');
   }
   if (!colNames.has('store_slug')) {
-    await pool.query('ALTER TABLE saas_bot_tenants ADD COLUMN store_slug VARCHAR(120) NULL AFTER enabled_modules').catch(() => {});
+    await pool.query('ALTER TABLE saas_bot_tenants ADD COLUMN store_slug VARCHAR(120) NULL AFTER enabled_modules').catch(() => { });
   }
 
   const [audioCols] = await pool.query('SHOW COLUMNS FROM saas_bot_audios');
@@ -357,17 +360,17 @@ async function ensureSaasBotTables() {
 
   await pool.query(
     "ALTER TABLE saas_bot_improvements MODIFY COLUMN status ENUM('proposed','accepted','applied','reverted','escalated_core','queued_restart','dismissed') DEFAULT 'proposed'"
-  ).catch(() => {});
+  ).catch(() => { });
 
   // Migraciones seguras para Bolsa de Automejoras y Cotizaciones CLI
-  await pool.query('ALTER TABLE saas_bot_tenants ADD COLUMN improvement_credits_cop DECIMAL(12,2) NOT NULL DEFAULT 0').catch(() => {});
-  await pool.query('ALTER TABLE saas_bot_improvements ADD COLUMN quoted_price_cop DECIMAL(12,2) NOT NULL DEFAULT 0').catch(() => {});
-  await pool.query('ALTER TABLE saas_bot_improvements ADD COLUMN quote_tier VARCHAR(16) NULL').catch(() => {});
-  await pool.query('ALTER TABLE saas_bot_improvements ADD COLUMN quote_reason VARCHAR(255) NULL').catch(() => {});
-  await pool.query("ALTER TABLE saas_bot_improvements ADD COLUMN billing_status ENUM('free','quoted','paid','refunded') NOT NULL DEFAULT 'free'").catch(() => {});
-  await pool.query('ALTER TABLE saas_bot_improvements ADD COLUMN paid_at DATETIME NULL').catch(() => {});
-  await pool.query('ALTER TABLE saas_bot_improvements ADD COLUMN quote_visible_at DATETIME NULL').catch(() => {});
-  await pool.query('ALTER TABLE saas_bot_improvements ADD COLUMN estimated_delivery_at DATETIME NULL').catch(() => {});
+  await pool.query('ALTER TABLE saas_bot_tenants ADD COLUMN improvement_credits_cop DECIMAL(12,2) NOT NULL DEFAULT 0').catch(() => { });
+  await pool.query('ALTER TABLE saas_bot_improvements ADD COLUMN quoted_price_cop DECIMAL(12,2) NOT NULL DEFAULT 0').catch(() => { });
+  await pool.query('ALTER TABLE saas_bot_improvements ADD COLUMN quote_tier VARCHAR(16) NULL').catch(() => { });
+  await pool.query('ALTER TABLE saas_bot_improvements ADD COLUMN quote_reason VARCHAR(255) NULL').catch(() => { });
+  await pool.query("ALTER TABLE saas_bot_improvements ADD COLUMN billing_status ENUM('free','quoted','paid','refunded') NOT NULL DEFAULT 'free'").catch(() => { });
+  await pool.query('ALTER TABLE saas_bot_improvements ADD COLUMN paid_at DATETIME NULL').catch(() => { });
+  await pool.query('ALTER TABLE saas_bot_improvements ADD COLUMN quote_visible_at DATETIME NULL').catch(() => { });
+  await pool.query('ALTER TABLE saas_bot_improvements ADD COLUMN estimated_delivery_at DATETIME NULL').catch(() => { });
 
   await pool.query(`
     CREATE TABLE IF NOT EXISTS saas_bot_credit_ledger (
@@ -383,7 +386,7 @@ async function ensureSaasBotTables() {
       INDEX idx_scl_tenant (tenant_id, id)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
   `);
-  await pool.query("ALTER TABLE saas_bot_credit_ledger MODIFY COLUMN type ENUM('recharge','deduction','refund','bonus','direct_payment') NOT NULL").catch(() => {});
+  await pool.query("ALTER TABLE saas_bot_credit_ledger MODIFY COLUMN type ENUM('recharge','deduction','refund','bonus','direct_payment') NOT NULL").catch(() => { });
 
   await pool.query(`
     CREATE TABLE IF NOT EXISTS saas_bot_data_sources (
@@ -405,7 +408,7 @@ async function ensureSaasBotTables() {
 
   await pool.query(
     "ALTER TABLE saas_bot_data_sources MODIFY COLUMN source_type ENUM('google_sheets','uploaded_table','retailer_store') DEFAULT 'google_sheets'"
-  ).catch(() => {});
+  ).catch(() => { });
 
   await pool.query(`
     CREATE TABLE IF NOT EXISTS saas_bot_bug_tickets (
@@ -470,7 +473,7 @@ function parseDashboardPrefs(raw) {
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
         obj = parsed;
       }
-    } catch {}
+    } catch { }
   }
   const favs = Array.isArray(obj.favoriteAudioIds)
     ? Array.from(new Set(obj.favoriteAudioIds.map(n => Number(n)).filter(n => Number.isInteger(n) && n > 0)))
@@ -503,7 +506,7 @@ function parseEnabledModules(raw) {
     try {
       const parsed = JSON.parse(raw);
       if (Array.isArray(parsed)) list = parsed;
-    } catch {}
+    } catch { }
   }
   return Array.from(new Set(list.map(x => String(x || '').trim().toLowerCase()).filter(Boolean)));
 }
@@ -616,8 +619,8 @@ function parseCsvTable(csvText) {
 function formatDataSourceSummary(row) {
   let headers = [];
   let rows = [];
-  try { headers = JSON.parse(row.headers_json || '[]'); } catch {}
-  try { rows = JSON.parse(row.rows_json || '[]'); } catch {}
+  try { headers = JSON.parse(row.headers_json || '[]'); } catch { }
+  try { rows = JSON.parse(row.rows_json || '[]'); } catch { }
   return {
     id: row.id,
     tenant_id: row.tenant_id,
@@ -755,7 +758,7 @@ function parseStoreProductsArray(rawProducts) {
     try {
       const parsed = JSON.parse(rawProducts);
       if (Array.isArray(parsed)) list = parsed;
-    } catch {}
+    } catch { }
   }
   return list.filter(p => p && String(p.name || '').trim() !== '');
 }
@@ -905,13 +908,13 @@ async function buildLiveDataContextForMessage(tenant, incomingText) {
   const hasCrmSheets = parseEnabledModules(tenant.enabled_modules).includes('crm_sheets');
   const [sources] = hasCrmSheets
     ? await pool.query(
-        'SELECT * FROM saas_bot_data_sources WHERE tenant_id = ? AND is_active = 1 ORDER BY id DESC',
-        [Number(tenant.id)]
-      )
+      'SELECT * FROM saas_bot_data_sources WHERE tenant_id = ? AND is_active = 1 ORDER BY id DESC',
+      [Number(tenant.id)]
+    )
     : await pool.query(
-        "SELECT * FROM saas_bot_data_sources WHERE tenant_id = ? AND is_active = 1 AND source_type = 'retailer_store' ORDER BY id DESC",
-        [Number(tenant.id)]
-      );
+      "SELECT * FROM saas_bot_data_sources WHERE tenant_id = ? AND is_active = 1 AND source_type = 'retailer_store' ORDER BY id DESC",
+      [Number(tenant.id)]
+    );
   if (!sources || sources.length === 0) return '';
 
   const fiveMinAgo = Date.now() - 5 * 60 * 1000;
@@ -924,7 +927,7 @@ async function buildLiveDataContextForMessage(tenant, incomingText) {
           await syncGoogleSheetSource(tenant.id, { id: src.id });
           const [[refreshed]] = await pool.query('SELECT * FROM saas_bot_data_sources WHERE id = ? LIMIT 1', [src.id]);
           if (refreshed) sources[i] = refreshed;
-        } catch {}
+        } catch { }
       }
     }
   }
@@ -942,7 +945,7 @@ async function buildLiveDataContextForMessage(tenant, incomingText) {
 
   for (const src of sources) {
     let rows = [];
-    try { rows = JSON.parse(src.rows_json || '[]'); } catch {}
+    try { rows = JSON.parse(src.rows_json || '[]'); } catch { }
     if (!Array.isArray(rows) || rows.length === 0) continue;
 
     for (let idx = 0; idx < rows.length; idx++) {
@@ -1259,7 +1262,7 @@ function safeParseLlmJson(raw) {
     if (firstBrace !== -1 && lastBrace > firstBrace) {
       try {
         return JSON.parse(cleaned.slice(firstBrace, lastBrace + 1));
-      } catch (_) {}
+      } catch (_) { }
     }
     return null;
   }
@@ -1393,7 +1396,7 @@ async function sendHumanVoiceNote(client, chatId, oggBuffer, durationSec = 5) {
   const recMs = Math.min(Math.max(3500, (Number(durationSec) || 5) * 650), 14000) + randomBetween(200, 900);
   const chat = await client.getChatById(chatId).catch(() => null);
   try {
-    if (chat) await chat.sendStateRecording().catch(() => {});
+    if (chat) await chat.sendStateRecording().catch(() => { });
     await sleep(recMs);
     const media = new MessageMedia('audio/ogg; codecs=opus', oggBuffer.toString('base64'), 'voice.ogg');
     let sent;
@@ -1428,7 +1431,7 @@ async function sendHumanVoiceNote(client, chatId, oggBuffer, durationSec = 5) {
     markBotSentMessage(sent);
     return sent;
   } finally {
-    if (chat) await chat.clearState().catch(() => {});
+    if (chat) await chat.clearState().catch(() => { });
   }
 }
 
@@ -1451,12 +1454,12 @@ async function sendHumanText(client, chatId, text) {
   const typeMs = Math.min(Math.max(1500, String(text || '').length * 38), 7500) + randomBetween(200, 700);
   const chat = await client.getChatById(chatId).catch(() => null);
   try {
-    if (chat) await chat.sendStateTyping().catch(() => {});
+    if (chat) await chat.sendStateTyping().catch(() => { });
     await sleep(typeMs);
     const sent = await client.sendMessage(chatId, text, { sendSeen: false });
     markBotSentMessage(sent);
   } finally {
-    if (chat) await chat.clearState().catch(() => {});
+    if (chat) await chat.clearState().catch(() => { });
   }
 }
 
@@ -1571,6 +1574,33 @@ async function processHumanTenantBatch(tenantId, remoteJid, batchItems) {
     return;
   }
 
+  // Lista blanca opcional (modo pareja / VIP): si está configurada, SOLO responde a esos números (últimos 10 dígitos)
+  const rawAllowed = String(tenant.allowed_phones || '').trim();
+  if (rawAllowed) {
+    const allowedSet = new Set(
+      rawAllowed
+        .split(/[\s,;\n]+/)
+        .map(p => String(p || '').replace(/\D/g, '').slice(-10))
+        .filter(p => p.length === 10)
+    );
+    if (allowedSet.size > 0) {
+      let senderDigits = String(remoteJid || '').split('@')[0].replace(/\D/g, '');
+      if (String(remoteJid || '').endsWith('@lid')) {
+        try {
+          const [lmRows] = await pool.query('SELECT phone FROM lid_phone_map WHERE lid = ? LIMIT 1', [remoteJid]);
+          if (lmRows && lmRows[0] && lmRows[0].phone) {
+            senderDigits = String(lmRows[0].phone).replace(/\D/g, '');
+          }
+        } catch (_) { }
+      }
+      const senderTail10 = senderDigits.slice(-10);
+      if (!senderTail10 || !allowedSet.has(senderTail10)) {
+        console.log(`[SaaS Bot #${tenantId}] 🛡️ Omitido por lista blanca (allowed_phones): ${remoteJid} (tail10=${senderTail10 || 'N/A'}).`);
+        return;
+      }
+    }
+  }
+
   if (tenant.expires_at && new Date(tenant.expires_at).getTime() < Date.now()) {
     console.warn(`[SaaS Bot #${tenantId}] Suscripción vencida (${tenant.expires_at}).`);
     return;
@@ -1617,7 +1647,7 @@ async function processHumanTenantBatch(tenantId, remoteJid, batchItems) {
   await sleep(randomBetween(1200, 2800));
   const chat = await sess.client.getChatById(sendTargetJid).catch(() => sess.client.getChatById(remoteJid).catch(() => null));
   if (chat) {
-    await chat.sendSeen().catch(() => {});
+    await chat.sendSeen().catch(() => { });
   }
 
   const histKey = `${tenantId}:${remoteJid}`;
@@ -1871,7 +1901,7 @@ async function ensureTenantClientReady(id, client, stateObj) {
       await pool.query(
         'UPDATE saas_bot_tenants SET wa_status = ?, wa_phone = COALESCE(?, wa_phone), last_connected_at = NOW() WHERE id = ?',
         ['CONNECTED', phone, id]
-      ).catch(() => {});
+      ).catch(() => { });
       console.log(`[SaaS Bot #${id}] 🔄 Estado restaurado a CONNECTED tras reautenticación interna (${phone || 'OK'}).`);
     }
     return true;
@@ -1998,7 +2028,7 @@ async function startTenantSession(tenantId, options = {}) {
       existing.healthInterval = null;
     }
     if (existing.client) {
-      try { await existing.client.destroy(); } catch {}
+      try { await existing.client.destroy(); } catch { }
     }
   }
 
@@ -2087,7 +2117,7 @@ async function startTenantSession(tenantId, options = {}) {
         }
         stateObj.qrDataUrl = await qrcode.toDataURL(qr);
         stateObj.status = 'QR_READY';
-        await pool.query('UPDATE saas_bot_tenants SET wa_status = ? WHERE id = ?', ['QR_READY', id]).catch(() => {});
+        await pool.query('UPDATE saas_bot_tenants SET wa_status = ? WHERE id = ?', ['QR_READY', id]).catch(() => { });
         console.log(`[SaaS Bot #${id}] 📷 QR de WhatsApp Web generado`);
       } catch (qrErr) {
         stateObj.lastError = qrErr.message;
@@ -2105,7 +2135,7 @@ async function startTenantSession(tenantId, options = {}) {
         stateObj.isStarting = false;
         stateObj.status = 'PAIRING_CODE_READY';
         stateObj.lastError = null;
-        await pool.query('UPDATE saas_bot_tenants SET wa_status = ? WHERE id = ?', ['PAIRING_CODE_READY', id]).catch(() => {});
+        await pool.query('UPDATE saas_bot_tenants SET wa_status = ? WHERE id = ?', ['PAIRING_CODE_READY', id]).catch(() => { });
         console.log(`[SaaS Bot #${id}] 🔢 Código de vinculación actualizado: ${cleanCode}`);
       } catch (codeErr) {
         stateObj.lastError = codeErr.message;
@@ -2127,7 +2157,7 @@ async function startTenantSession(tenantId, options = {}) {
       stateObj.pairingCode = null;
       if (stateObj.status === 'CONNECTED' && client._readyEmitted) {
         console.log(`[SaaS Bot #${id}] 🔄 Reautenticación interna de WhatsApp Web mientras ya estaba CONNECTED (manteniendo estado).`);
-        ensureTenantClientReady(id, client, stateObj).catch(() => {});
+        ensureTenantClientReady(id, client, stateObj).catch(() => { });
         return;
       }
       stateObj.status = 'CONNECTING';
@@ -2147,7 +2177,7 @@ async function startTenantSession(tenantId, options = {}) {
           if (ready && client._eventsAttached) {
             clearAuthReadyInterval();
           }
-        } catch (_) {}
+        } catch (_) { }
       }, 2000);
     });
 
@@ -2168,10 +2198,10 @@ async function startTenantSession(tenantId, options = {}) {
       await pool.query(
         'UPDATE saas_bot_tenants SET wa_status = ?, wa_phone = ?, last_connected_at = NOW() WHERE id = ?',
         ['CONNECTED', phone, id]
-      ).catch(() => {});
+      ).catch(() => { });
       console.log(`[SaaS Bot #${id}] ✅ WhatsApp Web conectado (${phone || 'OK'})`);
       setTimeout(() => {
-        syncMissedTenantMessages(id, client).catch(() => {});
+        syncMissedTenantMessages(id, client).catch(() => { });
       }, 8000);
 
       // Watchdog de salud cada 45s: detecta sesiones zombie sin listeners (ej. recarga interna de WA Web) o página cerrada
@@ -2183,8 +2213,8 @@ async function startTenantSession(tenantId, options = {}) {
             clearHealthInterval();
             stateObj.status = 'CONNECTING';
             stateObj.lastError = 'Sesión interrumpida. Reconectando automáticamente...';
-            await pool.query('UPDATE saas_bot_tenants SET wa_status = ? WHERE id = ?', ['CONNECTING', id]).catch(() => {});
-            startTenantSession(id, { forceRestart: true }).catch(() => {});
+            await pool.query('UPDATE saas_bot_tenants SET wa_status = ? WHERE id = ?', ['CONNECTING', id]).catch(() => { });
+            startTenantSession(id, { forceRestart: true }).catch(() => { });
             return;
           }
 
@@ -2199,7 +2229,7 @@ async function startTenantSession(tenantId, options = {}) {
           if (health.hasStore && (!health.hasMsgAddHook || !health.attachedFlag || !health.hasBinding)) {
             console.warn(`[SaaS Bot #${id}] 🩹 Detectada pérdida de listeners en WhatsApp Web (sesión zombie). Re-inyectando automáticamente...`);
             await ensureTenantClientReady(id, client, stateObj);
-            syncMissedTenantMessages(id, client).catch(() => {});
+            syncMissedTenantMessages(id, client).catch(() => { });
           }
         } catch (err) {
           stateObj.healthFailures = (stateObj.healthFailures || 0) + 1;
@@ -2208,8 +2238,8 @@ async function startTenantSession(tenantId, options = {}) {
             clearHealthInterval();
             stateObj.status = 'CONNECTING';
             stateObj.lastError = 'Reiniciando sesión de WhatsApp Web por bloqueo...';
-            await pool.query('UPDATE saas_bot_tenants SET wa_status = ? WHERE id = ?', ['CONNECTING', id]).catch(() => {});
-            startTenantSession(id, { forceRestart: true }).catch(() => {});
+            await pool.query('UPDATE saas_bot_tenants SET wa_status = ? WHERE id = ?', ['CONNECTING', id]).catch(() => { });
+            startTenantSession(id, { forceRestart: true }).catch(() => { });
           }
         }
       }, 45000);
@@ -2223,7 +2253,7 @@ async function startTenantSession(tenantId, options = {}) {
       stateObj.status = 'DISCONNECTED';
       stateObj.qrDataUrl = null;
       stateObj.lastError = msg || 'Error de autenticación de WhatsApp Web';
-      await pool.query('UPDATE saas_bot_tenants SET wa_status = ? WHERE id = ?', ['DISCONNECTED', id]).catch(() => {});
+      await pool.query('UPDATE saas_bot_tenants SET wa_status = ? WHERE id = ?', ['DISCONNECTED', id]).catch(() => { });
       console.error(`[SaaS Bot #${id}] Error auth_failure:`, msg);
     });
 
@@ -2238,20 +2268,20 @@ async function startTenantSession(tenantId, options = {}) {
         stateObj.status = 'DISCONNECTED';
         stateObj.phone = null;
         if (loggedOut) {
-          try { fs.rmSync(sessionDir, { recursive: true, force: true }); } catch {}
+          try { fs.rmSync(sessionDir, { recursive: true, force: true }); } catch { }
         }
-        await pool.query('UPDATE saas_bot_tenants SET wa_status = ?, wa_phone = NULL WHERE id = ?', ['DISCONNECTED', id]).catch(() => {});
+        await pool.query('UPDATE saas_bot_tenants SET wa_status = ?, wa_phone = NULL WHERE id = ?', ['DISCONNECTED', id]).catch(() => { });
         console.log(`[SaaS Bot #${id}] Sesión cerrada (${reason || 'manual'}).`);
       } else {
         stateObj.status = 'CONNECTING';
         stateObj.lastError = `Reconectando (${reason || 'desconexión'})...`;
-        await pool.query('UPDATE saas_bot_tenants SET wa_status = ? WHERE id = ?', ['CONNECTING', id]).catch(() => {});
+        await pool.query('UPDATE saas_bot_tenants SET wa_status = ? WHERE id = ?', ['CONNECTING', id]).catch(() => { });
         setTimeout(() => {
           const cur = sessions.get(id);
           if (cur && !cur.manualStop) {
             cur.status = 'CONNECTING';
             cur.isStarting = false;
-            startTenantSession(id, { forceRestart: true }).catch(() => {});
+            startTenantSession(id, { forceRestart: true }).catch(() => { });
           }
         }, 5000);
       }
@@ -2314,7 +2344,7 @@ async function startTenantSession(tenantId, options = {}) {
       }
     });
 
-    await pool.query('UPDATE saas_bot_tenants SET wa_status = ? WHERE id = ?', ['CONNECTING', id]).catch(() => {});
+    await pool.query('UPDATE saas_bot_tenants SET wa_status = ? WHERE id = ?', ['CONNECTING', id]).catch(() => { });
     clearStartupWatchdog();
     const hasSavedSession = fs.existsSync(sessionDir);
     const watchdogMs = hasSavedSession ? 120000 : 75000;
@@ -2322,21 +2352,21 @@ async function startTenantSession(tenantId, options = {}) {
       stateObj.startupWatchdog = null;
       if (stateObj.manualStop || !stateObj.isStarting || stateObj.status !== 'CONNECTING') return;
       console.warn(`[SaaS Bot #${id}] ⏱️ Timeout iniciando WhatsApp Web (${Math.round(watchdogMs / 1000)}s sin QR/ready, intento ${attempt}/3). Limpiando bloqueos y reintentando...`);
-      try { await client.destroy(); } catch {}
+      try { await client.destroy(); } catch { }
       cleanChromiumLocks(sessionDir);
       try {
         const [[tRow]] = await pool.query('SELECT last_connected_at FROM saas_bot_tenants WHERE id = ? LIMIT 1', [id]);
         if (!tRow?.last_connected_at) {
           fs.rmSync(sessionDir, { recursive: true, force: true });
         }
-      } catch {}
+      } catch { }
       if (attempt < 3 && !stateObj.manualStop) {
-        startTenantSession(id, { attempt: attempt + 1, forceRestart: true }).catch(() => {});
+        startTenantSession(id, { attempt: attempt + 1, forceRestart: true }).catch(() => { });
       } else {
         stateObj.isStarting = false;
         stateObj.status = 'DISCONNECTED';
         stateObj.lastError = 'No se pudo completar el arranque de WhatsApp Web a tiempo. Pulsa "Reiniciar conexión" e intenta de nuevo.';
-        await pool.query('UPDATE saas_bot_tenants SET wa_status = ? WHERE id = ?', ['DISCONNECTED', id]).catch(() => {});
+        await pool.query('UPDATE saas_bot_tenants SET wa_status = ? WHERE id = ?', ['DISCONNECTED', id]).catch(() => { });
       }
     }, watchdogMs);
 
@@ -2349,17 +2379,17 @@ async function startTenantSession(tenantId, options = {}) {
         stateObj.status = 'CONNECTING';
         stateObj.isStarting = true;
         stateObj.lastError = 'Reiniciando conexión con WhatsApp Web...';
-        try { await client.destroy(); } catch {}
+        try { await client.destroy(); } catch { }
         await sleep(4000);
         if (!stateObj.manualStop) {
-          startTenantSession(id, { attempt: attempt + 1, forceRestart: true }).catch(() => {});
+          startTenantSession(id, { attempt: attempt + 1, forceRestart: true }).catch(() => { });
         }
         return;
       }
       stateObj.isStarting = false;
       stateObj.status = 'DISCONNECTED';
       stateObj.lastError = errMsg;
-      await pool.query('UPDATE saas_bot_tenants SET wa_status = ? WHERE id = ?', ['DISCONNECTED', id]).catch(() => {});
+      await pool.query('UPDATE saas_bot_tenants SET wa_status = ? WHERE id = ?', ['DISCONNECTED', id]).catch(() => { });
       console.error(`[SaaS Bot #${id}] Error en client.initialize():`, errMsg);
     });
   } catch (err) {
@@ -2398,14 +2428,14 @@ async function disconnectTenantSession(tenantId) {
     mem.status = 'DISCONNECTED';
     mem.qrDataUrl = null;
     if (mem.client) {
-      try { await mem.client.logout(); } catch {}
-      try { await mem.client.destroy(); } catch {}
+      try { await mem.client.logout(); } catch { }
+      try { await mem.client.destroy(); } catch { }
     }
     sessions.delete(id);
   }
 
-  try { fs.rmSync(sessionDir, { recursive: true, force: true }); } catch {}
-  try { fs.rmSync(legacyDir, { recursive: true, force: true }); } catch {}
+  try { fs.rmSync(sessionDir, { recursive: true, force: true }); } catch { }
+  try { fs.rmSync(legacyDir, { recursive: true, force: true }); } catch { }
   await ensureSaasBotTables();
   await pool.query('UPDATE saas_bot_tenants SET wa_status = ?, wa_phone = NULL WHERE id = ?', ['DISCONNECTED', id]);
   return { status: 'DISCONNECTED', qrDataUrl: null, pairingCode: null, qrUpdatedAt: null, phone: null };
@@ -2475,13 +2505,13 @@ async function requestTenantPairingCode(tenantId, rawPhone) {
     mem.status = 'PAIRING_CODE_READY';
     mem.isStarting = false;
     mem.lastError = null;
-    await pool.query('UPDATE saas_bot_tenants SET wa_status = ? WHERE id = ?', ['PAIRING_CODE_READY', id]).catch(() => {});
+    await pool.query('UPDATE saas_bot_tenants SET wa_status = ? WHERE id = ?', ['PAIRING_CODE_READY', id]).catch(() => { });
     console.log(`[SaaS Bot #${id}] 🔢 Código de vinculación generado para ${cleanPhone}: ${mem.pairingCode}`);
     return { pairingCode: mem.pairingCode, session: getTenantSessionState(id) };
   } catch (err) {
     let msg = err?.message || String(err);
     let serialized = '';
-    try { serialized = JSON.stringify(err); } catch {}
+    try { serialized = JSON.stringify(err); } catch { }
     if (/Minified invariant|56367/i.test(msg)) {
       msg = 'WhatsApp Web todavía estaba terminando de iniciar (error interno temporal). Espera 5 segundos e intenta de nuevo, o usa el código QR.';
     } else if (msg === 't' || serialized.includes('rate-overlimit') || serialized.includes('429') || err?.name === 'CompanionHelloError') {
@@ -2544,84 +2574,84 @@ async function sendManualFlowToChat(tenantId, chatId, { audioIds = [], text = ''
   manualFlowInFlight.add(dedupKey);
   try {
 
-  let logSummary = '';
-  let msgType = 'human';
+    let logSummary = '';
+    let msgType = 'human';
 
-  markProgrammaticOutbound(id, chatId, 25000);
-  const replyJid = canonicalToReplyJidCache.get(`${id}:${chatId}`) || chatId;
-  if (replyJid !== chatId) {
-    markProgrammaticOutbound(id, replyJid, 25000);
-  }
+    markProgrammaticOutbound(id, chatId, 25000);
+    const replyJid = canonicalToReplyJidCache.get(`${id}:${chatId}`) || chatId;
+    if (replyJid !== chatId) {
+      markProgrammaticOutbound(id, replyJid, 25000);
+    }
 
-  if (cleanIds.length > 0) {
-    const [rows] = await pool.query(
-      `SELECT id, title, file_path, image_path, image_filename, followup_text
+    if (cleanIds.length > 0) {
+      const [rows] = await pool.query(
+        `SELECT id, title, file_path, image_path, image_filename, followup_text
        FROM saas_bot_audios
        WHERE tenant_id = ? AND id IN (${cleanIds.map(() => '?').join(',')})`,
-      [id, ...cleanIds]
-    );
-    const byId = new Map(rows.map(r => [Number(r.id), r]));
-    const ordered = cleanIds.map(aid => byId.get(aid)).filter(Boolean);
-    if (ordered.length === 0) {
-      throw new Error('Audio o flujo no encontrado.');
-    }
-
-    const validAudioPaths = ordered.map(r => r.file_path).filter(p => p && fs.existsSync(p));
-    if (validAudioPaths.length > 0) {
-      const built = await elevenLabsService.buildFreshWhatsAppVoiceNoteFromFiles(
-        validAudioPaths,
-        { pauseMs: 350 }
+        [id, ...cleanIds]
       );
-      try {
-        await sendHumanVoiceNote(mem.client, replyJid, built.oggBuffer, built.durationSec);
-      } catch (voiceErr) {
-        throw new Error(`No se pudo entregar la nota de voz por WhatsApp (${voiceErr.message}).`);
+      const byId = new Map(rows.map(r => [Number(r.id), r]));
+      const ordered = cleanIds.map(aid => byId.get(aid)).filter(Boolean);
+      if (ordered.length === 0) {
+        throw new Error('Audio o flujo no encontrado.');
       }
-      logSummary = `[Envío rápido: ${ordered.map(r => r.title).join(' + ')} (${built.durationSec}s)]`;
-    } else {
-      logSummary = `[Envío rápido: ${ordered.map(r => r.title).join(' + ')}]`;
-    }
-    msgType = 'manual_flow';
 
-    const sentFollowups = new Set();
-    for (const item of ordered) {
-      const followup = item.followup_text ? String(item.followup_text).trim() : '';
-      if (item.image_path && fs.existsSync(item.image_path)) {
-        await sendHumanImage(mem.client, replyJid, item.image_path, followup);
-        logSummary += `\n[Imagen: ${item.image_filename || 'adjunta'}]`;
-        if (followup) {
+      const validAudioPaths = ordered.map(r => r.file_path).filter(p => p && fs.existsSync(p));
+      if (validAudioPaths.length > 0) {
+        const built = await elevenLabsService.buildFreshWhatsAppVoiceNoteFromFiles(
+          validAudioPaths,
+          { pauseMs: 350 }
+        );
+        try {
+          await sendHumanVoiceNote(mem.client, replyJid, built.oggBuffer, built.durationSec);
+        } catch (voiceErr) {
+          throw new Error(`No se pudo entregar la nota de voz por WhatsApp (${voiceErr.message}).`);
+        }
+        logSummary = `[Envío rápido: ${ordered.map(r => r.title).join(' + ')} (${built.durationSec}s)]`;
+      } else {
+        logSummary = `[Envío rápido: ${ordered.map(r => r.title).join(' + ')}]`;
+      }
+      msgType = 'manual_flow';
+
+      const sentFollowups = new Set();
+      for (const item of ordered) {
+        const followup = item.followup_text ? String(item.followup_text).trim() : '';
+        if (item.image_path && fs.existsSync(item.image_path)) {
+          await sendHumanImage(mem.client, replyJid, item.image_path, followup);
+          logSummary += `\n[Imagen: ${item.image_filename || 'adjunta'}]`;
+          if (followup) {
+            logSummary += `\n${followup}`;
+            sentFollowups.add(followup);
+          }
+        } else if (followup && !sentFollowups.has(followup)) {
+          await sleep(randomBetween(900, 1700));
+          await sendHumanText(mem.client, replyJid, followup);
           logSummary += `\n${followup}`;
           sentFollowups.add(followup);
         }
-      } else if (followup && !sentFollowups.has(followup)) {
-        await sleep(randomBetween(900, 1700));
-        await sendHumanText(mem.client, replyJid, followup);
-        logSummary += `\n${followup}`;
-        sentFollowups.add(followup);
       }
     }
-  }
 
-  if (cleanText) {
-    if (cleanIds.length > 0) await sleep(randomBetween(800, 1500));
-    await sendHumanText(mem.client, replyJid, cleanText);
-    logSummary = logSummary ? `${logSummary}\n${cleanText}` : cleanText;
-  }
+    if (cleanText) {
+      if (cleanIds.length > 0) await sleep(randomBetween(800, 1500));
+      await sendHumanText(mem.client, replyJid, cleanText);
+      logSummary = logSummary ? `${logSummary}\n${cleanText}` : cleanText;
+    }
 
-  const tenant = await getTenantById(id).catch(() => null);
-  const pauseMins = tenant && tenant.human_pause_minutes !== undefined ? Number(tenant.human_pause_minutes) : 30;
-  if (pauseMins > 0) {
-    setChatPauseState(id, chatId, pauseMins, 'manual');
-  }
+    const tenant = await getTenantById(id).catch(() => null);
+    const pauseMins = tenant && tenant.human_pause_minutes !== undefined ? Number(tenant.human_pause_minutes) : 30;
+    if (pauseMins > 0) {
+      setChatPauseState(id, chatId, pauseMins, 'manual');
+    }
 
-  await logTenantMessage(id, chatId, 'out', msgType, logSummary);
-  if (cleanText && cleanText.length >= 18) {
-    proposeLearningFromManualReply(id, { customerJid: chatId, manualText: cleanText }).catch((learnErr) => {
-      console.warn(`[SaaS Bot #${id}] Error en aprendizaje automático desde respuesta manual:`, learnErr.message);
-    });
-  }
-  recentManualFlowSends.set(dedupKey, Date.now());
-  return { sent: true, summary: logSummary, pauseState: getChatPauseState(id, chatId) };
+    await logTenantMessage(id, chatId, 'out', msgType, logSummary);
+    if (cleanText && cleanText.length >= 18) {
+      proposeLearningFromManualReply(id, { customerJid: chatId, manualText: cleanText }).catch((learnErr) => {
+        console.warn(`[SaaS Bot #${id}] Error en aprendizaje automático desde respuesta manual:`, learnErr.message);
+      });
+    }
+    recentManualFlowSends.set(dedupKey, Date.now());
+    return { sent: true, summary: logSummary, pauseState: getChatPauseState(id, chatId) };
   } finally {
     manualFlowInFlight.delete(dedupKey);
   }
@@ -2651,7 +2681,7 @@ async function autoRestoreSavedSessions() {
         }
       } else {
         console.warn(`[SaaS Bot] ⚠️ Cliente #${row.id} sin carpeta de sesión en disco; marcando DISCONNECTED para evitar bloqueo en CONNECTING.`);
-        await pool.query('UPDATE saas_bot_tenants SET wa_status = ? WHERE id = ?', ['DISCONNECTED', row.id]).catch(() => {});
+        await pool.query('UPDATE saas_bot_tenants SET wa_status = ? WHERE id = ?', ['DISCONNECTED', row.id]).catch(() => { });
       }
     }
   } catch (err) {
@@ -2664,15 +2694,15 @@ async function gracefulShutdownAllSessions() {
   for (const [id, stateObj] of sessions.entries()) {
     if (!stateObj) continue;
     stateObj.manualStop = true;
-    try { if (stateObj.authReadyInterval) clearInterval(stateObj.authReadyInterval); } catch (_) {}
-    try { if (stateObj.healthInterval) clearInterval(stateObj.healthInterval); } catch (_) {}
+    try { if (stateObj.authReadyInterval) clearInterval(stateObj.authReadyInterval); } catch (_) { }
+    try { if (stateObj.healthInterval) clearInterval(stateObj.healthInterval); } catch (_) { }
     stateObj.authReadyInterval = null;
     stateObj.healthInterval = null;
 
     if (stateObj.client && typeof stateObj.client.destroy === 'function') {
       tasks.push(
         Promise.race([
-          stateObj.client.destroy().catch(() => {}),
+          stateObj.client.destroy().catch(() => { }),
           new Promise(resolve => setTimeout(resolve, 9000))
         ]).then(() => {
           console.log(`🛑 [SaaS Bot #${id}] Chromium cerrado ordenadamente (IndexedDB preservada).`);
@@ -3087,20 +3117,20 @@ async function applyTenantImprovement(tenantId, improvementId, { waClient = null
       const estStr = estDelivery.toLocaleString('es-CO', { timeZone: 'America/Bogota', dateStyle: 'short', timeStyle: 'short' });
       const queueMsg = paidNow
         ? `💰✨ *[AUTOMEJORA PAGADA CON SALDO #${imp.id}]*\n\n` +
-          `🏢 *Negocio:* ${tenant.business_name} (${tenant.owner_name})\n` +
-          `💵 *Descontado de su saldo:* $${price.toLocaleString('es-CO')} COP (Nivel ${imp.quote_tier || 'M'})\n` +
-          `💼 *Saldo restante:* $${newCreditBalance.toLocaleString('es-CO')} COP\n` +
-          `🕒 *Entrega estimada cliente:* ${estStr}\n` +
-          `💬 *Solicitud:* "${String(imp.client_question || '').slice(0, 220)}"\n` +
-          `✅ *Estado:* ¡Pagada y aprobada por el cliente! En desarrollo.\n` +
-          `🔗 *Sesión agy:* ${imp.agy_conversation_id || 'sin sesión'}`
+        `🏢 *Negocio:* ${tenant.business_name} (${tenant.owner_name})\n` +
+        `💵 *Descontado de su saldo:* $${price.toLocaleString('es-CO')} COP (Nivel ${imp.quote_tier || 'M'})\n` +
+        `💼 *Saldo restante:* $${newCreditBalance.toLocaleString('es-CO')} COP\n` +
+        `🕒 *Entrega estimada cliente:* ${estStr}\n` +
+        `💬 *Solicitud:* "${String(imp.client_question || '').slice(0, 220)}"\n` +
+        `✅ *Estado:* ¡Pagada y aprobada por el cliente! En desarrollo.\n` +
+        `🔗 *Sesión agy:* ${imp.agy_conversation_id || 'sin sesión'}`
         : `⏳ *[MEJORA EN FILA PARA DESARROLLO #${imp.id}]*\n\n` +
-          `🏢 *Negocio:* ${tenant.business_name} (${tenant.owner_name})\n` +
-          `🕒 *Entrega estimada:* ${estStr}\n` +
-          `💬 *Solicitud:* "${String(imp.client_question || '').slice(0, 220)}"\n` +
-          `⚙️ *Estado:* Aceptada por el cliente y puesta en fila (NO se reinició el servidor global).\n` +
-          `🔗 *Sesión agy:* ${imp.agy_conversation_id || 'sin sesión'}`;
-      waClient.sendMessage('120363102144405222@g.us', queueMsg, { sendSeen: false }).catch(() => {});
+        `🏢 *Negocio:* ${tenant.business_name} (${tenant.owner_name})\n` +
+        `🕒 *Entrega estimada:* ${estStr}\n` +
+        `💬 *Solicitud:* "${String(imp.client_question || '').slice(0, 220)}"\n` +
+        `⚙️ *Estado:* Aceptada por el cliente y puesta en fila (NO se reinició el servidor global).\n` +
+        `🔗 *Sesión agy:* ${imp.agy_conversation_id || 'sin sesión'}`;
+      waClient.sendMessage('120363102144405222@g.us', queueMsg, { sendSeen: false }).catch(() => { });
     }
 
     const updatedTenant = await getTenantById(tenant.id);
@@ -3223,7 +3253,7 @@ async function markImprovementDirectPaid(improvementId, { amountCop, description
       `🕒 *Entrega estimada:* ${estStr} (Lun–Sáb 8 AM–7 PM)\n` +
       `💬 *Solicitud:* "${String(imp.client_question || '').slice(0, 220)}"\n` +
       `🔗 *Sesión agy:* ${imp.agy_conversation_id || 'sin sesión'}`;
-    waClient.sendMessage('120363102144405222@g.us', msg, { sendSeen: false }).catch(() => {});
+    waClient.sendMessage('120363102144405222@g.us', msg, { sendSeen: false }).catch(() => { });
   }
 
   const [updatedRows] = await pool.query(
@@ -3275,7 +3305,7 @@ async function revertTenantImprovement(tenantId, improvementId) {
   let snapshot = null;
   try {
     snapshot = imp.previous_snapshot ? JSON.parse(imp.previous_snapshot) : null;
-  } catch {}
+  } catch { }
 
   if (!snapshot) {
     throw new Error('No se encontró el respaldo previo para deshacer este ajuste.');
@@ -3321,7 +3351,7 @@ async function handleEscalateCoreCommand(improvementIdRaw, client, replyFn) {
   );
 
   if (rows.length === 0) {
-    if (replyFn) await replyFn(`⚠️ No encontré el ajuste de mejora #${improvementId}.`).catch(() => {});
+    if (replyFn) await replyFn(`⚠️ No encontré el ajuste de mejora #${improvementId}.`).catch(() => { });
     return;
   }
 
@@ -3346,7 +3376,7 @@ async function handleEscalateCoreCommand(improvementIdRaw, client, replyFn) {
   }
 
   if (replyFn) {
-    await replyFn(`✅ Ajuste *#${imp.id}* escalado a *Errors bot* para revisión e implementación en la clase madre.`).catch(() => {});
+    await replyFn(`✅ Ajuste *#${imp.id}* escalado a *Errors bot* para revisión e implementación en la clase madre.`).catch(() => { });
   }
 }
 
@@ -3711,9 +3741,9 @@ function formatBotBillingMessage(tenant, daysLeft) {
   const referralBlock = isFounderTenant
     ? (daysLeft === 0
       ? `\n\nℹ️ *Info adicional (por si renuevas o subes de plan):*\n` +
-        `• 🌟 *Tarifa Cliente Fundador:* Si continúas con tu plan actual, conservas tu valor preferencial de *$${totalMonthly.toLocaleString('es-CO')} COP/mes* (los planes nuevos para negocios ya inician en $60.000 COP/mes).\n` +
-        `• 🚀 *¿Pensando en subir de plan?* Si este mes quieres ampliar capacidad o activar más módulos, avísanos por aquí y te lo ajustamos con beneficio preferencial de cliente fundador.\n` +
-        `• 🎁 *Referidos:* Por cada negocio que nos recomiendes y active su plan ($60.000+/mes), recibes *$15.000 COP de descuento* (50% sobre el plan base de $30k o saldo a favor si subes de plan) en tu próxima renovación.`
+      `• 🌟 *Tarifa Cliente Fundador:* Si continúas con tu plan actual, conservas tu valor preferencial de *$${totalMonthly.toLocaleString('es-CO')} COP/mes* (los planes nuevos para negocios ya inician en $60.000 COP/mes).\n` +
+      `• 🚀 *¿Pensando en subir de plan?* Si este mes quieres ampliar capacidad o activar más módulos, avísanos por aquí y te lo ajustamos con beneficio preferencial de cliente fundador.\n` +
+      `• 🎁 *Referidos:* Por cada negocio que nos recomiendes y active su plan ($60.000+/mes), recibes *$15.000 COP de descuento* (50% sobre el plan base de $30k o saldo a favor si subes de plan) en tu próxima renovación.`
       : '')
     : `\n\n🎁 *Programa de Referidos:* Por cada tienda o negocio que nos recomiendes y active su bot, recibes un descuento especial en tu próxima renovación.`;
 
@@ -3989,14 +4019,14 @@ async function createSaasBugTicket(tenantId, payload = {}, waClient = null) {
           if (cleanDiag) {
             await sendToErrorsBot(
               `🤖 *[AUTO-DIAGNÓSTICO CLI — Ticket SaaS #${insRes.insertId}]*\n\n${cleanDiag}`
-            ).catch(() => {});
+            ).catch(() => { });
             await pool.query(
               `UPDATE saas_bot_bug_tickets
                SET admin_notes = COALESCE(NULLIF(admin_notes, ''), ?),
                    status = IF(status = 'reported', 'in_review', status)
                WHERE id = ?`,
               [`[Auto-diagnóstico CLI]\n${cleanDiag}`, insRes.insertId]
-            ).catch(() => {});
+            ).catch(() => { });
           }
         } catch (diagErr) {
           console.warn(`[SaaS BugTicket #${insRes.insertId}] Auto-diagnóstico CLI omitido:`, diagErr.message);

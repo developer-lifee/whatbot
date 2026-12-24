@@ -737,6 +737,14 @@ function registerSaasBotRoutes(app, routeContext = {}) {
         ? Math.min(1440, Math.max(0, Number(b.human_pause_minutes) || 0))
         : (tenant.human_pause_minutes ?? 30);
 
+      const nextAllowedPhones = b.allowed_phones !== undefined
+        ? String(b.allowed_phones || '')
+            .split(/[\s,;\n]+/)
+            .map(p => String(p || '').replace(/\D/g, ''))
+            .filter(p => p.length >= 10)
+            .join(', ')
+        : (tenant.allowed_phones || '');
+
       await pool.query(
         `UPDATE saas_bot_tenants SET
           business_name = ?,
@@ -746,6 +754,7 @@ function registerSaasBotRoutes(app, routeContext = {}) {
           bot_tone = ?,
           is_bot_active = ?,
           human_pause_minutes = ?,
+          allowed_phones = ?,
           elevenlabs_enabled = ?,
           elevenlabs_api_key = ?,
           elevenlabs_voice_id = ?,
@@ -760,6 +769,7 @@ function registerSaasBotRoutes(app, routeContext = {}) {
           b.bot_tone !== undefined ? String(b.bot_tone) : tenant.bot_tone,
           b.is_bot_active !== undefined ? (b.is_bot_active ? 1 : 0) : tenant.is_bot_active,
           nextPauseMins,
+          nextAllowedPhones || null,
           b.elevenlabs_enabled !== undefined ? (b.elevenlabs_enabled ? 1 : 0) : tenant.elevenlabs_enabled,
           nextApiKey,
           b.elevenlabs_voice_id !== undefined ? String(b.elevenlabs_voice_id || '').trim() : tenant.elevenlabs_voice_id,
