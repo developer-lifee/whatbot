@@ -1332,7 +1332,90 @@ function scheduleExcelCacheFlush() {
   }, 400);
 }
 
+const ONEDRIVE_MIRROR_BACKUP_DB_ONLY = process.env.ONEDRIVE_MIRROR_BACKUP_DB_ONLY !== 'false';
+let backupDbSyncTimer = null;
+let isBackupDbSyncing = false;
+let backupDbSyncPending = false;
+
+async function syncBackupDbToOneDrive() {
+  if (isBackupDbSyncing) {
+    backupDbSyncPending = true;
+    return { success: false, queued: true };
+  }
+  isBackupDbSyncing = true;
+  try {
+    const token = await getGraphAccessToken();
+    const { pool } = require('./database');
+    const [rows] = await pool.query(`
+      SELECT slot_row_num, streaming, nombre, apellido, whatsapp, numero, correo,
+             contrasena, vencimiento, metodo_pago, customer_mail, operador,
+             pin_perfil, deben, observaciones, ingreso_mensual, ingreso_diario,
+             egreso_mensual, egreso_diario, created_at, updated_at
+      FROM inventory_slots
+      ORDER BY slot_row_num ASC
+    `);
+    const headers = [
+      'slot_row_num', 'streaming', 'nombre', 'apellido', 'whatsapp', 'numero', 'correo',
+      'contrasena', 'vencimiento', 'metodo_pago', 'customer_mail', 'operador',
+      'pin_perfil', 'deben', 'observaciones', 'ingreso_mensual', 'ingreso_diario',
+      'egreso_mensual', 'egreso_diario', 'created_at', 'updated_at'
+    ];
+    const fmt = (v) => {
+      if (v === null || v === undefined) return '';
+      if (v instanceof Date) return v.toISOString().slice(0, 19).replace('T', ' ');
+      return String(v);
+    };
+    const values = [headers, ...rows.map(r => headers.map(h => fmt(r[h])))];
+    const lastRow = values.length;
+    const filePath = 'Documentos/neflis_negro.xlsx';
+    const rangeUrl = `https://graph.microsoft.com/v1.0/me/drive/root:/${filePath}:/workbook/worksheets('Backup_DB')/range(address='A1:U${lastRow}')`;
+    const clearUrl = `https://graph.microsoft.com/v1.0/me/drive/root:/${filePath}:/workbook/worksheets('Backup_DB')/usedRange/clear`;
+
+    await fetch(clearUrl, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ applyTo: 'Contents' })
+    }).catch(() => {});
+
+    const res = await fetch(rangeUrl, {
+      method: 'PATCH',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ values })
+    });
+    if (!res.ok) {
+      const errTxt = await res.text().catch(() => '');
+      throw new Error(`HTTP ${res.status} en Backup_DB: ${errTxt.slice(0, 200)}`);
+    }
+    recordOneDriveHealth('OK', `Espejo MariaDB -> Backup_DB actualizado (${rows.length} filas)`);
+    console.log(`[Backup_DB Mirror] ✅ Exportadas ${rows.length} filas limpias de MariaDB a Backup_DB.`);
+    return { success: true, rows: rows.length };
+  } catch (err) {
+    console.warn(`[Backup_DB Mirror] ⚠️ Falló espejo MariaDB -> Backup_DB: ${err.message}`);
+    recordOneDriveHealth('ERROR', `Fallo espejo Backup_DB: ${err.message}`);
+    return { success: false, error: err.message };
+  } finally {
+    isBackupDbSyncing = false;
+    if (backupDbSyncPending) {
+      backupDbSyncPending = false;
+      scheduleBackupDbSync(15000);
+    }
+  }
+}
+
+function scheduleBackupDbSync(delayMs = 30000) {
+  if (backupDbSyncTimer) clearTimeout(backupDbSyncTimer);
+  backupDbSyncTimer = setTimeout(() => {
+    backupDbSyncTimer = null;
+    syncBackupDbToOneDrive().catch(() => {});
+  }, delayMs);
+}
+
 async function drainGraphBackgroundQueue() {
+  if (ONEDRIVE_MIRROR_BACKUP_DB_ONLY) {
+    graphBackgroundQueue.length = 0;
+    scheduleBackupDbSync(30000);
+    return;
+  }
   if (isDrainingGraphQueue) return;
   isDrainingGraphQueue = true;
   try {
@@ -1400,6 +1483,15 @@ async function updateExcelData(rowNumber, updates, options = {}) {
       ...(expectedPhoneForGuard && !updates._expectedPhone ? { _expectedPhone: expectedPhoneForGuard } : {}),
       ...(expectedPlatformForGuard && !updates._expectedPlatform ? { _expectedPlatform: expectedPlatformForGuard } : {})
     };
+
+    if (USE_MARIADB_INVENTORY && ONEDRIVE_MIRROR_BACKUP_DB_ONLY) {
+      patchRawDataCacheRow(rowNumber, updates);
+      const prevPatch = pendingExcelCachePatches.get(rowNumber) || {};
+      pendingExcelCachePatches.set(rowNumber, { ...prevPatch, ...updates });
+      scheduleExcelCacheFlush();
+      scheduleBackupDbSync(30000);
+      return { ...(dbResult || { success: true }), rowNumber, excelSynced: 'backup_db_queued', updates };
+    }
 
     // Modo rápido por defecto cuando MariaDB está activo (salvo que se pida { syncGraphNow: true }):
     // actualiza MariaDB + caché en memoria al instante y difiere excel_cache.json y Excel Online en segundo plano.
@@ -1541,6 +1633,9 @@ async function updateExcelData(rowNumber, updates, options = {}) {
  * Sincroniza las actualizaciones pendientes con Graph/Azure cuando el servicio esté disponible.
  */
 async function syncPendingExcelUpdates() {
+  if (ONEDRIVE_MIRROR_BACKUP_DB_ONLY) {
+    return;
+  }
   const pendingPath = path.join(__dirname, 'pending_excel_updates.json');
   if (!fs.existsSync(pendingPath)) return;
   
@@ -1875,6 +1970,8 @@ module.exports = {
   procesarHistoricoArray,
   updateExcelData,
   writeRowToGraphDirect,
+  syncBackupDbToOneDrive,
+  scheduleBackupDbSync,
   syncPendingExcelUpdates,
   createInventorySlot,
   deleteInventorySlot,
