@@ -42,6 +42,52 @@ const recentlyAdded = new Set(); // Caché local para evitar duplicados en ráfa
 const contactCache = loadContactCache(); // Caché persistente en disco
 const PROCESSING_WINDOW = 1000 * 60 * 5; // 5 minutos de ventana de procesamiento
 
+// Índice autoritativo en memoria de todos los teléfonos (últimos 10 dígitos) existentes en Google Contacts
+let knownPhonesIndex = new Set();
+let knownPhonesLoadedAt = 0;
+let knownPhonesLoadingPromise = null;
+const KNOWN_PHONES_TTL_MS = 1000 * 60 * 60 * 6; // 6 horas
+
+async function ensureKnownPhonesIndex(force = false) {
+    if (!personasAPI) await initPeopleAPI();
+    if (!personasAPI) return knownPhonesIndex;
+    if (!force && knownPhonesIndex.size > 0 && (Date.now() - knownPhonesLoadedAt) < KNOWN_PHONES_TTL_MS) {
+        return knownPhonesIndex;
+    }
+    if (knownPhonesLoadingPromise) return knownPhonesLoadingPromise;
+
+    knownPhonesLoadingPromise = (async () => {
+        try {
+            const fresh = new Set();
+            let pageToken = undefined;
+            do {
+                const resp = await personasAPI.people.connections.list({
+                    resourceName: 'people/me',
+                    pageSize: 1000,
+                    personFields: 'phoneNumbers',
+                    pageToken
+                });
+                for (const c of (resp.data.connections || [])) {
+                    for (const p of (c.phoneNumbers || [])) {
+                        const tail10 = String(p.value || '').replace(/\D/g, '').slice(-10);
+                        if (tail10.length === 10) fresh.add(tail10);
+                    }
+                }
+                pageToken = resp.data.nextPageToken;
+            } while (pageToken);
+            knownPhonesIndex = fresh;
+            knownPhonesLoadedAt = Date.now();
+            console.log(`[Google Contacts] 📇 Índice autoritativo cargado: ${fresh.size} teléfonos únicos (últimos 10 dígitos).`);
+        } catch (err) {
+            console.warn('[Google Contacts] ⚠️ No se pudo cargar índice autoritativo:', err.message);
+        } finally {
+            knownPhonesLoadingPromise = null;
+        }
+        return knownPhonesIndex;
+    })();
+    return knownPhonesLoadingPromise;
+}
+
 /**
  * Inicializa el cliente de Google People API
  */
@@ -86,14 +132,21 @@ async function addNewContact(name, phone) {
         // Limpiar del caché después de un tiempo para permitir actualizaciones si fuera necesario
         setTimeout(() => recentlyAdded.delete(coreNumber), PROCESSING_WINDOW);
 
-        // 2. Verificar existencia real en Google Contacts
+        // 2. Verificar existencia real en Google Contacts (índice autoritativo tail10 + búsqueda)
         if (!name || name.trim().length < 2 || !/[a-zA-ZáéíóúÁÉÍÓÚñÑ]/.test(name) || /^[\.\-_,\s\d*~+!#%&/()=?]+$/.test(name.trim()) || name.trim().toLowerCase() === 'cliente') {
             console.log(`[Google Contacts] ℹ️ Nombre inválido o simbólico "${name}", omitiendo guardado en Google.`);
             return false;
         }
 
+        const phoneIndex = await ensureKnownPhonesIndex();
+        if (phoneIndex.has(coreNumber)) {
+            console.log(`[Google Contacts] ℹ️ Teléfono ${coreNumber} ya existe en índice autoritativo Google Contacts (omitido duplicado).`);
+            return true;
+        }
+
         const existingName = await searchContactByPhone(phone);
         if (existingName) {
+            phoneIndex.add(coreNumber);
             console.log(`[Google Contacts] ℹ️ Contacto ya existe en Google: ${existingName} (${coreNumber}).`);
             return true;
         }
@@ -132,6 +185,7 @@ async function addNewContact(name, phone) {
         });
 
         console.log(`✅ Contacto [${name} - ${formattedPhone}] creado exitosamente en Google Contacts.`);
+        knownPhonesIndex.add(coreNumber);
         setCache(coreNumber, { name, timestamp: Date.now() }); // Guardar en caché para evitar lag de indexación
         return true;
     } catch (error) {
