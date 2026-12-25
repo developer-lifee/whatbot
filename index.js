@@ -5417,6 +5417,35 @@ app.post('/api/admin/chat-messages/edit', express.json(), async (req, res) => {
     }
 });
 
+app.post('/api/admin/chat-messages/improve', express.json(), async (req, res) => {
+    try {
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
+        const rawText = String((req.body && req.body.text) || '').trim();
+        if (rawText.length < 2) return res.status(400).json({ success: false, message: 'Escribe un mensaje antes de mejorarlo.' });
+        if (rawText.length > 2000) return res.status(400).json({ success: false, message: 'El mensaje es demasiado largo (máx. 2000 caracteres).' });
+
+        const { callDeepSeek } = require('./aiService');
+        const prompt = `Eres editor de mensajes de soporte y ventas de Sheerit en WhatsApp.
+Reescribe el siguiente borrador en español colombiano claro, amable, directo y profesional:
+- Corrige ortografía, tildes, puntuación y redacción.
+- Usa frases cortas y una idea por línea si hay varios puntos.
+- CONSERVA EXACTAMENTE todos los precios, números, correos, enlaces, fechas, nombres y emojis originales (no los inventes ni los cambies).
+- No agregues promesas nuevas ni cambies el sentido del mensaje.
+- Devuelve ÚNICAMENTE el texto final mejorado, sin comillas ni explicaciones.
+
+Borrador:
+${rawText}`;
+
+        const improved = await callDeepSeek(prompt);
+        const cleaned = String(improved || '').trim().replace(/^["«]|["»]$/g, '').trim();
+        if (!cleaned) return res.status(500).json({ success: false, message: 'No se pudo generar una versión mejorada.' });
+        res.json({ success: true, improved: cleaned });
+    } catch (e) {
+        console.error('[Improve Message] Error:', e.message);
+        res.status(500).json({ success: false, message: e.message || 'Error mejorando redacción' });
+    }
+});
+
 
 // ==========================================
 // WHATSAPP SAAS CONNECTION SYSTEM (QR / OTP)
