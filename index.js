@@ -4992,6 +4992,8 @@ app.post('/api/admin/chat-messages/send', async (req, res) => {
             ? '310'
             : (fromLine === '311' ? '311' : (currentState.sourceLine === '310' ? '310' : '311'));
 
+        const isBotManagedMessage = finalMessage.includes('🤖');
+
         if (effectiveLine === '310') {
             const targetPhoneOrJid = currentState.realPhone || targetChatId || phone;
             const bRes = await fetch('http://127.0.0.1:3005/send', {
@@ -5008,23 +5010,33 @@ app.post('/api/admin/chat-messages/send', async (req, res) => {
                 });
             }
 
-            userStates.set(targetChatId, {
-                ...currentState,
-                state: 'waiting_human',
-                waitingCount: 0,
-                claimedAt: resolveClaimedTimestamp(currentState),
-                lastHumanInteraction: Date.now(),
-                waiting_human_mode: 'advisor',
-                sourceLine: '310',
-                agent: agentName || currentState.agent || null,
-                lastMessage: finalMessage,
-                lastMessageTime: Date.now()
-            });
-            if (typeof saveUserStates === 'function') saveUserStates();
-            if (global.supportQueue) {
-                const qIdx = global.supportQueue.indexOf(targetChatId);
-                if (qIdx !== -1) global.supportQueue.splice(qIdx, 1);
+            if (isBotManagedMessage) {
+                // Mensaje marcado con 🤖: mantener gestión automática del bot sin pasar a waiting_human/advisor
+                userStates.set(targetChatId, {
+                    ...currentState,
+                    sourceLine: '310',
+                    lastMessage: finalMessage,
+                    lastMessageTime: Date.now()
+                });
+            } else {
+                userStates.set(targetChatId, {
+                    ...currentState,
+                    state: 'waiting_human',
+                    waitingCount: 0,
+                    claimedAt: resolveClaimedTimestamp(currentState),
+                    lastHumanInteraction: Date.now(),
+                    waiting_human_mode: 'advisor',
+                    sourceLine: '310',
+                    agent: agentName || currentState.agent || null,
+                    lastMessage: finalMessage,
+                    lastMessageTime: Date.now()
+                });
+                if (global.supportQueue) {
+                    const qIdx = global.supportQueue.indexOf(targetChatId);
+                    if (qIdx !== -1) global.supportQueue.splice(qIdx, 1);
+                }
             }
+            if (typeof saveUserStates === 'function') saveUserStates();
             return res.json({
                 success: true,
                 message: 'Mensaje enviado por Línea 310 (Baileys)',
@@ -5039,24 +5051,34 @@ app.post('/api/admin/chat-messages/send', async (req, res) => {
 
         await client.sendMessage(targetChatId, finalMessage);
 
-        // Silenciar el bot para este usuario (modo advisor) ya que hay interacción manual
-        userStates.set(targetChatId, {
-            ...currentState,
-            state: 'waiting_human',
-            waitingCount: 0,
-            claimedAt: resolveClaimedTimestamp(currentState),
-            lastHumanInteraction: Date.now(),
-            waiting_human_mode: 'advisor',
-            sourceLine: '311',
-            agent: agentName || currentState.agent || null,
-            lastMessage: finalMessage,
-            lastMessageTime: Date.now()
-        });
+        if (isBotManagedMessage) {
+            // Mensaje marcado con 🤖: no silenciar el bot ni forzar estado waiting_human/advisor
+            userStates.set(targetChatId, {
+                ...currentState,
+                sourceLine: '311',
+                lastMessage: finalMessage,
+                lastMessageTime: Date.now()
+            });
+        } else {
+            // Silenciar el bot para este usuario (modo advisor) ya que hay interacción manual
+            userStates.set(targetChatId, {
+                ...currentState,
+                state: 'waiting_human',
+                waitingCount: 0,
+                claimedAt: resolveClaimedTimestamp(currentState),
+                lastHumanInteraction: Date.now(),
+                waiting_human_mode: 'advisor',
+                sourceLine: '311',
+                agent: agentName || currentState.agent || null,
+                lastMessage: finalMessage,
+                lastMessageTime: Date.now()
+            });
 
-        // Remover de la cola de soporte activo si está en ella
-        if (global.supportQueue) {
-            const qIdx = global.supportQueue.indexOf(targetChatId);
-            if (qIdx !== -1) global.supportQueue.splice(qIdx, 1);
+            // Remover de la cola de soporte activo si está en ella
+            if (global.supportQueue) {
+                const qIdx = global.supportQueue.indexOf(targetChatId);
+                if (qIdx !== -1) global.supportQueue.splice(qIdx, 1);
+            }
         }
 
         res.json({
