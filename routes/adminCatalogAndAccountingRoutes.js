@@ -58,7 +58,6 @@ async function checkAccountAutomationStatus(accountEmail, platform) {
     // 4. Receta RPA vinculada en stream_accounts
     try {
         const { pool } = require('../database');
-const { isAdminAuthorized, getLegacyAuthStats } = require('../middleware/requireAdminAuth');
         const [rows] = await pool.query(
             `SELECT sa.rpa_recipe_id, r.name as recipe_name 
              FROM stream_accounts sa 
@@ -3232,7 +3231,6 @@ app.post('/api/admin/subscriptions/save', express.json(), async (req, res) => {
             return res.status(400).json({ success: false, error: 'Faltan campos obligatorios' });
         }
         const { pool } = require('../database');
-const { isAdminAuthorized, getLegacyAuthStats } = require('../middleware/requireAdminAuth');
         if (id) {
             await pool.query(
                 `UPDATE stream_accounts SET account_email=?, streaming_platform=?,
@@ -3263,7 +3261,6 @@ app.post('/api/admin/subscriptions/set-recipe-bulk', express.json(), async (req,
             return res.status(400).json({ success: false, error: 'Lista de IDs vacía o inválida' });
         }
         const { pool } = require('../database');
-const { isAdminAuthorized, getLegacyAuthStats } = require('../middleware/requireAdminAuth');
         await pool.query('UPDATE stream_accounts SET rpa_recipe_id = ? WHERE id IN (?)', [rpa_recipe_id || null, ids]);
         res.json({ success: true, message: `Se asignó la receta a ${ids.length} cuentas.` });
     } catch (e) {
@@ -3280,7 +3277,6 @@ app.post('/api/admin/subscriptions/set-provider-bulk', express.json(), async (re
             return res.status(400).json({ success: false, error: 'Lista de IDs vacía o inválida' });
         }
         const { pool } = require('../database');
-const { isAdminAuthorized, getLegacyAuthStats } = require('../middleware/requireAdminAuth');
         await pool.query('UPDATE stream_accounts SET provider_name = ? WHERE id IN (?)', [provider_name || null, ids]);
         res.json({ success: true, message: `Se asignó el proveedor a ${ids.length} cuentas.` });
     } catch (e) {
@@ -3294,7 +3290,6 @@ app.post('/api/admin/subscriptions/set-provider', express.json(), async (req, re
         const { id, provider_name, password } = req.body;
         if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
         const { pool } = require('../database');
-const { isAdminAuthorized, getLegacyAuthStats } = require('../middleware/requireAdminAuth');
         await pool.query('UPDATE stream_accounts SET provider_name = ? WHERE id = ?', [provider_name || null, id]);
         res.json({ success: true });
     } catch (e) {
@@ -3308,7 +3303,6 @@ app.post('/api/admin/subscriptions/set-recipe', express.json(), async (req, res)
         const { id, rpa_recipe_id, password } = req.body;
         if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
         const { pool } = require('../database');
-const { isAdminAuthorized, getLegacyAuthStats } = require('../middleware/requireAdminAuth');
         await pool.query('UPDATE stream_accounts SET rpa_recipe_id = ? WHERE id = ?', [rpa_recipe_id || null, id]);
         res.json({ success: true });
     } catch (e) {
