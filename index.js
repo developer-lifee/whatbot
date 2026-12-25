@@ -3875,10 +3875,39 @@ app.post('/api/admin/tickets/resolve', async (req, res) => {
                 const todayB = getTodayInBogota ? getTodayInBogota() : new Date();
                 const dStr = todayB.toLocaleDateString('es-CO');
 
+                const cutoffDate = new Date(todayB.getFullYear(), todayB.getMonth(), todayB.getDate());
+                cutoffDate.setDate(cutoffDate.getDate() + 2);
+                const normalizedTargetEmails = Array.isArray(targetEmails)
+                    ? targetEmails.map(e => String(e || '').toLowerCase().trim()).filter(Boolean)
+                    : [];
+
                 const clientRowsToUpdate = allRows.filter(r => {
                     const rP = String(r.numero || r.Numero || r.whatsapp || '').replace(/\D/g, '');
                     const obs = String(r.observaciones || '').toLowerCase();
-                    return last10 && rP.includes(last10) && (obs.includes('cortar') || obs.includes('corte')) && !obs.includes('cortado');
+                    if (!(last10 && rP.includes(last10) && (obs.includes('cortar') || obs.includes('corte')) && !obs.includes('cortado'))) {
+                        return false;
+                    }
+                    const rowEmail = String(r.correo || r.Correo || '').toLowerCase().trim();
+                    if (normalizedTargetEmails.length > 0 && rowEmail && !normalizedTargetEmails.includes(rowEmail)) {
+                        return false;
+                    }
+                    const expRaw = String(r.deben || r.Columna4 || '').trim();
+                    if (expRaw) {
+                        const isoMatch = expRaw.match(/^(\d{4})-(\d{2})-(\d{2})/);
+                        const dmyMatch = expRaw.match(/^(\d{1,2})\/(\d{1,2})\/(\d{2,4})/);
+                        let expDate = null;
+                        if (isoMatch) {
+                            expDate = new Date(Number(isoMatch[1]), Number(isoMatch[2]) - 1, Number(isoMatch[3]));
+                        } else if (dmyMatch) {
+                            const yr = dmyMatch[3].length === 2 ? 2000 + Number(dmyMatch[3]) : Number(dmyMatch[3]);
+                            expDate = new Date(yr, Number(dmyMatch[2]) - 1, Number(dmyMatch[1]));
+                        }
+                        if (expDate && !isNaN(expDate.getTime()) && expDate > cutoffDate) {
+                            console.log(`[Tickets Resolve] Omitiendo marca 'cortado' en fila ${r.rowNumber || r._rowNumber} (${cleanPhone}): vencimiento vigente (${expRaw})`);
+                            return false;
+                        }
+                    }
+                    return true;
                 });
 
                 for (const cr of clientRowsToUpdate) {
