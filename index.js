@@ -4973,13 +4973,43 @@ app.post('/api/admin/chat-messages/sync', async (req, res) => {
 
 app.post('/api/admin/chat-messages/send', async (req, res) => {
     try {
-        const { phone, message, emoji, agentName, password, fromLine } = req.body;
+        const { phone, message, emoji, agentName, password, fromLine, overrideCartTotal, clearCart } = req.body;
         if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
         if (!phone || !message) return res.status(400).json({ success: false, message: 'Faltan campos obligatorios' });
 
         // Concatenar el emoji del asesor si está presente
         const prefix = emoji ? `${emoji.trim()} ` : "";
         const finalMessage = prefix + message;
+
+        // Extraer total si el mensaje contiene una nueva cotización/combo explícita
+        const extractQuotedTotal = (text) => {
+            const raw = String(text || '');
+            const looksLikeQuote = /(llave\s*bre-?v|0087387259|descuento\s*(?:de\s*)?combo|total\s*a\s*(?:pagar|transferir))/i.test(raw);
+            if (!looksLikeQuote) return null;
+            const totalMatch = raw.match(/(?:\*\s*)?total(?:\s*(?:a\s*pagar|a\s*transferir|mensual))?\s*:?\s*(?:\*\s*)*\$?\s*([\d.]{4,9})/i);
+            if (!totalMatch) return null;
+            const parsed = Number(totalMatch[1].replace(/\./g, '').replace(/,/g, ''));
+            return Number.isFinite(parsed) && parsed >= 1000 ? parsed : null;
+        };
+
+        const applyCartUpdate = (baseState) => {
+            const quotedTotal = extractQuotedTotal(finalMessage);
+            const explicitTotal = Number(overrideCartTotal);
+            const hasExplicitTotal = Number.isFinite(explicitTotal) && explicitTotal > 0;
+            const shouldResetCart = Boolean(clearCart) || hasExplicitTotal || quotedTotal !== null;
+            if (!shouldResetCart) return baseState;
+            const resolvedTotal = hasExplicitTotal ? explicitTotal : (quotedTotal !== null ? quotedTotal : 0);
+            console.log(`[ChatSend] 🔄 Actualizando carrito para ${phone}: total=${resolvedTotal} (clearCart=${Boolean(clearCart)}, explicit=${hasExplicitTotal}, quoted=${quotedTotal})`);
+            return {
+                ...baseState,
+                items: [],
+                selected: [],
+                currentIndex: 0,
+                checkAmount: 0,
+                total: resolvedTotal,
+                cartResetAt: Date.now()
+            };
+        };
 
         let targetChatId = String(phone).trim();
         if (client && client.info) {
@@ -5012,14 +5042,14 @@ app.post('/api/admin/chat-messages/send', async (req, res) => {
 
             if (isBotManagedMessage) {
                 // Mensaje marcado con 🤖: mantener gestión automática del bot sin pasar a waiting_human/advisor
-                userStates.set(targetChatId, {
+                userStates.set(targetChatId, applyCartUpdate({
                     ...currentState,
                     sourceLine: '310',
                     lastMessage: finalMessage,
                     lastMessageTime: Date.now()
-                });
+                }));
             } else {
-                userStates.set(targetChatId, {
+                userStates.set(targetChatId, applyCartUpdate({
                     ...currentState,
                     state: 'waiting_human',
                     waitingCount: 0,
@@ -5030,7 +5060,7 @@ app.post('/api/admin/chat-messages/send', async (req, res) => {
                     agent: agentName || currentState.agent || null,
                     lastMessage: finalMessage,
                     lastMessageTime: Date.now()
-                });
+                }));
                 if (global.supportQueue) {
                     const qIdx = global.supportQueue.indexOf(targetChatId);
                     if (qIdx !== -1) global.supportQueue.splice(qIdx, 1);
@@ -5053,15 +5083,15 @@ app.post('/api/admin/chat-messages/send', async (req, res) => {
 
         if (isBotManagedMessage) {
             // Mensaje marcado con 🤖: no silenciar el bot ni forzar estado waiting_human/advisor
-            userStates.set(targetChatId, {
+            userStates.set(targetChatId, applyCartUpdate({
                 ...currentState,
                 sourceLine: '311',
                 lastMessage: finalMessage,
                 lastMessageTime: Date.now()
-            });
+            }));
         } else {
             // Silenciar el bot para este usuario (modo advisor) ya que hay interacción manual
-            userStates.set(targetChatId, {
+            userStates.set(targetChatId, applyCartUpdate({
                 ...currentState,
                 state: 'waiting_human',
                 waitingCount: 0,
@@ -5072,7 +5102,7 @@ app.post('/api/admin/chat-messages/send', async (req, res) => {
                 agent: agentName || currentState.agent || null,
                 lastMessage: finalMessage,
                 lastMessageTime: Date.now()
-            });
+            }));
 
             // Remover de la cola de soporte activo si está en ella
             if (global.supportQueue) {
@@ -11776,7 +11806,19 @@ REGLAS:
                                 ...stateData,
                                 state: 'awaiting_payment_confirmation',
                                 paymentMethod: check.bank || 'Transferencia',
-                                checkAmount: totalPaidSoFar
+                                checkAmount: totalPaidSoFar,
+                                lastUnmatchedReceipt: {
+                                    amount: totalPaidSoFar,
+                                    rawAmount: check.amount,
+                                    bank: check.bank || 'Transferencia',
+                                    destinationKey: check.destinationKey || null,
+                                    destinationName: check.destinationName || null,
+                                    reference: check.transactionReference || null,
+                                    receiptDateISO: check.receiptDate || null,
+                                    extractedDetails: check.extractedDetails || null,
+                                    payerName: check.payerName || null,
+                                    receivedAt: Date.now()
+                                }
                             });
                             globalLastPaymentUserId = userId;
 
@@ -16376,7 +16418,19 @@ async function handleAwaitingPaymentConfirmation(message, userId, isMedia = fals
                                     ...stateData,
                                     state: 'awaiting_payment_confirmation',
                                     paymentMethod: check.bank || 'Transferencia',
-                                    checkAmount: totalPaidSoFar
+                                    checkAmount: totalPaidSoFar,
+                                    lastUnmatchedReceipt: {
+                                        amount: totalPaidSoFar,
+                                        rawAmount: currentAmount,
+                                        bank: check.bank || 'Transferencia',
+                                        destinationKey: check.destinationKey || null,
+                                        destinationName: check.destinationName || null,
+                                        reference: (receiptCheck && receiptCheck.ref) || check.transactionReference || null,
+                                        receiptDateISO: (receiptCheck && receiptCheck.receiptDateISO) || check.receiptDate || null,
+                                        extractedDetails: check.extractedDetails || null,
+                                        payerName: check.payerName || null,
+                                        receivedAt: Date.now()
+                                    }
                                 });
                                 const diff = expectedTotal - totalPaidSoFar;
                                 await safeReply(

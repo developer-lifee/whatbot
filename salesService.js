@@ -1167,6 +1167,55 @@ async function calculateAndShowPrice(message, userId, userStates) {
   }
 
   const existing = userStates.get(userId);
+  const recentReceipt = existing && existing.lastUnmatchedReceipt ? existing.lastUnmatchedReceipt : null;
+  const RECEIPT_REUSE_WINDOW_MS = 60 * 60 * 1000; // 60 minutos
+  const canTryReuseReceipt = Boolean(
+    recentReceipt &&
+    Number(recentReceipt.amount) > 0 &&
+    (Date.now() - Number(recentReceipt.receivedAt || 0)) <= RECEIPT_REUSE_WINDOW_MS &&
+    (Math.abs(Number(recentReceipt.amount) - Number(totalPrice)) < 500 || Number(recentReceipt.amount) >= Number(totalPrice) - 500)
+  );
+
+  if (canTryReuseReceipt) {
+    try {
+      const { findMatchingPayment } = require('./gmailService');
+      const { executePaymentValidation } = require('./adminService');
+      const gmOpts = {
+        reference: recentReceipt.reference || null,
+        receiptDateISO: recentReceipt.receiptDateISO || null,
+        bank: recentReceipt.bank || null,
+        payerName: recentReceipt.payerName || null
+      };
+      const gmailMatch = await findMatchingPayment(Number(recentReceipt.amount), 60, userId, gmOpts);
+      if (gmailMatch && gmailMatch.id && message && message.client) {
+        console.log(`[SalesService] ♻️ Reusando comprobante reciente ($${recentReceipt.amount}, Gmail ID ${gmailMatch.id}) para ${userId} tras corregir pedido a $${totalPrice}.`);
+        await message.reply(`🤖 ¡Listo! Detecté que ya nos enviaste tu comprobante de *$${Number(recentReceipt.amount).toLocaleString('es-CO')}* hace un momento y coincide con tu pedido actualizado (*$${totalPrice.toLocaleString('es-CO')}*). Validando y entregando tus accesos de inmediato... ⚡`);
+        const nextState = {
+          ...(typeof existing === 'object' ? existing : {}),
+          state: 'awaiting_payment_confirmation',
+          isRenewal: false,
+          total: totalPrice,
+          items: selected,
+          subscriptionType,
+          paymentMethod: `Gmail Match (${recentReceipt.bank || 'Bre-B'})`,
+          gmailMatchId: gmailMatch.id,
+          ocrBank: recentReceipt.bank || null,
+          ocrDestinationKey: recentReceipt.destinationKey || null,
+          ocrDestinationName: recentReceipt.destinationName || null,
+          ocrReference: recentReceipt.reference || null,
+          ocrReceiptDate: recentReceipt.receiptDateISO || null,
+          ocrExtractedDetails: recentReceipt.extractedDetails || null,
+          lastUnmatchedReceipt: null
+        };
+        userStates.set(userId, nextState);
+        const valRes = await executePaymentValidation(userId, nextState, message.client, userStates, null, gmailMatch.id);
+        if (valRes && valRes.success) return;
+      }
+    } catch (reuseErr) {
+      console.warn('[SalesService] Advertencia reusando comprobante reciente:', reuseErr.message);
+    }
+  }
+
   const stateData = typeof existing === 'object'
     ? { ...existing, state: 'awaiting_payment_method', total: totalPrice, items: selected, subscriptionType }
     : { state: 'awaiting_payment_method', total: totalPrice, items: selected, subscriptionType };
