@@ -4960,6 +4960,52 @@ app.get('/api/admin/chat-messages', async (req, res) => {
     }
 });
 
+const _waAvatarCache = new Map();
+const WA_AVATAR_TTL_FOUND_MS = 6 * 60 * 60 * 1000;
+const WA_AVATAR_TTL_MISS_MS = 30 * 60 * 1000;
+
+app.get('/api/admin/chat-avatar', async (req, res) => {
+    try {
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
+        const phone = String(req.query.phone || '').trim();
+        if (!phone) return res.status(400).json({ success: false, url: null });
+
+        const cached = _waAvatarCache.get(phone);
+        if (cached && cached.expiresAt > Date.now()) {
+            return res.json({ success: true, url: cached.url, cached: true });
+        }
+
+        if (!client || !client.info) {
+            return res.json({ success: true, url: null, ready: false });
+        }
+
+        let targetChatId = phone;
+        if (!phone.includes('@')) {
+            try {
+                targetChatId = await resolveJidForPhone(phone);
+            } catch (_) {
+                const digits = phone.replace(/\D/g, '');
+                targetChatId = digits ? `${digits}@c.us` : phone;
+            }
+        }
+
+        let url = null;
+        try {
+            url = (await client.getProfilePicUrl(targetChatId)) || null;
+        } catch (_) {
+            url = null;
+        }
+
+        _waAvatarCache.set(phone, {
+            url,
+            expiresAt: Date.now() + (url ? WA_AVATAR_TTL_FOUND_MS : WA_AVATAR_TTL_MISS_MS)
+        });
+        return res.json({ success: true, url });
+    } catch (err) {
+        return res.json({ success: true, url: null });
+    }
+});
+
 app.post('/api/admin/chat-messages/sync', async (req, res) => {
     try {
         const { phone } = req.body;
