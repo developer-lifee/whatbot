@@ -89,6 +89,13 @@ function getBogotaDateStr(dateObj = new Date()) {
   return new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Bogota' }).format(dateObj);
 }
 
+function addDaysToIsoDate(isoDate, days = 30) {
+  const [y, m, d] = String(isoDate || '').split('-').map((n) => parseInt(n, 10));
+  if (!y || !m || !d) return getBogotaDateStr(new Date(Date.now() + days * 24 * 60 * 60 * 1000));
+  const dt = new Date(Date.UTC(y, m - 1, d + days));
+  return dt.toISOString().slice(0, 10);
+}
+
 function getAvailableTokenEmails() {
   if (!fs.existsSync(TOKENS_DIR)) return [];
   const files = fs.readdirSync(TOKENS_DIR);
@@ -152,7 +159,8 @@ async function ensureReceiptCollectorSchema() {
       has_pdf_attachment TINYINT(1) NOT NULL DEFAULT 0,
       drive_folder VARCHAR(120) NULL,
       personal_expense_id INT NULL,
-      status ENUM('collected', 'linked_personal', 'ignored', 'needs_review') NOT NULL DEFAULT 'collected',
+      account_renewal_id INT NULL,
+      status ENUM('collected', 'linked_personal', 'linked_renewal', 'ignored', 'needs_review') NOT NULL DEFAULT 'collected',
       raw_snippet TEXT NULL,
       created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
       UNIQUE KEY uniq_gmail_msg (email_id, gmail_account),
@@ -160,6 +168,18 @@ async function ensureReceiptCollectorSchema() {
       INDEX idx_rc_status (status)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
   `);
+
+  const [rcCols] = await pool.query('SHOW COLUMNS FROM receipt_collector_log');
+  const rcColMap = new Map(rcCols.map((c) => [c.Field, c]));
+  if (!rcColMap.has('account_renewal_id')) {
+    await pool.query('ALTER TABLE receipt_collector_log ADD COLUMN account_renewal_id INT NULL AFTER personal_expense_id');
+  }
+  const statusCol = rcColMap.get('status');
+  if (statusCol && !String(statusCol.Type || '').includes('linked_renewal')) {
+    await pool.query(
+      "ALTER TABLE receipt_collector_log MODIFY COLUMN status ENUM('collected', 'linked_personal', 'linked_renewal', 'ignored', 'needs_review') NOT NULL DEFAULT 'collected'"
+    );
+  }
 
   schemaReady = true;
 }
@@ -284,14 +304,18 @@ function isNoiseEmail(subject, snippet) {
 }
 
 function classifyReceipt({ gmailAccount, subject, sender, text, attachments, personalAccounts }) {
-  const fullText = `${subject}\n${sender}\n${text}`;
+  const normalizedText = String(text || '').replace(/\s+/g, ' ').trim();
+  const fullText = `${subject}\n${sender}\n${normalizedText}`;
   const isPersonalAccount = personalAccounts.has(String(gmailAccount || '').toLowerCase());
-  // Buscar plataforma de negocio solo en asunto/remitente (o marca explícita en el encabezado) para evitar falsos positivos de firmas ("Microsoft"/"Apple")
+  // Buscar plataforma de negocio en asunto/remitente y primeros 350 caracteres; en cuentas personales/matriz revisar hasta 2000 caracteres para evitar desviar renovaciones de negocio
   const headerText = `${subject}\n${sender}`;
-  const detectedPlatform = detectBusinessPlatform(headerText) || detectBusinessPlatform(text.slice(0, 350));
+  let detectedPlatform = detectBusinessPlatform(headerText) || detectBusinessPlatform(normalizedText.slice(0, 350));
+  if (!detectedPlatform && isPersonalAccount) {
+    detectedPlatform = detectBusinessPlatform(normalizedText.slice(0, 2000));
+  }
   const electronic = isElectronicInvoice(fullText, attachments);
   const pdf = hasPdfAttachment(attachments);
-  const { amount, currency } = extractAmountAndCurrency(`${subject}\n${text.slice(0, 3000)}`);
+  const { amount, currency } = extractAmountAndCurrency(`${subject}\n${normalizedText.slice(0, 3000)}`);
   const vendor = cleanVendorFromSender(sender, detectedPlatform);
 
   let scope = 'business';
@@ -356,6 +380,7 @@ async function collectReceiptsFromGmail(options = {}) {
     accountsScanned: 0,
     accountsFailed: [],
     businessFound: 0,
+    businessRenewalsLinked: 0,
     personalInserted: 0,
     needsReview: 0,
     duplicatesSkipped: 0,
@@ -363,7 +388,7 @@ async function collectReceiptsFromGmail(options = {}) {
     preview: []
   };
 
-  const gmailQuery = `subject:(factura OR recibo OR comprobante OR invoice OR receipt OR "order confirmation" OR "tu factura" OR "orden de compra" OR "electronic invoice" OR "gracias por tu pedido" OR "resumen de pago" OR "comprobante de pago") newer_than:${daysBack}d -subject:"Detalle de tu venta por Bre-B" -subject:extracto -subject:citacion -subject:tutela -subject:radicado -subject:reclamacion -subject:garantia`;
+  const gmailQuery = `subject:(factura OR recibo OR comprobante OR invoice OR receipt OR "order confirmation" OR "tu factura" OR "orden de compra" OR "electronic invoice" OR "gracias por tu pedido" OR "resumen de pago" OR "comprobante de pago" OR renovación OR suscripción OR "pago automático" OR "cargo automático" OR "pago aprobado" OR "pago exitoso" OR cobro OR billing) newer_than:${daysBack}d -subject:"Detalle de tu venta por Bre-B" -subject:extracto -subject:citacion -subject:tutela -subject:radicado -subject:reclamacion -subject:garantia`;
 
   try {
     await ensureReceiptCollectorSchema();
@@ -439,6 +464,7 @@ async function collectReceiptsFromGmail(options = {}) {
 
           // Solo si es personal Y tiene monto claro > 0 lo insertamos en personal_expenses
           let personalExpenseId = null;
+          let accountRenewalId = null;
           let status = info.scope === 'review' ? 'needs_review' : 'collected';
 
           if (dryRun) {
@@ -493,14 +519,51 @@ async function collectReceiptsFromGmail(options = {}) {
             summary.needsReview += 1;
           } else if (info.scope === 'business') {
             summary.businessFound += 1;
+            if (info.platform && info.amount && info.amount > 0) {
+              try {
+                const amountCop = info.currency === 'USD'
+                  ? await convertUsdToCopSafe(info.amount)
+                  : info.amount;
+                const expirationDate = addDaysToIsoDate(receiptDate, 30);
+                const renewalRes = await accountingService.recordAccountRenewal({
+                  platform: info.platform,
+                  account_email: email,
+                  provider: info.vendor,
+                  payment_method: 'Pago automático Gmail',
+                  amount_paid: amountCop,
+                  renewal_date: receiptDate,
+                  expiration_date: expirationDate,
+                  duration_days: 30,
+                  notes: subject,
+                  registered_by: 'Bot Gmail Collector',
+                  sync_to_cash_flow: true,
+                  sync_to_excel: true
+                });
+                accountRenewalId = renewalRes?.renewal_id || renewalRes?.id || null;
+                if (accountRenewalId) {
+                  status = 'linked_renewal';
+                  summary.businessRenewalsLinked += 1;
+                } else {
+                  status = 'needs_review';
+                  summary.needsReview += 1;
+                }
+              } catch (renErr) {
+                console.warn(`[RECEIPT COLLECTOR] Error registrando renovación automática para ${email}/${info.platform}: ${renErr.message}`);
+                status = 'needs_review';
+                summary.needsReview += 1;
+              }
+            } else {
+              status = 'needs_review';
+              summary.needsReview += 1;
+            }
           } else {
             summary.needsReview += 1;
           }
 
           await pool.query(
             `INSERT INTO receipt_collector_log
-             (email_id, gmail_account, scope, vendor, platform, subject, sender, amount, currency, receipt_date, has_electronic_invoice, has_pdf_attachment, drive_folder, personal_expense_id, status, raw_snippet)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             (email_id, gmail_account, scope, vendor, platform, subject, sender, amount, currency, receipt_date, has_electronic_invoice, has_pdf_attachment, drive_folder, personal_expense_id, account_renewal_id, status, raw_snippet)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             [
               msg.id,
               email,
@@ -516,6 +579,7 @@ async function collectReceiptsFromGmail(options = {}) {
               info.hasPdfAttachment ? 1 : 0,
               driveFolder,
               personalExpenseId,
+              accountRenewalId,
               status,
               snippet
             ]
@@ -529,7 +593,7 @@ async function collectReceiptsFromGmail(options = {}) {
     summary.finishedAt = new Date().toISOString();
     lastRunSummary = summary;
     console.log(
-      `[RECEIPT COLLECTOR] Escaneadas: ${summary.accountsScanned} cuentas | Negocio: ${summary.businessFound} | Personal->DB: ${summary.personalInserted} | Revisar: ${summary.needsReview} | Duplicados: ${summary.duplicatesSkipped} | DryRun: ${dryRun}`
+      `[RECEIPT COLLECTOR] Escaneadas: ${summary.accountsScanned} cuentas | Negocio: ${summary.businessFound} (Renovaciones->DB: ${summary.businessRenewalsLinked}) | Personal->DB: ${summary.personalInserted} | Revisar: ${summary.needsReview} | Duplicados: ${summary.duplicatesSkipped} | DryRun: ${dryRun}`
     );
     return { success: true, summary };
   } catch (err) {
@@ -548,7 +612,7 @@ async function getCollectorStatus() {
      GROUP BY scope, status`
   );
   const [recent] = await pool.query(
-    `SELECT id, email_id, gmail_account, scope, vendor, platform, subject, amount, currency, receipt_date, has_electronic_invoice, has_pdf_attachment, drive_folder, personal_expense_id, status, created_at
+    `SELECT id, email_id, gmail_account, scope, vendor, platform, subject, amount, currency, receipt_date, has_electronic_invoice, has_pdf_attachment, drive_folder, personal_expense_id, account_renewal_id, status, created_at
      FROM receipt_collector_log
      ORDER BY receipt_date DESC, id DESC
      LIMIT 50`

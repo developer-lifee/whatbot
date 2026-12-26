@@ -423,6 +423,21 @@ async function recordAccountRenewal(data) {
     sync_to_excel = true
   } = data;
 
+  if (registered_by === 'Bot Gmail Collector' && platform && account_email && renewal_date) {
+    const autoPlat = String(platform).trim().toUpperCase();
+    const autoEmail = String(account_email).trim();
+    const autoPaid = parseFloat(amount_paid) || 0;
+    const [existingAutoRows] = await pool.query(
+      `SELECT id FROM account_renewals
+       WHERE platform = ? AND LOWER(account_email) = LOWER(?) AND amount_paid = ? AND renewal_date = ?
+       LIMIT 1`,
+      [autoPlat, autoEmail, autoPaid, renewal_date]
+    );
+    if (existingAutoRows.length > 0) {
+      return { success: true, deduplicated: true, id: existingAutoRows[0].id, renewal_id: existingAutoRows[0].id };
+    }
+  }
+
   if (!platform || !account_email || !renewal_date || !expiration_date) {
     throw new Error('Faltan datos requeridos (plataforma, correo, fecha renovación, fecha vencimiento).');
   }
