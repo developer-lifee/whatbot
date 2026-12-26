@@ -11789,7 +11789,8 @@ REGLAS:
                         waitingCount: 1,
                         waiting_human_mode: 'advisor',
                         advisorReason: `Pago de ${amtFmt} recibido sin plataforma identificada`,
-                        lastPaymentValidated: Date.now()
+                        lastPaymentValidated: Date.now(),
+                        lastValidatedGmailMatchId: stateData.gmailMatchId || null
                     });
                     if (realPhoneJid) {
                         userStates.set(realPhoneJid, userStates.get(userId));
@@ -14694,11 +14695,18 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
             const ispInfo = (message.body || "").trim();
             const st = userStates.get(userId) || {};
 
-            if (st.lastPaymentValidated && (Date.now() - st.lastPaymentValidated) < 2 * 60 * 60 * 1000) {
-                userStates.set(userId, { state: 'main_menu', nombre: st.nombre, chatJid: userId, lastPaymentValidated: st.lastPaymentValidated });
+            const paymentReceivedAt = st.paymentReceivedAt || st.timestamp || 0;
+            const isSameMatchValidated = Boolean(st.lastValidatedGmailMatchId && st.gmailMatchId && st.lastValidatedGmailMatchId === st.gmailMatchId);
+            const isCurrentPaymentAlreadyValidated = Boolean(
+                st.lastPaymentValidated &&
+                (Date.now() - st.lastPaymentValidated) < 2 * 60 * 60 * 1000 &&
+                (isSameMatchValidated || (paymentReceivedAt > 0 && st.lastPaymentValidated >= paymentReceivedAt))
+            );
+            if (isCurrentPaymentAlreadyValidated) {
+                userStates.set(userId, { state: 'main_menu', nombre: st.nombre, chatJid: userId, lastPaymentValidated: st.lastPaymentValidated, lastValidatedGmailMatchId: st.lastValidatedGmailMatchId || st.gmailMatchId || null });
                 if (realPhone) {
-                    userStates.set(realPhone, { state: 'main_menu', nombre: st.nombre, chatJid: userId, lastPaymentValidated: st.lastPaymentValidated });
-                    userStates.set(`${realPhone}@c.us`, { state: 'main_menu', nombre: st.nombre, chatJid: userId, lastPaymentValidated: st.lastPaymentValidated });
+                    userStates.set(realPhone, { state: 'main_menu', nombre: st.nombre, chatJid: userId, lastPaymentValidated: st.lastPaymentValidated, lastValidatedGmailMatchId: st.lastValidatedGmailMatchId || st.gmailMatchId || null });
+                    userStates.set(`${realPhone}@c.us`, { state: 'main_menu', nombre: st.nombre, chatJid: userId, lastPaymentValidated: st.lastPaymentValidated, lastValidatedGmailMatchId: st.lastValidatedGmailMatchId || st.gmailMatchId || null });
                 }
                 await message.reply("🤖 Tu pago ya fue validado y tus credenciales fueron entregadas. Si tienes algún inconveniente con tu cuenta o perfiles, un asesor te ayudará en breve. 😊");
                 break;
@@ -16651,10 +16659,13 @@ async function handleAwaitingPaymentConfirmation(message, userId, isMedia = fals
 
                             if (hasNetflix && !stateData.isRenewal) {
                                 await message.reply("🤖 ¡Gracias! He verificado tu pago ✅\n\nListo, me confirmas por favor localidad o municipio donde se va a usar y operador de internet\n\nEj. suba-movistar");
+                                const postPayNow = Date.now();
                                 const postPayState = {
                                     ...stateData,
                                     state: 'awaiting_netflix_operator_post_payment',
-                                    timestamp: Date.now(),
+                                    timestamp: postPayNow,
+                                    paymentReceivedAt: postPayNow,
+                                    lastPaymentValidated: null,
                                     paymentMethod: check.bank || 'Transferencia',
                                     checkAmount: totalPaidSoFar,
                                     gmailMatchId: gmailMatch.id,
