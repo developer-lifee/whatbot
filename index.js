@@ -7236,7 +7236,14 @@ client.on('message_create', async (msg) => {
                     effectiveMsgText.includes('REINICIANDO SERVICIO')
                 );
                 if (!isBotSelfMessage) {
-                    if (msg.hasMedia || lowerBody.length > 5 || /^@com+[im]+t*\b/i.test(lowerBody) || lowerBody.startsWith('@commit') || lowerBody.startsWith('@comit') || lowerBody.startsWith('@commi') || lowerBody.startsWith('@comi') || lowerBody.startsWith('@cambio') || lowerBody.startsWith('@aceptar')) {
+                    const cleanFromMeText = effectiveMsgText.replace(/^[*_~`\s]+|[*_~`\s]+$/g, '').trim();
+                    const isExplicitErrCmd = /^@?(com+[im]*t+|acept(ar|o)|continuar|revalidar|seguir|deje\s*as[ií]|cancelar|descartar|olvidar|rechazar|devolver|revert(?:ir)?|deshacer|rollback|cambio)\b/i.test(cleanFromMeText);
+                    const isShortOptionOnly = /^@?opci[oó]n\s+[a-z0-9]\b[.!:*_~`\s]*$/i.test(cleanFromMeText);
+                    if (isShortOptionOnly && !msg.hasMedia && !msg.hasQuotedMsg) {
+                        console.log(`[ErrorDiagnostic fromMe] ℹ️ Ignorando selección corta sin cita ni media en ${groupJid}: "${effectiveMsgText}"`);
+                        return;
+                    }
+                    if (msg.hasMedia || msg.hasQuotedMsg || cleanFromMeText.length > 10 || isExplicitErrCmd) {
                         console.log(`[ErrorDiagnostic fromMe] 🚨 Detectado reporte/comando en ${groupJid}: "${effectiveMsgText || '[Media]'}"`);
                         handleAdvisorErrorReport(msg, client, userStates).catch(err => console.error('[ErrorDiagnostic fromMe] Error:', err.message));
                         return;

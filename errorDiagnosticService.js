@@ -854,8 +854,39 @@ async function handleAdvisorErrorReport(message, client, userStates) {
         const isContinue = /^@?continuar\b/i.test(cleanCommandText) || /^@?revalidar\b/i.test(cleanCommandText) || /^@?seguir\b/i.test(cleanCommandText);
         const isDiscard = /^@?(deje\s*as[ií]|cancelar|descartar|olvidar|rechazar)\b/i.test(cleanCommandText);
         const isRevert = /^@?(devolver\s*commit|devolver|revert(?:ir)?|deshacer|rollback)\b/i.test(cleanCommandText);
+        const isOptionReply = /^@?opci[oó]n\s+[a-z0-9]\b[.!:*_~`\s]*$/i.test(cleanCommandText);
         const changeMatch = cleanCommandText.match(/^@?cambio[*_~`]*[+: ]\s*(.+)/is) || cleanCommandText.match(/^@?cambio\b[*_~`]*(.*)/is);
-        const isCommand = isCommit || isContinue || isDiscard || isRevert || Boolean(changeMatch);
+        const isCommand = isCommit || isContinue || isDiscard || isRevert || isOptionReply || Boolean(changeMatch);
+
+        // Evitar abrir un reporte nuevo vacío cuando un asesor responde únicamente con una selección de opción (ej. "*Opción A*")
+        if (isOptionReply && !message.hasMedia) {
+            let targetTicketId = null;
+            if (message.hasQuotedMsg) {
+                try {
+                    const quoted = await message.getQuotedMessage();
+                    const qText = quoted ? (quoted.caption || quoted.body || '') : '';
+                    const qMatch = qText.match(/#?(ERR-[\w-]+)/i);
+                    if (qMatch) targetTicketId = qMatch[1].toUpperCase();
+                } catch (e) {}
+            }
+            if (!targetTicketId && fs.existsSync(PENDING_SOLUTIONS_PATH)) {
+                try {
+                    const pendingList = JSON.parse(fs.readFileSync(PENDING_SOLUTIONS_PATH, 'utf8'));
+                    const lastPending = [...pendingList].reverse().find(s => s && s.id && s.status !== 'discarded' && s.status !== 'committed');
+                    if (lastPending) targetTicketId = lastPending.id.toUpperCase();
+                } catch (e) {}
+            }
+            const ackText = targetTicketId
+                ? `ℹ️ Recibí tu selección *${cleanCommandText}* para el ticket *#${targetTicketId}*. No se abrió un reporte nuevo; para aplicar o ajustar esa propuesta responde citando el ticket con *@aceptar* o *@cambio <detalle>*.`
+                : `ℹ️ Recibí tu selección *${cleanCommandText}*, pero no encontré un ticket pendiente asociado. No se abrió un reporte nuevo; por favor cita el mensaje de la propuesta o indica qué caso deseas continuar.`;
+            try {
+                await message.reply(ackText);
+            } catch (e) {
+                try { await client.sendMessage(groupChatId, ackText); } catch (_) {}
+            }
+            if (msgId) activeReportMessageIds.delete(msgId);
+            return;
+        }
 
         // Prevenir tickets duplicados cuando un asesor envía captura y texto por separado o mensajes en ráfaga
         if (!isCommand) {
@@ -1293,12 +1324,27 @@ async function handleAdvisorErrorReport(message, client, userStates) {
                     }
                     return true;
                 });
+                const lastProposalMsg = [...recents].reverse().find(m => {
+                    if (!m) return false;
+                    if (Math.abs(message.timestamp - m.timestamp) > 86400) return false;
+                    const raw = (m.caption || (m._data && m._data.caption) || m.body || '');
+                    const b = raw.toLowerCase();
+                    return b.includes('ticket #err') || b.includes('ticket: #err') || /opci[oó]n\s+[ab]\b/i.test(raw);
+                });
                 if (!targetMediaMsg) {
                     // Buscar únicamente la imagen más reciente enviada por un asesor humano en el chat (excluyendo audios/ptt)
                     const mediaMsg = [...validRecents].reverse().find(m => isImageMediaMessage(m));
                     if (mediaMsg) targetMediaMsg = mediaMsg;
                 }
                 recentChatContext = validRecents.slice(-6).map(m => `[${m.author || m.from}]: ${(m.caption || (m._data && m._data.caption) || m.body || (isImageMediaMessage(m) ? '[Captura/Imagen adjunta]' : (m.hasMedia ? '[Audio/Archivo adjunto]' : '')))}`).join('\n');
+                if (lastProposalMsg) {
+                    const proposalSummary = (lastProposalMsg.caption || (lastProposalMsg._data && lastProposalMsg._data.caption) || lastProposalMsg.body || '').replace(/\s+/g, ' ').trim().slice(0, 220);
+                    if (proposalSummary) {
+                        recentChatContext = recentChatContext
+                            ? `${recentChatContext}\n[Última propuesta/ticket pendiente]: ${proposalSummary}`
+                            : `[Última propuesta/ticket pendiente]: ${proposalSummary}`;
+                    }
+                }
             } catch (e) {}
         }
 
