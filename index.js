@@ -9352,7 +9352,7 @@ REGLAS:
                                     .map(t => t.trim())
                                     .filter(Boolean);
                                 const histLower = (hist || '').toLowerCase();
-                                const isExplicitAdditionalNew = /\b(otra\s+cuenta|cuenta\s+nueva|cuenta\s+adicional|nueva\s+cuenta|para\s+otra\s+persona)\b/i.test(histLower) && !/\b(renovar|renovaci[oó]n)\b/i.test(histLower);
+                                const isExplicitAdditionalNew = /\b(otra\s+cuenta|cuenta\s+nueva|cuenta\s+adicional|nueva\s+cuenta|para\s+otra\s+persona|volver\s+a\s+comprar|comprar\s+de\s+nuevo|me\s+la\s+cortaron|cuenta\s+cortada)\b/i.test(histLower) && !/\b(renovar|renovaci[oó]n)\b/i.test(histLower);
                                 const activeAccounts = !isExplicitAdditionalNew ? await getAccountsByPhone(lookupPhone) : [];
                                 let matchedRenewalAccounts = [];
                                 if (Array.isArray(activeAccounts) && activeAccounts.length > 0) {
@@ -9427,7 +9427,11 @@ REGLAS:
                                         : check.inferredPlatform;
                                     const durationMult = (Number(curState.durationMonths) > 1) ? Number(curState.durationMonths) : 1;
                                     const hasExplicitRenewalIntent = /\b(renovar|renovaci[oó]n|saldo|restante|faltante)\b/i.test(receiptContextText) && !isExplicitAdditionalNew;
-                                    curState.isRenewal = Boolean(curState.isRenewal || (hasExplicitRenewalIntent && !curState.thirdPartyAccount));
+                                    curState.isRenewal = Boolean(hasExplicitRenewalIntent && !isExplicitAdditionalNew && !curState.thirdPartyAccount);
+                                    if (!curState.isRenewal) {
+                                        delete curState.isRenewal;
+                                        curState.isRenewal = false;
+                                    }
                                     curState.fromOcrReconstruction = true;
                                     curState.explicitPlatformFromText = check.inferredPlatform;
                                     curState.items = [{ name: itemName, platform: matchedPlat || { name: check.inferredPlatform }, chosenPlan: matchedPlan || undefined, price: inferredPrice, quantity: 1 }];

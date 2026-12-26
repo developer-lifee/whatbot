@@ -621,11 +621,12 @@ async function executePaymentValidation(userId, userState, client, userStates, a
             const platSummary = (results && results.length > 0)
                 ? results.map(r => r.name).filter(Boolean).join(', ')
                 : (userState.platform || 'SERVICIO (ACTIVACIÓN MANUAL)');
+            const effectivePaymentType = (userState.isRenewal && !userState.fromOcrReconstruction) ? 'renewal' : 'new_sale';
             await logValidatedPayment({
                 phone: userState.realPhone || userId,
                 user_id: userId,
                 client_name: userState.nombre || null,
-                payment_type: userState.isRenewal ? 'renewal' : 'new_sale',
+                payment_type: effectivePaymentType,
                 platform: platSummary,
                 account_email: null,
                 excel_row: null,
@@ -800,7 +801,7 @@ async function executePaymentValidation(userId, userState, client, userStates, a
                     return { success: true };
                 }
             } else {
-                if (userState.isRenewal && renewalItems.length === 0) {
+                if (userState.isRenewal && !userState.fromOcrReconstruction && renewalItems.length === 0) {
                     const expectation = getDynamicSupportExpectationMessage();
                     const manualRenewalMsg = `🤖 ¡Tu pago ha sido verificado con éxito! 🎉\n\n` +
                         `Un asesor completará la actualización de tu renovación manualmente en breve. ${expectation}`;
