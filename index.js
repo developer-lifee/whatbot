@@ -6466,12 +6466,61 @@ async function notifyExternalSessionAlert(reason) {
     }
 }
 
+const inFlightCriticalOps = global.__whatbotInFlightOps instanceof Set ? global.__whatbotInFlightOps : new Set();
+global.__whatbotInFlightOps = inFlightCriticalOps;
+
+function trackInFlightOperation(label, work) {
+    const token = `${label || 'op'}:${Date.now()}:${Math.random().toString(36).slice(2, 7)}`;
+    inFlightCriticalOps.add(token);
+    const release = () => inFlightCriticalOps.delete(token);
+    try {
+        const result = typeof work === 'function' ? work() : work;
+        return Promise.resolve(result).finally(release);
+    } catch (err) {
+        release();
+        throw err;
+    }
+}
+
+function getInFlightOperationsCount() {
+    const queueCount = (typeof globalMessageQueue !== 'undefined' && Array.isArray(globalMessageQueue)) ? globalMessageQueue.length : 0;
+    const processingCount = (typeof isProcessingQueue !== 'undefined' && isProcessingQueue) ? 1 : 0;
+    return inFlightCriticalOps.size + queueCount + processingCount;
+}
+
+async function waitForInFlightOperations(timeoutMs = 20000) {
+    const startedAt = Date.now();
+    const maxMs = Math.max(1000, Number(timeoutMs) || 20000);
+    let loggedWait = false;
+    while (getInFlightOperationsCount() > 0 && (Date.now() - startedAt) < maxMs) {
+        if (!loggedWait) {
+            console.log(`⏳ [Drain] Esperando ${getInFlightOperationsCount()} operación(es) crítica(s) en vuelo antes de cerrar (máx ${Math.round(maxMs / 1000)}s)...`);
+            loggedWait = true;
+        }
+        await new Promise(resolve => setTimeout(resolve, 500));
+    }
+    const remaining = getInFlightOperationsCount();
+    if (loggedWait) {
+        if (remaining === 0) {
+            console.log(`✅ [Drain] Todas las operaciones críticas finalizaron en ${Date.now() - startedAt}ms.`);
+        } else {
+            console.warn(`⚠️ [Drain] Timeout (${Math.round(maxMs / 1000)}s) alcanzado con ${remaining} operación(es) aún activa(s). Continuando cierre.`);
+        }
+    }
+    return remaining;
+}
+
+global.__whatbotTrackInFlight = trackInFlightOperation;
+global.__whatbotGetInFlightCount = getInFlightOperationsCount;
+global.__whatbotWaitForInFlight = waitForInFlightOperations;
+
 let isShuttingDown = false;
 async function shutdown() {
     if (isShuttingDown) return;
     isShuttingDown = true;
     console.log('Cerrando bot de forma limpia...');
     try {
+        await waitForInFlightOperations(20000);
         // Dar tiempo a Chromium para cerrar y vaciar el perfil (IndexedDB) antes de salir.
         // Requiere kill_timeout >= 15000 en PM2 (ver ecosystem.config.js); con el valor por defecto (1.6s) PM2 lo mata con SIGKILL a mitad de escritura.
         if (client) {

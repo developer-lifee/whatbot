@@ -38,9 +38,21 @@ function resolvePm2TargetsForCommit(changedFiles = []) {
     return ['sheerit-api', 'whatbot'];
 }
 
-function schedulePm2Restart(targets, label = 'Auto-Restart') {
+function schedulePm2Restart(targets, label = 'Auto-Restart', _afterDrain = false) {
     const cleanTargets = (Array.isArray(targets) ? targets : []).filter(t => /^[a-z0-9_-]+$/i.test(t));
     if (cleanTargets.length === 0) return;
+
+    // Esperar a que finalicen operaciones críticas en vuelo antes de reiniciar whatbot (máx 25s).
+    if (!_afterDrain && cleanTargets.includes('whatbot') && typeof global.__whatbotWaitForInFlight === 'function') {
+        const pending = typeof global.__whatbotGetInFlightCount === 'function' ? global.__whatbotGetInFlightCount() : 0;
+        if (pending > 0) {
+            console.log(`⏳ [ErrorDiagnostic ${label}] Reinicio diferido para [${cleanTargets.join(', ')}]: ${pending} operación(es) en vuelo.`);
+        }
+        Promise.resolve(global.__whatbotWaitForInFlight(25000))
+            .catch(() => {})
+            .finally(() => schedulePm2Restart(cleanTargets, label, true));
+        return;
+    }
 
     // Nunca heredar PROCESS_ROLE / PORT del proceso que dispara el reinicio:
     // si whatbot (PORT=3001, PROCESS_ROLE=worker) llama a `pm2 restart sheerit-api --update-env`
