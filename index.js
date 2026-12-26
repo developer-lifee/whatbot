@@ -13296,7 +13296,16 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
         }
         : {};
 
-    if ((flowsRequiringBreakout.includes(currentState) && (isChangingTopic || isVeryFrustrated || isPivottingPlatform || isForcedMenuBreakout)) || isChurnRefusal || isChurnSwitchToPurchase || isNumericSelectionBreakout) {
+    // Guard defensivo: en Colombia 'cancelo' equivale a 'pago' (ej. 'Ahora cancelo gracias') y no debe romper el flujo de pago
+    const _boCancelMsgText = String(inputToUse || '');
+    const _boExplicitNoRenewal = /\b(?:no\s+(?:quiero|voy\s+a|deseo|pienso|renuevo|sigo|contin[uú]o)|ya\s+no\s+(?:la|lo)?\s*(?:necesito|quiero|uso)|dar\s+de\s+baja|cancela(?:r|me)?\s+(?:el\s+servicio|la\s+cuenta|mi\s+cuenta|mi\s+suscripci[oó]n))\b/i.test(_boCancelMsgText);
+    const _boColombianPayPromise = detection.intent === 'cancelar' && !_boExplicitNoRenewal && /\b(?:ahora|ahorita|luego|m[aá]s\s+tarde|despu[eé]s|ya|en\s+un\s+rato|en\s+la\s+(?:tarde|noche|ma[ñn]ana)|ma[ñn]ana|al\s+rato|ahora\s+mismo|esta\s+(?:tarde|noche)|hoy|en\s+quincena)\s+(?:te\s+|le\s+|les\s+)?cancelo\b|\b(?:te|le|les)\s+cancelo\b|\bcancelo\s+(?:ahora|ahorita|luego|m[aá]s\s+tarde|despu[eé]s|en\s+un\s+(?:rato|momento)|en\s+la\s+(?:tarde|noche|ma[ñn]ana)|ma[ñn]ana|hoy|esta\s+(?:tarde|noche)|el\s+(?:lunes|martes|mi[eé]rcoles|jueves|viernes|s[aá]bado|domingo|\d{1,2})|gracias|por\s+\w+)\b/i.test(_boCancelMsgText);
+    if (_boColombianPayPromise) {
+        console.log(`[Flow Breakout] Guard Colombia: evitando romper '${currentState}' para @${userId} por promesa de pago ('${_boCancelMsgText}').`);
+        detection.intent = 'cierre';
+    }
+
+    if (!_boColombianPayPromise && ((flowsRequiringBreakout.includes(currentState) && (isChangingTopic || isVeryFrustrated || isPivottingPlatform || isForcedMenuBreakout)) || isChurnRefusal || isChurnSwitchToPurchase || isNumericSelectionBreakout)) {
         console.log(`[Flow Breakout] Rompiendo flujo '${currentState}' para @${userId}. Razón: ${isChurnRefusal ? 'Rechazo de cancelación' : (isChurnSwitchToPurchase ? 'Cambio a compra/nuevo servicio' : (isNumericSelectionBreakout ? 'Breakout selección numérica' : (isForcedMenuBreakout ? 'Fuerza de menú numérico' : (isPivottingPlatform ? 'Pivot plataforma' : (isChangingTopic ? 'Cambio de tema (' + detection.intent + ')' : 'Alta frustración')))))}`);
 
         if (isVeryFrustrated) {
@@ -13625,6 +13634,14 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
             }
 
             // 5. MANEJO DE INTENCIONES
+            // Guard defensivo: modismo colombiano donde 'cancelo' significa 'pago' (ej. 'Ahora cancelo gracias')
+            const _cancelMsgText = String(inputToUse || '');
+            const _isExplicitNoRenewal = /\b(?:no\s+(?:quiero|voy\s+a|deseo|pienso|renuevo|sigo|contin[uú]o)|ya\s+no\s+(?:la|lo)?\s*(?:necesito|quiero|uso)|dar\s+de\s+baja|cancela(?:r|me)?\s+(?:el\s+servicio|la\s+cuenta|mi\s+cuenta|mi\s+suscripci[oó]n))\b/i.test(_cancelMsgText);
+            const _isColombianPaymentPromise = /\b(?:ahora|ahorita|luego|m[aá]s\s+tarde|despu[eé]s|ya|en\s+un\s+rato|en\s+la\s+(?:tarde|noche|ma[ñn]ana)|ma[ñn]ana|al\s+rato|ahora\s+mismo|esta\s+(?:tarde|noche)|hoy|en\s+quincena)\s+(?:te\s+|le\s+|les\s+)?cancelo\b|\b(?:te|le|les)\s+cancelo\b|\bcancelo\s+(?:ahora|ahorita|luego|m[aá]s\s+tarde|despu[eé]s|en\s+un\s+(?:rato|momento)|en\s+la\s+(?:tarde|noche|ma[ñn]ana)|ma[ñn]ana|hoy|esta\s+(?:tarde|noche)|el\s+(?:lunes|martes|mi[eé]rcoles|jueves|viernes|s[aá]bado|domingo|\d{1,2})|gracias|por\s+\w+)\b/i.test(_cancelMsgText);
+            if (detection.intent === 'cancelar' && _isColombianPaymentPromise && !_isExplicitNoRenewal) {
+                console.log(`[Cierre] Guard Colombia: '${_cancelMsgText}' interpretado como promesa de pago (no cancelación) para ${userId}.`);
+                detection.intent = 'cierre';
+            }
             if (detection.intent === 'cancelar') {
                 console.log(`[Cierre] Intent 'cancelar' detectado para ${userId}. Pidiendo razón de churn.`);
 
