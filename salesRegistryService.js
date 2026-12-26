@@ -494,6 +494,33 @@ async function recordNewSale(userId, userState, paymentMethod, overrideMonths = 
                     }
                 } catch (e) { }
             }
+
+            // D. Fallback adicional con getContactLidAndPhone de whatsapp-web.js
+            if (!realPhone && activeClient && typeof activeClient.getContactLidAndPhone === 'function') {
+                try {
+                    const lidRes = await Promise.race([
+                        activeClient.getContactLidAndPhone([userId]),
+                        new Promise((_, reject) => setTimeout(() => reject(new Error("Timeout")), 1500))
+                    ]).catch(() => null);
+                    const entry = Array.isArray(lidRes) ? lidRes[0] : null;
+                    const rawPn = entry && (entry.pn || entry.phoneNumber || entry.number || '');
+                    const cleanPn = String(rawPn).replace(/\D/g, '');
+                    if (cleanPn.length >= 7 && cleanPn.length <= 12 && cleanPn !== cleanDigits && !isBotNumber(cleanPn)) {
+                        realPhone = cleanPn;
+                    }
+                } catch (e) { }
+            }
+
+            // Persistir teléfono real resuelto en tabla chats
+            if (realPhone) {
+                try {
+                    const { pool } = require('./database');
+                    await pool.query(
+                        'UPDATE chats SET customer_phone = ? WHERE chat_id = ? AND (customer_phone IS NULL OR customer_phone = "")',
+                        [realPhone, userId]
+                    );
+                } catch (e) { }
+            }
         }
 
         if (isBotNumber(realPhone)) {
@@ -505,19 +532,25 @@ async function recordNewSale(userId, userState, paymentMethod, overrideMonths = 
             userState.realPhone = realPhone;
         }
 
-        // 2. Resolver Nombre Real
+        // 2. Resolver Nombre Real (evitando nombres compuestos solo por emojis o símbolos)
+        const hasReadableChars = (val) => Boolean(val && /[a-zA-Z0-9áéíóúÁÉÍÓÚñÑ]/.test(String(val)));
         let name = resolvedName || userState.nombre || userState.pushname;
-        if (!name || name === "Cliente WhatsApp" || name === "Cliente") {
+        if (!name || name === "Cliente WhatsApp" || name === "Cliente" || !hasReadableChars(name)) {
+            const fallbackLabel = (isLid && !realPhone)
+                ? `Cliente sin nombre (LID ${cleanDigits.slice(-4)})`
+                : "Cliente WhatsApp";
             try {
                 const { searchContactByPhone } = require('./googleContactsService');
                 const contactName = await searchContactByPhone(phoneToUse);
-                if (contactName) {
+                if (contactName && hasReadableChars(contactName)) {
                     name = contactName;
+                } else if (hasReadableChars(userState.pushname)) {
+                    name = userState.pushname;
                 } else {
-                    name = userState.pushname || "Cliente WhatsApp";
+                    name = fallbackLabel;
                 }
             } catch (e) {
-                name = userState.pushname || "Cliente WhatsApp";
+                name = hasReadableChars(userState.pushname) ? userState.pushname : fallbackLabel;
             }
         }
 
@@ -1383,9 +1416,16 @@ async function recordNewSale(userId, userState, paymentMethod, overrideMonths = 
                 const cleanDigitsOnly = phone.replace(/\D/g, '');
                 const isValidClientPhone = cleanDigitsOnly.length >= 7 && cleanDigitsOnly.length <= 12 && !isBotNumber(cleanDigitsOnly);
                 const finalPhoneToWrite = isValidClientPhone ? formatWhatsAppNumber(phone) : "";
+                const obsMissingPhoneTag = !isValidClientPhone
+                    ? ` | LID: ${cleanDigits} | Sin teléfono`
+                    : '';
+                if (!isValidClientPhone) {
+                    userState.missingClientContact = true;
+                    console.warn(`[Sales Registry] ⚠️ Venta en fila ${slot.index} sin teléfono válido resuelto (LID: ${cleanDigits}).`);
+                }
 
                 const obsOverdueTag = overdueAdjustment
-                    ? ` | -${overdueAdjustment.daysDeducted}d mora previa ($${overdueAdjustment.totalDebtAmount})`
+                    ? ` | -${overdueAdjustment.daysDeducted}d mora previa (${overdueAdjustment.totalDebtAmount})`
                     : '';
                 const obsPrefix = isManualDelivery ? 'Reserva Auto Manual' : 'Venta Auto';
                 const updates = {
@@ -1395,7 +1435,7 @@ async function recordNewSale(userId, userState, paymentMethod, overrideMonths = 
                     "apellido": lastName,
                     "deben": nextPaymentDate,
                     "Columna4": nextPaymentDate,
-                    "observaciones": `${obsPrefix} (${nextPaymentDate})${obsOverdueTag} - ${new Date().toLocaleDateString()}`
+                    "observaciones": `${obsPrefix} (${nextPaymentDate})${obsOverdueTag}${obsMissingPhoneTag} - ${new Date().toLocaleDateString()}`
                 };
 
                 console.log(`[Sales Registry] Enviando actualización a Azure:`, JSON.stringify(updates, null, 2));
