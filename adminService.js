@@ -1564,7 +1564,7 @@ async function handleAdminPaymentConfirmation(message, command, client, userStat
             } else {
                 userStates.set(userId, { state: 'main_menu', nombre: (activeStateData && activeStateData.nombre) || "Cliente", lastPaymentValidated: Date.now() });
             }
-        } else if (activeStateData && activeStateData.isRenewal && renewalItems.length === 0) {
+        } else if (activeStateData && activeStateData.isRenewal && !activeStateData.fromOcrReconstruction && renewalItems.length === 0) {
             const expectation = getDynamicSupportExpectationMessage();
             await client.sendMessage(userId, `🤖 ¡Tu pago ha sido verificado con éxito! 🎉\n\nUn asesor completará la actualización de tu renovación manualmente en breve. ${expectation}`);
             userStates.set(userId, { state: 'waiting_human', waitingCount: 1, chatJid: userId, nombre: (activeStateData && activeStateData.nombre) || "Cliente", lastPaymentValidated: Date.now() });

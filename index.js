@@ -9426,7 +9426,8 @@ REGLAS:
                                         ? (matchedPlan && matchedPlan.name && !String(matchedPlat.name).toLowerCase().includes(String(matchedPlan.name).toLowerCase()) ? `${matchedPlat.name} - ${matchedPlan.name}` : matchedPlat.name)
                                         : check.inferredPlatform;
                                     const durationMult = (Number(curState.durationMonths) > 1) ? Number(curState.durationMonths) : 1;
-                                    const hasExplicitRenewalIntent = /\b(renovar|renovaci[oó]n|saldo|restante|faltante)\b/i.test(receiptContextText) && !isExplicitAdditionalNew;
+                                    const currentReceiptText = `${combinedBody || ''} ${message.body || ''}`.toLowerCase();
+                                    const hasExplicitRenewalIntent = /\b(renovar|renovaci[oó]n|saldo|restante|faltante)\b/i.test(currentReceiptText) && !isExplicitAdditionalNew;
                                     curState.isRenewal = Boolean(hasExplicitRenewalIntent && !isExplicitAdditionalNew && !curState.thirdPartyAccount);
                                     if (!curState.isRenewal) {
                                         delete curState.isRenewal;
