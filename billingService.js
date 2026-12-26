@@ -2750,9 +2750,9 @@ async function handleAutoCobros(message, userId, userStates, pendingConfirmation
                             `SELECT id FROM messages 
                              WHERE (chat_id = ? OR chat_id LIKE ?) 
                                AND is_from_me = 0 
-                               AND timestamp > ? 
+                               AND created_at > ? 
                              LIMIT 1`,
-                            [destId, `%${last10}%`, Math.floor(resTime / 1000)]
+                            [destId, `%${last10}%`, new Date(resTime)]
                         );
                         if (!msgsAfter || msgsAfter.length === 0) {
                             wasRecentlyResolved = true;
