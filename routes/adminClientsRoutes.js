@@ -1971,11 +1971,15 @@ app.post('/api/admin/client/cut-service', express.json(), async (req, res) => {
         const prevClientName = targetData ? `${targetData.Nombre || ''} ${targetData.apellido || targetData.Apellido || ''}`.trim() : '';
         const effPhone = phone || targetData?.numero || '';
         const effStreaming = streaming || targetData?.Streaming || '';
-        const effCorreo = email || targetData?.correo || '';
+        const rawCustomerMailLog = String(targetData?.['customer mail'] || targetData?.customer_mail || '').trim();
+        const isValidCustMailLog = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawCustomerMailLog);
+        const preferCustMailLog = /(NETFLIX EXTRA|EXTRA|PERSONAL|PROPIA|SPOTIFY|YOUTUBE|MICROSOFT|CANVA|APPLE|DUOLINGO)/i.test(effStreaming);
+        const masterCorreoLog = email || targetData?.correo || targetData?.Correo || '';
+        const effCorreo = (preferCustMailLog && isValidCustMailLog) ? rawCustomerMailLog : (masterCorreoLog || (isValidCustMailLog ? rawCustomerMailLog : ''));
         recordActivityLog({
             ...actor,
             actionType: 'CLIENT_CUT_SERVICE',
-            description: `Cortó servicio en fila #${targetRow} (${effStreaming}${prevClientName ? ` - ${prevClientName}` : ''}${effPhone ? ` / ${effPhone}` : ''}) | Razón: ${cleanReason} | ${leaveSlotVirgin ? 'Casilla liberada' : 'Marcado para corte'}`,
+            description: `Cortó servicio en fila #${targetRow} (${effStreaming}${effCorreo ? ` · ${effCorreo}` : ''}${prevClientName ? ` - ${prevClientName}` : ''}${effPhone ? ` / ${effPhone}` : ''}) | Razón: ${cleanReason} | ${leaveSlotVirgin ? 'Casilla liberada' : 'Marcado para corte'}`,
             metadata: { rowNumber: targetRow, phone: effPhone, streaming: effStreaming, correo: effCorreo, reason: cleanReason, leaveSlotVirgin: !!leaveSlotVirgin, resetDevices: !!resetDevices }
         }).catch(() => {});
 
@@ -2150,7 +2154,7 @@ const { isAdminAuthorized } = require('../middleware/requireAdminAuth');
                 recordActivityLog({
                     ...actor,
                     actionType: 'CLIENT_CUT_SERVICE',
-                    description: `Corte masivo fila #${targetRow} (${prevStreaming}${prevName ? ` - ${prevName}` : ''}${prevPhone ? ` / ${prevPhone}` : ''}) | Razón: ${cleanReason}`,
+                    description: `Corte masivo fila #${targetRow} (${prevStreaming}${effCorreo ? ` · ${effCorreo}` : ''}${prevName ? ` - ${prevName}` : ''}${prevPhone ? ` / ${prevPhone}` : ''}) | Razón: ${cleanReason}`,
                     metadata: { rowNumber: targetRow, phone: prevPhone, streaming: prevStreaming, correo: effCorreo, reason: cleanReason, batch: true }
                 }).catch(() => {});
             } catch (itemErr) {

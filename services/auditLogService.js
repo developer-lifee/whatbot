@@ -123,7 +123,27 @@ function formatActivityLogsForWhatsApp(logs = [], searchTerm = '') {
     const who = l.agent_name && l.agent_email && l.agent_name !== l.agent_email
       ? `${l.agent_name} (${l.agent_email})`
       : (l.agent_name || l.agent_email || 'Admin');
-    return `${idx + 1}. 🕒 *${dt}*\n   👤 *Asesor:* ${who}\n   🏷️ *Acción:* \`${l.action_type}\`\n   📝 ${l.description}`;
+
+    let extraEmailLine = '';
+    if (l.action_type === 'CLIENT_CUT_SERVICE' && l.metadata) {
+      let meta = null;
+      if (typeof l.metadata === 'string') {
+        try {
+          meta = JSON.parse(l.metadata);
+        } catch {
+          meta = null;
+        }
+      } else if (typeof l.metadata === 'object') {
+        meta = l.metadata;
+      }
+      const metaCorreo = String(meta?.correo || meta?.email || '').trim();
+      const descText = String(l.description || '');
+      if (metaCorreo && !descText.toLowerCase().includes(metaCorreo.toLowerCase())) {
+        extraEmailLine = `\n   📧 *Correo:* ${metaCorreo}`;
+      }
+    }
+
+    return `${idx + 1}. 🕒 *${dt}*\n   👤 *Asesor:* ${who}\n   🏷️ *Acción:* \`${l.action_type}\`\n   📝 ${l.description}${extraEmailLine}`;
   });
 
   return `${header}\n\n${lines.join('\n\n')}`;
