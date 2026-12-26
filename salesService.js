@@ -1115,9 +1115,27 @@ async function calculateAndShowPrice(message, userId, userStates) {
     const months = durationRule.months || 1;
     const factor = durationRule.factor || 1.0;
     
-    // Ponderar el precio unitario base mensual descontando la parte proporcional del combo
+    // Si el plan ya incluye una duración fija (ej. "Trimestral Personal"), no volver a multiplicar por meses
+    const planNameLower = String(plan.name || '').toLowerCase();
+    const isPreBundledTrimestral = /(trimestral|3\s*mes)/i.test(planNameLower);
+    const isPreBundledSemestral = /(semestral|6\s*mes)/i.test(planNameLower);
+    const isPreBundledAnual = /(anual|12\s*mes)/i.test(planNameLower);
+    let effectiveMonths = months;
+    let effectiveFactor = factor;
+    if (isPreBundledTrimestral && months <= 3) {
+      effectiveMonths = 1;
+      effectiveFactor = 1.0;
+    } else if (isPreBundledSemestral && months <= 6) {
+      effectiveMonths = 1;
+      effectiveFactor = 1.0;
+    } else if (isPreBundledAnual && months <= 12) {
+      effectiveMonths = 1;
+      effectiveFactor = 1.0;
+    }
+
+    // Ponderar el precio unitario base descontando la parte proporcional del combo
     const itemMonthlyPrice = plan.price - discountPerItem;
-    finalTotalPrice += (itemMonthlyPrice * months) * factor;
+    finalTotalPrice += (itemMonthlyPrice * effectiveMonths) * effectiveFactor;
   });
 
   totalPrice = Math.ceil(finalTotalPrice / 1000) * 1000;
