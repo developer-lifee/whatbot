@@ -1415,10 +1415,9 @@ async function adjustDurationToMatchAmount(stateData, paidAmount, userId) {
 
                 const catalogPrice = getPlatformPriceFromExcel(acc, platforms);
                 const rawExcelPrice = parseFloat(acc["Ingreso Mensual2"] || acc["ingreso mensual"] || acc.precio || acc.Precio || 0);
-                const candidatePrices = [
-                    catalogPrice,
-                    (!isNaN(rawExcelPrice) && rawExcelPrice >= 4000) ? rawExcelPrice : 0
-                ].filter((p, idx, arr) => p > 0 && arr.indexOf(p) === idx);
+                const candidatePrices = catalogPrice > 0
+                    ? [catalogPrice]
+                    : ((!isNaN(rawExcelPrice) && rawExcelPrice >= 4000) ? [rawExcelPrice] : []);
 
                 const maxMonthsToCheck = userAccounts.length >= 2 ? 1 : 12;
                 for (let m = 1; m <= maxMonthsToCheck; m++) {
