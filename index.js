@@ -318,20 +318,28 @@ function isCriticalBrowserError(err) {
         msg.includes('unresponsive');
 }
 
-function isValidNetflixIspInput(rawText) {
+function classifyNetflixIspInput(rawText) {
     const cleaned = String(rawText || '').trim();
-    if (!cleaned || cleaned.length < 4) return false;
+    if (!cleaned || cleaned.length < 2) return { status: 'empty', cleaned };
     const normalized = cleaned
         .normalize('NFD')
         .replace(/[\u0300-\u036f]/g, '')
         .toLowerCase();
+    const foreignCountryRegex = /\b(estados\s+unidos|ee\s*\.?\s*uu|usa|u\.s\.a|extranjero|exterior|fuera\s+de\s+colombia|otro\s+pais|espana|mexico|chile|peru|argentina|ecuador|venezuela|panama|canada|europa|miami|florida|nueva\s+york|new\s+york|california|texas)\b/;
+    if (foreignCountryRegex.test(normalized)) return { status: 'foreign', cleaned };
     const knownIspRegex = /\b(claro|movistar|tigo|etb|wom|somos|starlink|une|directv|hv|netpais|win|celernet|cablemas|legon|fibramax|hvtv|telebucaramanga|metrotel|emcali|fibra|internet)\b/;
     const hasKnownIsp = knownIspRegex.test(normalized);
     const hasSeparator = /[-/,]/.test(normalized) && normalized.split(/[-/,]+/).filter(p => p.trim().length >= 2).length >= 2;
     const words = normalized.replace(/[^a-z0-9\s]/g, ' ').split(/\s+/).filter(w => w.length >= 2);
-    if (hasKnownIsp && words.length >= 2) return true;
-    if (hasSeparator && words.length >= 2) return true;
-    return false;
+    if (hasKnownIsp && words.length >= 2) return { status: 'valid', cleaned };
+    if (hasSeparator && words.length >= 2) return { status: 'valid', cleaned };
+    if (hasKnownIsp && words.length === 1) return { status: 'operator_only', cleaned };
+    if (words.length >= 1) return { status: 'location_only', cleaned };
+    return { status: 'empty', cleaned };
+}
+
+function isValidNetflixIspInput(rawText) {
+    return classifyNetflixIspInput(rawText).status === 'valid';
 }
 const { pool } = require('./database');
 
@@ -14712,15 +14720,105 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
                 break;
             }
 
-            if (message.hasMedia || !isValidNetflixIspInput(ispInfo)) {
-                await message.reply("🤖 Para continuar con la activación de tu Netflix, por favor escríbeme en texto tu *localidad/municipio* y *operador de internet* juntos (ejemplo: *suba-movistar*). 😊");
+            const ispSyncPhone = String(st.realPhone || realPhone || '').replace(/\D/g, '');
+            const ispClassification = message.hasMedia ? { status: 'empty', cleaned: '' } : classifyNetflixIspInput(ispInfo);
+            let resolvedIspInfo = ispInfo;
+
+            if (ispClassification.status === 'foreign') {
+                const foreignState = {
+                    ...st,
+                    state: 'waiting_human',
+                    waiting_human_mode: 'bot',
+                    waitingCount: 0,
+                    netflixIsp: ispInfo,
+                    timestamp: Date.now()
+                };
+                userStates.set(userId, foreignState);
+                if (ispSyncPhone) {
+                    userStates.set(ispSyncPhone, foreignState);
+                    userStates.set(`${ispSyncPhone}@c.us`, foreignState);
+                }
+                try {
+                    const adminGroupForeign = await client.getChatById(GROUP_ID);
+                    if (adminGroupForeign) {
+                        await adminGroupForeign.sendMessage(`🌍 *NETFLIX USO EN EL EXTERIOR*\n\n👤 *Cliente:* ${st.nombre || 'Cliente'} (${ispSyncPhone || userId})\n💬 *Mensaje:* "${ispInfo}"\n\nRequiere validación/activación manual por asesor.`);
+                    }
+                } catch (errForeign) {
+                    console.error('Error notificando caso Netflix exterior:', errForeign.message);
+                }
+                await message.reply("🤖 ¡Gracias por avisarnos! Como indicas uso fuera de Colombia, un asesor de nuestro equipo te ayudará manualmente a confirmar y activar tu cuenta de Netflix en breve. 😊");
                 break;
+            }
+
+            if (ispClassification.status !== 'valid') {
+                if (st.partialNetflixLocation && ispClassification.status === 'operator_only') {
+                    resolvedIspInfo = `${st.partialNetflixLocation}-${ispInfo}`;
+                } else if (st.partialNetflixOperator && ispClassification.status === 'location_only') {
+                    resolvedIspInfo = `${ispInfo}-${st.partialNetflixOperator}`;
+                } else {
+                    const ispAttempts = (Number(st.ispAttempts) || 0) + 1;
+                    const partialLoc = ispClassification.status === 'location_only' ? ispInfo : (st.partialNetflixLocation || null);
+                    const partialOp = ispClassification.status === 'operator_only' ? ispInfo : (st.partialNetflixOperator || null);
+                    const combinedRaw = [partialLoc, partialOp].filter(Boolean).join('-') || ispInfo || 'No especificado';
+
+                    if (ispAttempts >= 2) {
+                        const escalatedIspState = {
+                            ...st,
+                            state: 'waiting_human',
+                            waiting_human_mode: 'bot',
+                            waitingCount: 0,
+                            netflixIsp: combinedRaw,
+                            ispAttempts,
+                            timestamp: Date.now()
+                        };
+                        userStates.set(userId, escalatedIspState);
+                        if (ispSyncPhone) {
+                            userStates.set(ispSyncPhone, escalatedIspState);
+                            userStates.set(`${ispSyncPhone}@c.us`, escalatedIspState);
+                        }
+                        try {
+                            const adminGroupIsp = await client.getChatById(GROUP_ID);
+                            if (adminGroupIsp) {
+                                await adminGroupIsp.sendMessage(`⚠️ *NETFLIX - UBICACIÓN/OPERADOR PARA REVISIÓN MANUAL*\n\n👤 *Cliente:* ${st.nombre || 'Cliente'} (${ispSyncPhone || userId})\n📍 *Dato recibido:* "${combinedRaw}"\n\nSe escaló tras ${ispAttempts} intentos para evitar repetir el mismo mensaje.`);
+                            }
+                        } catch (errIsp) {
+                            console.error('Error notificando escalamiento Netflix ISP:', errIsp.message);
+                        }
+                        await message.reply("🤖 ¡Gracias por la información! Ya la registré y se la pasé a un asesor para finalizar la activación de tu Netflix manualmente en breve. 😊");
+                        break;
+                    }
+
+                    const retryIspState = {
+                        ...st,
+                        ispAttempts,
+                        partialNetflixLocation: partialLoc,
+                        partialNetflixOperator: partialOp,
+                        timestamp: Date.now()
+                    };
+                    userStates.set(userId, retryIspState);
+                    if (ispSyncPhone) {
+                        userStates.set(ispSyncPhone, retryIspState);
+                        userStates.set(`${ispSyncPhone}@c.us`, retryIspState);
+                    }
+
+                    if (ispClassification.status === 'location_only') {
+                        await message.reply(`🤖 ¡Gracias! Ya anoté tu ubicación (*${ispInfo}*). Ahora indícame solo tu *operador de internet* (ejemplo: *movistar*, *claro*, *tigo* o *etb*). 😊`);
+                    } else if (ispClassification.status === 'operator_only') {
+                        await message.reply(`🤖 ¡Gracias! Ya anoté tu operador (*${ispInfo}*). Ahora indícame solo tu *localidad o municipio* donde usarás la cuenta. 😊`);
+                    } else {
+                        await message.reply("🤖 Para continuar con la activación de tu Netflix, por favor escríbeme en texto tu *localidad/municipio* y *operador de internet* juntos (ejemplo: *suba-movistar*). 😊");
+                    }
+                    break;
+                }
             }
 
             const updatedPostOpState = {
                 ...st,
                 state: 'awaiting_payment_confirmation',
-                netflixIsp: ispInfo,
+                netflixIsp: resolvedIspInfo,
+                ispAttempts: 0,
+                partialNetflixLocation: null,
+                partialNetflixOperator: null,
                 isRenewal: st.isRenewal === true,
                 timestamp: Date.now()
             };
