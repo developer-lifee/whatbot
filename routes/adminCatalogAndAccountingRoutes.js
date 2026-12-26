@@ -1759,6 +1759,68 @@ app.post('/api/admin/accounting/renewals/delete', async (req, res) => {
     }
 });
 
+// Solicitudes auditadas de ajuste/eliminación de ingresos/egresos (con respaldo y auto-aprobación segura)
+const cashFlowAdjustmentService = require('../services/cashFlowAdjustmentService');
+
+app.get('/api/admin/accounting/cash-flow-adjustments', async (req, res) => {
+    try {
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
+        const requests = await cashFlowAdjustmentService.listAdjustmentRequests(pool, req.query.limit || 50);
+        res.json({ success: true, requests });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.post('/api/admin/accounting/cash-flow-adjustments/request', async (req, res) => {
+    try {
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
+        const result = await cashFlowAdjustmentService.submitAdjustmentRequest(pool, req.body || {});
+        if (!result.success) {
+            return res.status(result.statusCode || 400).json(result);
+        }
+        if (result.notifyErrorsBot && client && client.info) {
+            try {
+                const orig = result.original || {};
+                const errorsGroup = '120363427163636523@g.us';
+                const alertText =
+                    `🧾 *SOLICITUD DE AJUSTE EN FINANZAS #${result.requestId}*\n` +
+                    `• *Acción:* ${String(req.body.action || '').toUpperCase()}\n` +
+                    `• *Asiento:* #${orig.id} (${orig.type} · ${orig.platform || 'OTROS'} · $${Math.round(Number(orig.amount || 0)).toLocaleString('es-CO')})\n` +
+                    (req.body.action === 'edit' ? `• *Nuevo monto:* $${Math.round(Number(req.body.newAmount || 0)).toLocaleString('es-CO')}\n` : '') +
+                    `• *Solicitado por:* ${req.body.requestedBy || req.body.agentName || 'admin'}\n` +
+                    `• *Razón:* ${req.body.reason}\n` +
+                    `• *Estado:* Pendiente de revisión (respaldo guardado, Finanzas NO fue modificado).\n` +
+                    `• *Nota:* ${result.autoDecisionNote}`;
+                await client.sendMessage(errorsGroup, alertText);
+            } catch (notifyErr) {
+                console.warn('[CashFlowAdjust] No se pudo notificar a Errors bot:', notifyErr.message);
+            }
+        }
+        res.json(result);
+    } catch (e) {
+        console.error('[CashFlowAdjust] Error:', e.message);
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.post('/api/admin/accounting/cash-flow-adjustments/review', async (req, res) => {
+    try {
+        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
+        const result = await cashFlowAdjustmentService.reviewAdjustmentRequest(pool, {
+            id: req.body.id,
+            decision: req.body.decision,
+            reviewedBy: req.body.reviewedBy || 'Esteban'
+        });
+        if (!result.success) {
+            return res.status(result.statusCode || 400).json(result);
+        }
+        res.json(result);
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
 // Endpoints para Reembolsos Contables + Reporte Automático al Grupo Reembolsos
 app.get('/api/admin/accounting/refunds', async (req, res) => {
     try {
