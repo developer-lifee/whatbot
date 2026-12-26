@@ -438,7 +438,7 @@ async function processAdminAssistantQuery({ query, activeTab = 'home', agentName
         } catch (actErr) {
             console.warn('[Admin Assistant Service] Error evaluando acción operativa:', actErr.message);
         }
-    } else if (agentEmail) {
+    } else if (!isAuthenticatedTeam && agentEmail) {
         return {
             success: true,
             sessionExpired: true,
