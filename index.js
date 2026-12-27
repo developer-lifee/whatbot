@@ -7,6 +7,7 @@ const multer = require('multer');
 const { buildTurnContext } = require('./pipeline/contextBuilder');
 const { orchestrateDecision } = require('./pipeline/intentOrchestrator');
 const { dispatchOpenOrSupportTurn } = require('./pipeline/actionDispatcher');
+const paymentDecisionService = require('./services/paymentDecisionService');
 
 // Sobrescribir consola para añadir timestamps y desacoplar los logs por origen
 const fs = require('fs');
@@ -5064,34 +5065,18 @@ app.post('/api/admin/chat-messages/send', async (req, res) => {
         const prefix = emoji ? `${emoji.trim()} ` : "";
         const finalMessage = prefix + message;
 
-        // Extraer total si el mensaje contiene una nueva cotización/combo explícita
-        const extractQuotedTotal = (text) => {
-            const raw = String(text || '');
-            const looksLikeQuote = /(llave\s*bre-?v|0087387259|descuento\s*(?:de\s*)?combo|total\s*a\s*(?:pagar|transferir))/i.test(raw);
-            if (!looksLikeQuote) return null;
-            const totalMatch = raw.match(/(?:\*\s*)?total(?:\s*(?:a\s*pagar|a\s*transferir|mensual))?\s*:?\s*(?:\*\s*)*\$?\s*([\d.]{4,9})/i);
-            if (!totalMatch) return null;
-            const parsed = Number(totalMatch[1].replace(/\./g, '').replace(/,/g, ''));
-            return Number.isFinite(parsed) && parsed >= 1000 ? parsed : null;
-        };
-
+        // Extraer total si el mensaje contiene una nueva cotización/combo explícita (regla centralizada)
         const applyCartUpdate = (baseState) => {
-            const quotedTotal = extractQuotedTotal(finalMessage);
-            const explicitTotal = Number(overrideCartTotal);
-            const hasExplicitTotal = Number.isFinite(explicitTotal) && explicitTotal > 0;
-            const shouldResetCart = Boolean(clearCart) || hasExplicitTotal || quotedTotal !== null;
-            if (!shouldResetCart) return baseState;
-            const resolvedTotal = hasExplicitTotal ? explicitTotal : (quotedTotal !== null ? quotedTotal : 0);
-            console.log(`[ChatSend] 🔄 Actualizando carrito para ${phone}: total=${resolvedTotal} (clearCart=${Boolean(clearCart)}, explicit=${hasExplicitTotal}, quoted=${quotedTotal})`);
-            return {
-                ...baseState,
-                items: [],
-                selected: [],
-                currentIndex: 0,
-                checkAmount: 0,
-                total: resolvedTotal,
-                cartResetAt: Date.now()
-            };
+            const safeBase = baseState && typeof baseState === 'object' ? baseState : {};
+            const updated = paymentDecisionService.applyCartUpdate(safeBase, {
+                finalMessage,
+                overrideCartTotal,
+                clearCart
+            });
+            if (updated !== safeBase && updated.cartResetAt !== safeBase.cartResetAt) {
+                console.log(`[ChatSend] 🔄 Actualizando carrito para ${phone}: total=${updated.total} (clearCart=${Boolean(clearCart)}, explicit=${overrideCartTotal !== undefined && overrideCartTotal !== null && Number(overrideCartTotal) > 0})`);
+            }
+            return updated;
         };
 
         let targetChatId = String(phone).trim();
@@ -5105,7 +5090,7 @@ app.post('/api/admin/chat-messages/send', async (req, res) => {
             ? '310'
             : (fromLine === '311' ? '311' : (currentState.sourceLine === '310' ? '310' : '311'));
 
-        const isBotManagedMessage = finalMessage.includes('🤖');
+        const isBotManagedMessage = !paymentDecisionService.shouldMuteBotOnAdminSend(finalMessage);
 
         if (effectiveLine === '310') {
             const targetPhoneOrJid = currentState.realPhone || targetChatId || phone;
@@ -9454,7 +9439,7 @@ REGLAS:
                                     .map(t => t.trim())
                                     .filter(Boolean);
                                 const histLower = (hist || '').toLowerCase();
-                                const isExplicitAdditionalNew = /\b(otra\s+cuenta|cuenta\s+nueva|cuenta\s+adicional|nueva\s+cuenta|para\s+otra\s+persona|volver\s+a\s+comprar|comprar\s+de\s+nuevo|me\s+la\s+cortaron|cuenta\s+cortada)\b/i.test(histLower) && !/\b(renovar|renovaci[oó]n)\b/i.test(histLower);
+                                const isExplicitAdditionalNew = paymentDecisionService.isExplicitNewPurchaseText(histLower);
                                 const activeAccounts = !isExplicitAdditionalNew ? await getAccountsByPhone(lookupPhone) : [];
                                 let matchedRenewalAccounts = [];
                                 if (Array.isArray(activeAccounts) && activeAccounts.length > 0) {
@@ -9529,8 +9514,12 @@ REGLAS:
                                         : check.inferredPlatform;
                                     const durationMult = (Number(curState.durationMonths) > 1) ? Number(curState.durationMonths) : 1;
                                     const currentReceiptText = `${combinedBody || ''} ${message.body || ''}`.toLowerCase();
-                                    const hasExplicitRenewalIntent = /\b(renovar|renovaci[oó]n|saldo|restante|faltante)\b/i.test(currentReceiptText) && !isExplicitAdditionalNew;
-                                    curState.isRenewal = Boolean(hasExplicitRenewalIntent && !isExplicitAdditionalNew && !curState.thirdPartyAccount);
+                                    const fallbackIntent = paymentDecisionService.classifyOcrFallbackIntent({
+                                        receiptText: currentReceiptText,
+                                        historyText: histLower,
+                                        hasThirdPartyAccount: Boolean(curState.thirdPartyAccount)
+                                    });
+                                    curState.isRenewal = fallbackIntent.isRenewal;
                                     if (!curState.isRenewal) {
                                         delete curState.isRenewal;
                                         curState.isRenewal = false;
@@ -11969,9 +11958,15 @@ REGLAS:
                     if (walletCreditAvailable > 0 && rawStateTotal > totalPaidSoFar) {
                         stateData.creditToConsume = Math.min(walletCreditAvailable, rawStateTotal - totalPaidSoFar);
                     }
-                    leftoverAmount = (expectedTotal > 0 && totalPaidSoFar > expectedTotal) ? (totalPaidSoFar - expectedTotal) : 0;
+                    const matchEval = paymentDecisionService.evaluatePaymentAmountMatch({
+                        currentAmount: currentCheckAmount,
+                        previousPaid: previousCheckPaid,
+                        expectedTotal,
+                        tolerance: 500
+                    });
+                    leftoverAmount = matchEval.leftoverAmount;
                     try {
-                        const isShortPayment = expectedTotal > 0 && totalPaidSoFar < expectedTotal;
+                        const isShortPayment = matchEval.isShortPayment;
 
                         if (isShortPayment) {
                             console.log(`[PAYMENT AUTO-VALIDATE] ❌ Monto del comprobante ($${check.amount}) + anterior ($${stateData.checkAmount || 0}) es menor al total esperado ($${expectedTotal}) para @${userId}. No se auto-validará.`);
@@ -11981,18 +11976,11 @@ REGLAS:
                                 state: 'awaiting_payment_confirmation',
                                 paymentMethod: check.bank || 'Transferencia',
                                 checkAmount: totalPaidSoFar,
-                                lastUnmatchedReceipt: {
-                                    amount: totalPaidSoFar,
+                                lastUnmatchedReceipt: paymentDecisionService.buildLastUnmatchedReceipt({
+                                    totalPaidSoFar,
                                     rawAmount: check.amount,
-                                    bank: check.bank || 'Transferencia',
-                                    destinationKey: check.destinationKey || null,
-                                    destinationName: check.destinationName || null,
-                                    reference: check.transactionReference || null,
-                                    receiptDateISO: check.receiptDate || null,
-                                    extractedDetails: check.extractedDetails || null,
-                                    payerName: check.payerName || null,
-                                    receivedAt: Date.now()
-                                }
+                                    check
+                                })
                             });
                             globalLastPaymentUserId = userId;
 
@@ -16693,32 +16681,28 @@ async function handleAwaitingPaymentConfirmation(message, userId, isMedia = fals
                             return;
                         }
 
-                        const amountMatches =
-                            Math.abs(currentAmount - expectedTotal) < 500 ||
-                            Math.abs(totalPaidSoFar - expectedTotal) < 500 ||
-                            currentAmount >= (expectedTotal - 500) ||
-                            totalPaidSoFar >= (expectedTotal - 500);
+                        const amountEval = paymentDecisionService.evaluatePaymentAmountMatch({
+                            currentAmount,
+                            previousPaid,
+                            expectedTotal,
+                            tolerance: 500
+                        });
+                        const amountMatches = amountEval.matches;
 
                         if (!amountMatches) {
-                            if (expectedTotal > 0 && totalPaidSoFar < expectedTotal && currentAmount < expectedTotal) {
+                            if (amountEval.isShortPayment) {
                                 console.log(`[AUTO-VALIDATE] ❌ Monto acumulado ${totalPaidSoFar} es menor a esperado ${expectedTotal}. Guardando pago corto.`);
                                 userStates.set(userId, {
                                     ...stateData,
                                     state: 'awaiting_payment_confirmation',
                                     paymentMethod: check.bank || 'Transferencia',
                                     checkAmount: totalPaidSoFar,
-                                    lastUnmatchedReceipt: {
-                                        amount: totalPaidSoFar,
+                                    lastUnmatchedReceipt: paymentDecisionService.buildLastUnmatchedReceipt({
+                                        totalPaidSoFar,
                                         rawAmount: currentAmount,
-                                        bank: check.bank || 'Transferencia',
-                                        destinationKey: check.destinationKey || null,
-                                        destinationName: check.destinationName || null,
-                                        reference: (receiptCheck && receiptCheck.ref) || check.transactionReference || null,
-                                        receiptDateISO: (receiptCheck && receiptCheck.receiptDateISO) || check.receiptDate || null,
-                                        extractedDetails: check.extractedDetails || null,
-                                        payerName: check.payerName || null,
-                                        receivedAt: Date.now()
-                                    }
+                                        check,
+                                        receiptCheck
+                                    })
                                 });
                                 const diff = expectedTotal - totalPaidSoFar;
                                 await safeReply(
@@ -16759,9 +16743,9 @@ async function handleAwaitingPaymentConfirmation(message, userId, isMedia = fals
                                 bank: check.bank || null,
                                 payerName
                             };
-                            const todayBogotaISO = new Date(Date.now() - 5 * 3600 * 1000).toISOString().slice(0, 10);
-                            const isSameDayReceipt = Boolean(gmailSearchOpts.receiptDateISO && gmailSearchOpts.receiptDateISO === todayBogotaISO);
-                            const gmailToleranceMinutes = isSameDayReceipt ? 240 : 180;
+                            const gmailToleranceMinutes = paymentDecisionService.resolveGmailToleranceMinutes({
+                                receiptDateISO: gmailSearchOpts.receiptDateISO
+                            });
                             gmailMatch = await findMatchingPayment(currentAmount, gmailToleranceMinutes, userId, gmailSearchOpts);
                             if ((!gmailMatch || !gmailMatch.id) && previousPaid > 0 && totalPaidSoFar !== currentAmount) {
                                 gmailMatch = await findMatchingPayment(totalPaidSoFar, gmailToleranceMinutes, userId, gmailSearchOpts);

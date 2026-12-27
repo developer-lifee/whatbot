@@ -5,6 +5,7 @@
   "main": "index.js",
   "scripts": {
     "start": "node index.js",
+    "test": "node tests/regression.test.js",
     "postinstall": "patch-package && node patch_wwebjs.js"
   },
   "author": "sheerit devs",

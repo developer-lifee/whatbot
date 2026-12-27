@@ -2,6 +2,11 @@ const { getAccountsByPhone, fetchCustomersData, getJsDateFromExcel, getTodayInBo
 const { normalizeStreamingName } = require('./availabilityService');
 const { generateCredentialsResponse } = require('./aiService');
 const { getPlatformKnowledge } = require('./apiService');
+const {
+    resolveCandidateUnitPrices,
+    canReuseRecentReceipt,
+    resolveGmailToleranceMinutes
+} = require('./services/paymentDecisionService');
 const crypto = require('crypto');
 const path = require('path');
 const fs = require('fs');
@@ -1415,9 +1420,7 @@ async function adjustDurationToMatchAmount(stateData, paidAmount, userId) {
 
                 const catalogPrice = getPlatformPriceFromExcel(acc, platforms);
                 const rawExcelPrice = parseFloat(acc["Ingreso Mensual2"] || acc["ingreso mensual"] || acc.precio || acc.Precio || 0);
-                const candidatePrices = catalogPrice > 0
-                    ? [catalogPrice]
-                    : ((!isNaN(rawExcelPrice) && rawExcelPrice >= 4000) ? [rawExcelPrice] : []);
+                const candidatePrices = resolveCandidateUnitPrices({ catalogPrice, rawExcelPrice });
 
                 const maxMonthsToCheck = userAccounts.length >= 2 ? 1 : 12;
                 for (let m = 1; m <= maxMonthsToCheck; m++) {
@@ -1812,6 +1815,62 @@ async function processCheckPrices(message, userId, userStates, inputToUse = "", 
 
         await safeSend(message, response, targetDestination);
         
+        const existingUserState = userStates ? (userStates.get(userId) || userStates.get(targetDestination) || null) : null;
+        const recentReceipt = existingUserState && existingUserState.lastUnmatchedReceipt ? existingUserState.lastUnmatchedReceipt : null;
+
+        if (canReuseRecentReceipt({ recentReceipt, targetTotal: total })) {
+            try {
+                const { findMatchingPayment } = require('./gmailService');
+                const { executePaymentValidation } = require('./adminService');
+                const gmOpts = {
+                    reference: recentReceipt.reference || null,
+                    receiptDateISO: recentReceipt.receiptDateISO || null,
+                    bank: recentReceipt.bank || null,
+                    payerName: recentReceipt.payerName || null
+                };
+                const gmailTolerance = resolveGmailToleranceMinutes({ receiptDateISO: recentReceipt.receiptDateISO });
+                const gmailMatch = await findMatchingPayment(Number(recentReceipt.amount), gmailTolerance, userId, gmOpts);
+                if (gmailMatch && gmailMatch.id && message && message.client) {
+                    console.log(`[BillingService] ♻️ Reusando comprobante reciente ($${recentReceipt.amount}, Gmail ID ${gmailMatch.id}) para ${userId} tras ajustar renovación a $${total}.`);
+                    await safeSend(
+                        message,
+                        `🤖 ¡Listo! Detecté que ya nos enviaste tu comprobante de *$${Number(recentReceipt.amount).toLocaleString('es-CO')}* hace un momento y coincide con tu renovación actualizada (*$${Number(total).toLocaleString('es-CO')}*). Validando y renovando de inmediato... ⚡`,
+                        targetDestination
+                    );
+                    const nextState = {
+                        ...(typeof existingUserState === 'object' ? existingUserState : {}),
+                        state: 'awaiting_payment_confirmation',
+                        total: total,
+                        items: itemsForRenewal,
+                        isRenewal: true,
+                        category: churnPlatforms.length > 0 ? 'Corte / Churn' : 'Aviso de Cobro / Renovación',
+                        durationMonths: durationMonths,
+                        churnPlatforms: churnPlatforms.length > 0 ? churnPlatforms : null,
+                        realPhone: phoneNumber,
+                        paymentMethod: `Gmail Match (${recentReceipt.bank || 'Bre-B'})`,
+                        gmailMatchId: gmailMatch.id,
+                        ocrBank: recentReceipt.bank || null,
+                        ocrDestinationKey: recentReceipt.destinationKey || null,
+                        ocrDestinationName: recentReceipt.destinationName || null,
+                        ocrReference: recentReceipt.reference || null,
+                        ocrReceiptDate: recentReceipt.receiptDateISO || null,
+                        ocrExtractedDetails: recentReceipt.extractedDetails || null,
+                        lastUnmatchedReceipt: null
+                    };
+                    if (userStates) {
+                        userStates.set(userId, nextState);
+                        if (targetDestination !== userId) {
+                            userStates.set(targetDestination, nextState);
+                        }
+                    }
+                    const valRes = await executePaymentValidation(userId, nextState, message.client, userStates, null, gmailMatch.id);
+                    if (valRes && valRes.success) return;
+                }
+            } catch (reuseErr) {
+                console.warn('[BillingService] Advertencia reusando comprobante reciente en renovación:', reuseErr.message);
+            }
+        }
+
         // Actualizar estado para esperar comprobante y registrar ticket de trabajo humano
         const stateObj = { 
             state: 'awaiting_payment_method', 
@@ -1821,7 +1880,8 @@ async function processCheckPrices(message, userId, userStates, inputToUse = "", 
             category: churnPlatforms.length > 0 ? 'Corte / Churn' : 'Aviso de Cobro / Renovación',
             durationMonths: durationMonths,
             churnPlatforms: churnPlatforms.length > 0 ? churnPlatforms : null,
-            realPhone: phoneNumber
+            realPhone: phoneNumber,
+            lastUnmatchedReceipt: recentReceipt
         };
         if (userStates) {
             userStates.set(userId, stateObj);

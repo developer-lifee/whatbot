@@ -317,6 +317,60 @@ function validateBackendSyntaxIfJs(fullPath, isFrontend) {
 }
 
 /**
+ * Ejecuta la suite rápida de pruebas de regresión del backend (npm test).
+ * Bloquea el commit/push/restart si un parche rompe cualquier fix histórico.
+ */
+function runBackendRegressionTests() {
+    const testEntry = path.join(REPO_DIR, 'tests', 'regression.test.js');
+    if (!fs.existsSync(testEntry)) {
+        return { ok: true, skipped: true };
+    }
+    try {
+        const output = execSync('npm test', {
+            cwd: REPO_DIR,
+            encoding: 'utf8',
+            timeout: 30000,
+            maxBuffer: 2 * 1024 * 1024
+        });
+        return { ok: true, output };
+    } catch (err) {
+        const combined = `${err.stdout || ''}\n${err.stderr || ''}\n${err.message || ''}`
+            .split('\n')
+            .map(l => l.trimEnd())
+            .filter(Boolean);
+        const failLines = combined.filter(l => l.includes('❌') || /FAIL|Error|Assertion/i.test(l));
+        const summaryLines = (failLines.length > 0 ? failLines : combined).slice(-12);
+        return {
+            ok: false,
+            errorSummary: summaryLines.join('\n').slice(0, 1200)
+        };
+    }
+}
+
+function restoreBackups(backupsList) {
+    if (!Array.isArray(backupsList)) return;
+    for (const b of backupsList) {
+        try {
+            if (b && b.backupPath && fs.existsSync(b.backupPath)) {
+                fs.copyFileSync(b.backupPath, b.fullPath);
+                fs.unlinkSync(b.backupPath);
+            }
+        } catch (_) {}
+    }
+}
+
+function cleanupBackups(backupsList) {
+    if (!Array.isArray(backupsList)) return;
+    for (const b of backupsList) {
+        try {
+            if (b && b.backupPath && fs.existsSync(b.backupPath)) {
+                fs.unlinkSync(b.backupPath);
+            }
+        } catch (_) {}
+    }
+}
+
+/**
  * Resuelve un archivo del ticket hacia su repositorio real (backend /root/whatbot o frontend /root/sheeritpage).
  */
 function resolveTargetFileEntry(rawEntry) {
@@ -427,6 +481,7 @@ async function applyCodeModifications(ticket) {
     }
 
     const backendFiles = [];
+    const backendBackups = [];
     const frontendFiles = [];
     const frontendBackups = [];
 
@@ -558,8 +613,8 @@ Indica en formato JSON el bloque (o bloques) de búsqueda y reemplazo EXACTO. Ca
                             frontendFiles.push(relFile);
                             frontendBackups.push({ fullPath, backupPath });
                         } else {
-                            if (fs.existsSync(backupPath)) fs.unlinkSync(backupPath);
                             backendFiles.push(relFile);
+                            backendBackups.push({ fullPath, backupPath });
                         }
                         console.log(`[Antigravity CLI] ✅ Edición directa realizada por agy CLI y validada con éxito en ${displayLabel}`);
                         continue;
@@ -615,8 +670,8 @@ Indica en formato JSON el bloque (o bloques) de búsqueda y reemplazo EXACTO. Ca
                                 frontendFiles.push(relFile);
                                 frontendBackups.push({ fullPath, backupPath });
                             } else {
-                                if (fs.existsSync(backupPath)) fs.unlinkSync(backupPath);
                                 backendFiles.push(relFile);
+                                backendBackups.push({ fullPath, backupPath });
                             }
                             console.log(`[Antigravity CLI] ✅ ${appliedCount} bloque(s) reemplazado(s) y validado(s) con éxito en ${displayLabel}`);
                             continue;
@@ -682,8 +737,8 @@ REGLAS CRÍTICAS:
                     frontendFiles.push(relFile);
                     frontendBackups.push({ fullPath, backupPath });
                 } else {
-                    if (fs.existsSync(backupPath)) fs.unlinkSync(backupPath);
                     backendFiles.push(relFile);
+                    backendBackups.push({ fullPath, backupPath });
                 }
                 console.log(`[Antigravity CLI] ✅ Archivo ${displayLabel} editado directamente por agy CLI y validado.`);
                 continue;
@@ -701,8 +756,8 @@ REGLAS CRÍTICAS:
                     frontendFiles.push(relFile);
                     frontendBackups.push({ fullPath, backupPath });
                 } else {
-                    if (fs.existsSync(backupPath)) fs.unlinkSync(backupPath);
                     backendFiles.push(relFile);
+                    backendBackups.push({ fullPath, backupPath });
                 }
                 console.log(`[Antigravity CLI] ✅ Archivo ${displayLabel} modificado y validado.`);
             } catch (syntaxErr) {
@@ -715,7 +770,7 @@ REGLAS CRÍTICAS:
         }
     }
 
-    return { backendFiles, frontendFiles, frontendBackups };
+    return { backendFiles, backendBackups, frontendFiles, frontendBackups };
 }
 
 /**
@@ -751,12 +806,15 @@ async function executeFixAndCommit(ticket) {
         commitMessage += `\n\nDetalle adicional:\n${ticket.commitMessage}`;
     }
 
+    let backendBackups = [];
+    let frontendBackups = [];
     try {
         // 1. Modificar internamente los archivos de código (backend y/o frontend)
         const modResult = await applyCodeModifications(ticket);
         const backendFiles = Array.isArray(modResult?.backendFiles) ? modResult.backendFiles : [];
+        backendBackups = Array.isArray(modResult?.backendBackups) ? modResult.backendBackups : [];
         const frontendFiles = Array.isArray(modResult?.frontendFiles) ? modResult.frontendFiles : [];
-        const frontendBackups = Array.isArray(modResult?.frontendBackups) ? modResult.frontendBackups : [];
+        frontendBackups = Array.isArray(modResult?.frontendBackups) ? modResult.frontendBackups : [];
 
         if (backendFiles.length === 0 && frontendFiles.length === 0) {
             if (Array.isArray(ticket._frontendOnlyFiles) && ticket._frontendOnlyFiles.length > 0) {
@@ -864,14 +922,35 @@ async function executeFixAndCommit(ticket) {
             }
         }
 
-        // 3. Si hay cambios en Backend (whatbot): commit + push en REPO_DIR
+        // 3. Si hay cambios en Backend (whatbot): correr npm test como gate obligatorio antes de commit + push
         if (backendFiles.length > 0) {
-            const beCommit = commitAndPushRepo(REPO_DIR, backendFiles, 'whatbot');
-            if (beCommit.hash) {
-                commitHashes.push(beCommit.hash);
-                if (beCommit.pushed) pushed = true;
-                changedFiles.push(...backendFiles);
+            const testResult = runBackendRegressionTests();
+            if (!testResult.ok) {
+                restoreBackups(backendBackups);
+                console.error('[Antigravity CLI] ❌ Pruebas de regresión (npm test) fallaron. Cambios en backend revertidos.');
+                if (commitHashes.length === 0) {
+                    return {
+                        success: false,
+                        error: `Las pruebas de regresión (npm test) fallaron y los cambios fueron revertidos automáticamente:\n${testResult.errorSummary}`,
+                        commitHash: null,
+                        pushed: false,
+                        model: GEMINI_MODEL
+                    };
+                }
+            } else {
+                cleanupBackups(backendBackups);
+                if (!testResult.skipped) {
+                    console.log('[Antigravity CLI] ✅ Pruebas de regresión (npm test) superadas.');
+                }
+                const beCommit = commitAndPushRepo(REPO_DIR, backendFiles, 'whatbot');
+                if (beCommit.hash) {
+                    commitHashes.push(beCommit.hash);
+                    if (beCommit.pushed) pushed = true;
+                    changedFiles.push(...backendFiles);
+                }
             }
+        } else {
+            cleanupBackups(backendBackups);
         }
 
         if (commitHashes.length === 0) {
@@ -896,6 +975,8 @@ async function executeFixAndCommit(ticket) {
         };
     } catch (err) {
         console.error('[Antigravity CLI] ❌ Error ejecutando commit/push:', err.message);
+        cleanupBackups(backendBackups);
+        cleanupBackups(frontendBackups);
         try {
             // Revertir cambios en Git si falló el commit o push para no dejar el working tree sucio
             execSync('git reset --hard HEAD && git clean -fd', { cwd: REPO_DIR });

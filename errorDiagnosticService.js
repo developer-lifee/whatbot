@@ -986,7 +986,7 @@ async function handleAdvisorErrorReport(message, client, userStates) {
                 }
 
                 const waitNotice = `⚙️ *[APLICANDO CAMBIOS EN CÓDIGO Y SUBIENDO AL REPOSITORIO...]* (Ticket: #${approvedTicket.id})\n` +
-                    `Por favor espera un momento mientras Antigravity CLI aplica las modificaciones, corre validación sintáctica y hace git push...`;
+                    `Por favor espera un momento mientras Antigravity CLI aplica las modificaciones, corre validación sintáctica + pruebas de regresión (npm test) y hace git push...`;
                 try { await message.reply(waitNotice); } catch (e) {
                     if (client && client.sendMessage) await client.sendMessage(groupChatId, waitNotice).catch(() => {});
                 }

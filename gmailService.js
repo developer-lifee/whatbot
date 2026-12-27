@@ -1,5 +1,6 @@
 const { google } = require('googleapis');
 const { getOAuth2Client } = require('./googleAuthService');
+const { resolveGmailToleranceMinutes } = require('./services/paymentDecisionService');
 const fs = require('fs');
 const path = require('path');
 
@@ -149,10 +150,13 @@ async function findMatchingPaymentInAccount(email, query, targetAmount, toleranc
 
         const messages = res.data.messages || [];
         const now = Date.now();
-        const todayBogotaISO = new Date(now - 5 * 3600 * 1000).toISOString().slice(0, 10);
         const expectedDateMetaISO = receiptMeta && receiptMeta.receiptDateISO ? String(receiptMeta.receiptDateISO).trim() : null;
-        const isSameDayReceipt = Boolean(expectedDateMetaISO && expectedDateMetaISO === todayBogotaISO);
-        const effectiveToleranceMinutes = isSameDayReceipt ? Math.max(toleranceMinutes, 240) : toleranceMinutes;
+        const effectiveToleranceMinutes = resolveGmailToleranceMinutes({
+            receiptDateISO: expectedDateMetaISO,
+            now,
+            defaultMinutes: toleranceMinutes,
+            sameDayMinutes: 240
+        });
 
         for (const msg of messages) {
             if (processedIds.includes(msg.id)) {

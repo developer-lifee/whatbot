@@ -1,5 +1,10 @@
 const { parsePurchaseIntent, parsePlanSelection } = require('./aiService');
 const { fetchRawData, getPricingRules } = require('./apiService');
+const {
+  resolveEffectivePlanDuration,
+  canReuseRecentReceipt,
+  resolveGmailToleranceMinutes
+} = require('./services/paymentDecisionService');
 
 const PLATFORMS_URL = 'https://sheerit.co/data/platforms.json';
 const fs = require('fs');
@@ -1116,22 +1121,7 @@ async function calculateAndShowPrice(message, userId, userStates) {
     const factor = durationRule.factor || 1.0;
     
     // Si el plan ya incluye una duración fija (ej. "Trimestral Personal"), no volver a multiplicar por meses
-    const planNameLower = String(plan.name || '').toLowerCase();
-    const isPreBundledTrimestral = /(trimestral|3\s*mes)/i.test(planNameLower);
-    const isPreBundledSemestral = /(semestral|6\s*mes)/i.test(planNameLower);
-    const isPreBundledAnual = /(anual|12\s*mes)/i.test(planNameLower);
-    let effectiveMonths = months;
-    let effectiveFactor = factor;
-    if (isPreBundledTrimestral && months <= 3) {
-      effectiveMonths = 1;
-      effectiveFactor = 1.0;
-    } else if (isPreBundledSemestral && months <= 6) {
-      effectiveMonths = 1;
-      effectiveFactor = 1.0;
-    } else if (isPreBundledAnual && months <= 12) {
-      effectiveMonths = 1;
-      effectiveFactor = 1.0;
-    }
+    const { effectiveMonths, effectiveFactor } = resolveEffectivePlanDuration(plan.name, months, factor);
 
     // Ponderar el precio unitario base descontando la parte proporcional del combo
     const itemMonthlyPrice = plan.price - discountPerItem;
@@ -1186,13 +1176,7 @@ async function calculateAndShowPrice(message, userId, userStates) {
 
   const existing = userStates.get(userId);
   const recentReceipt = existing && existing.lastUnmatchedReceipt ? existing.lastUnmatchedReceipt : null;
-  const RECEIPT_REUSE_WINDOW_MS = 60 * 60 * 1000; // 60 minutos
-  const canTryReuseReceipt = Boolean(
-    recentReceipt &&
-    Number(recentReceipt.amount) > 0 &&
-    (Date.now() - Number(recentReceipt.receivedAt || 0)) <= RECEIPT_REUSE_WINDOW_MS &&
-    (Math.abs(Number(recentReceipt.amount) - Number(totalPrice)) < 500 || Number(recentReceipt.amount) >= Number(totalPrice) - 500)
-  );
+  const canTryReuseReceipt = canReuseRecentReceipt({ recentReceipt, targetTotal: totalPrice });
 
   if (canTryReuseReceipt) {
     try {
@@ -1204,7 +1188,8 @@ async function calculateAndShowPrice(message, userId, userStates) {
         bank: recentReceipt.bank || null,
         payerName: recentReceipt.payerName || null
       };
-      const gmailMatch = await findMatchingPayment(Number(recentReceipt.amount), 60, userId, gmOpts);
+      const gmailTolerance = resolveGmailToleranceMinutes({ receiptDateISO: recentReceipt.receiptDateISO });
+      const gmailMatch = await findMatchingPayment(Number(recentReceipt.amount), gmailTolerance, userId, gmOpts);
       if (gmailMatch && gmailMatch.id && message && message.client) {
         console.log(`[SalesService] ♻️ Reusando comprobante reciente ($${recentReceipt.amount}, Gmail ID ${gmailMatch.id}) para ${userId} tras corregir pedido a $${totalPrice}.`);
         await message.reply(`🤖 ¡Listo! Detecté que ya nos enviaste tu comprobante de *$${Number(recentReceipt.amount).toLocaleString('es-CO')}* hace un momento y coincide con tu pedido actualizado (*$${totalPrice.toLocaleString('es-CO')}*). Validando y entregando tus accesos de inmediato... ⚡`);
