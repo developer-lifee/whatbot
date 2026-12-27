@@ -21,6 +21,8 @@ const {
   MAX_PENDING_AGE_MS,
   MAX_RECEIPT_TTL_MS
 } = require('../services/userStateStore');
+const paymentReceiptFlow = require('../services/paymentReceiptFlowService');
+const { registerAdminChatRoutes } = require('../routes/adminChatRoutes');
 
 const tests = [];
 function test(name, fn) {
@@ -677,6 +679,243 @@ test('index.js delega persistencia y findUserStateKeys en services/userStateStor
   const src = fs.readFileSync(path.join(ROOT_DIR, 'index.js'), 'utf8');
   assert.ok(src.includes('./services/userStateStore'), 'index.js debe importar ./services/userStateStore');
   assert.match(src, /function findUserStateKeys\(phone\)\s*\{\s*return userStates\.findKeysForPhone\(phone\);/);
+});
+
+// --- 13. paymentReceiptFlowService: unificación de los 2 bloques de validación ---
+test('classifyReceiptDestination: identifica auto, manual, inválida, QR y DaviPlata sin llave', () => {
+  const autoKey = paymentReceiptFlow.classifyReceiptDestination({
+    destinationKey: '0087387259',
+    bank: 'Nequi',
+    amount: 18000
+  });
+  assert.equal(autoKey.isAutoKey, true);
+  assert.equal(autoKey.isAutoValidate, true);
+  assert.equal(autoKey.isFastAutoPayment, true);
+  assert.equal(autoKey.isInvalidKey, false);
+
+  const manualKey = paymentReceiptFlow.classifyReceiptDestination({
+    destinationKey: '311 858 7974',
+    bank: 'Nequi',
+    amount: 18000
+  });
+  assert.equal(manualKey.isManualKey, true);
+  assert.equal(manualKey.isAutoValidate, false);
+  assert.equal(manualKey.isInvalidKey, false);
+
+  const foreignKey = paymentReceiptFlow.classifyReceiptDestination({
+    destinationKey: '999888777',
+    amount: 18000
+  });
+  assert.equal(foreignKey.isInvalidKey, true);
+  assert.equal(foreignKey.isAutoValidate, false);
+
+  const qr = paymentReceiptFlow.classifyReceiptDestination({
+    destinationKey: null,
+    destinationName: 'Comercio SHEERIT SAS',
+    amount: 14000
+  });
+  assert.equal(qr.isQrMatch, true);
+  assert.equal(qr.isAutoValidate, true);
+  assert.equal(qr.isFastAutoPayment, true);
+
+  const keyless = paymentReceiptFlow.classifyReceiptDestination({
+    destinationKey: null,
+    destinationName: null,
+    amount: 14000
+  });
+  assert.equal(keyless.isKeylessGmailCandidate, true);
+  assert.equal(keyless.isAutoValidate, true);
+});
+
+test('classifyNonReceiptImage: clasifica ocrError, código, pre-transferencia y genérico', () => {
+  assert.equal(paymentReceiptFlow.classifyNonReceiptImage({ ocrError: true }).shouldEscalateManual, true);
+  assert.equal(paymentReceiptFlow.classifyNonReceiptImage({ isCodeScreen: true }).rejectCategory, 'code_screen');
+  assert.equal(
+    paymentReceiptFlow.classifyNonReceiptImage({ extractedDetails: 'Pantalla previa con botón transferir plata' }).rejectCategory,
+    'pre_transfer'
+  );
+  assert.equal(paymentReceiptFlow.classifyNonReceiptImage({ extractedDetails: 'Foto de mascota' }).rejectCategory, 'generic_non_receipt');
+});
+
+test('buildGmailSearchMeta: extrae remitente y prioriza referencia validada', () => {
+  const meta = paymentReceiptFlow.buildGmailSearchMeta({
+    check: {
+      bank: 'Bancolombia',
+      transactionReference: 'REF-OCR',
+      receiptDate: '2026-12-25',
+      extractedDetails: 'Pago exitoso, remitente Juan Perez, valor 18000'
+    },
+    receiptCheck: { ref: 'REF-CLEAN', receiptDateISO: '2026-12-26' }
+  });
+  assert.equal(meta.payerName, 'Juan Perez');
+  assert.equal(meta.reference, 'REF-CLEAN');
+  assert.equal(meta.receiptDateISO, '2026-12-26');
+  assert.equal(meta.bank, 'Bancolombia');
+});
+
+test('findGmailMatchWithRetry: usa 240m mismo día, reintenta Bre-V/QR, no reintenta manual y usa acumulado', async () => {
+  const fixedNow = new Date('2026-12-26T20:00:00Z').getTime();
+
+  // Bre-V mismo día: falla intento 1, acierta intento 2 tras reintento
+  let calls = 0;
+  let slept = 0;
+  const seenTolerances = [];
+  const resRetry = await paymentReceiptFlow.findGmailMatchWithRetry({
+    findMatchingPayment: async (amt, tol) => {
+      calls++;
+      seenTolerances.push(tol);
+      if (calls === 1) return null;
+      return { id: 'gm-2', amount: amt };
+    },
+    currentAmount: 14000,
+    userId: '573246329951@c.us',
+    check: { destinationKey: '0087387259', bank: 'Nu' },
+    gmailSearchOpts: { receiptDateISO: '2026-12-26' },
+    retryDelayMs: 8000,
+    sleepFn: async (ms) => { slept += ms; },
+    now: fixedNow
+  });
+  assert.equal(resRetry.toleranceMinutes, 240);
+  assert.equal(seenTolerances[0], 240);
+  assert.equal(resRetry.retried, true);
+  assert.equal(slept, 8000);
+  assert.equal(resRetry.match.id, 'gm-2');
+
+  // Banco manual sin Bre-V/QR: NO debe dormir ni reintentar
+  let manualSlept = 0;
+  const resManual = await paymentReceiptFlow.findGmailMatchWithRetry({
+    findMatchingPayment: async () => null,
+    currentAmount: 14000,
+    userId: '573001112233@c.us',
+    check: { destinationKey: '3118587974', bank: 'Otro' },
+    gmailSearchOpts: { receiptDateISO: '2026-12-25' },
+    retryDelayMs: 8000,
+    sleepFn: async (ms) => { manualSlept += ms; },
+    now: fixedNow
+  });
+  assert.equal(resManual.toleranceMinutes, 180);
+  assert.equal(resManual.retried, false);
+  assert.equal(manualSlept, 0);
+
+  // Fallback a totalPaidSoFar cuando hay abono previo
+  const resAcc = await paymentReceiptFlow.findGmailMatchWithRetry({
+    findMatchingPayment: async (amt) => (amt === 18000 ? { id: 'gm-acc', amount: amt } : null),
+    currentAmount: 8000,
+    previousPaid: 10000,
+    totalPaidSoFar: 18000,
+    userId: '573001112233@c.us',
+    check: { destinationKey: '0087387259', bank: 'Nequi' },
+    gmailSearchOpts: { receiptDateISO: '2026-12-26' },
+    retryDelayMs: 0,
+    now: fixedNow
+  });
+  assert.equal(resAcc.match.id, 'gm-acc');
+});
+
+test('buildShortPaymentState y hasStandardNetflixItem funcionan correctamente', () => {
+  const now = 1798300000000;
+  const st = paymentReceiptFlow.buildShortPaymentState({
+    stateData: { nombre: 'Cliente' },
+    totalPaidSoFar: 10000,
+    rawAmount: 10000,
+    check: { bank: 'Nequi', transactionReference: 'R1' },
+    now
+  });
+  assert.equal(st.state, 'awaiting_payment_confirmation');
+  assert.equal(st.checkAmount, 10000);
+  assert.equal(st.lastUnmatchedReceipt.amount, 10000);
+  assert.equal(st.lastUnmatchedReceipt.reference, 'R1');
+
+  assert.equal(paymentReceiptFlow.hasStandardNetflixItem([{ Streaming: 'Netflix Estándar' }]), true);
+  assert.equal(paymentReceiptFlow.hasStandardNetflixItem([{ Streaming: 'Netflix Extra' }]), false);
+  assert.equal(paymentReceiptFlow.hasStandardNetflixItem([{ name: 'Disney+' }]), false);
+});
+
+// --- 14. routes/adminChatRoutes.js: registro de las 10 rutas y ejecución básica ---
+test('registerAdminChatRoutes registra las 10 rutas /api/admin/chat-* y valida auth/caché en avatar', async () => {
+  const routes = [];
+  const mockApp = {
+    get: (routePath, ...handlers) => routes.push({ method: 'GET', path: routePath, handler: handlers[handlers.length - 1] }),
+    post: (routePath, ...handlers) => routes.push({ method: 'POST', path: routePath, handler: handlers[handlers.length - 1] })
+  };
+  let picCalls = 0;
+  const mockClient = {
+    info: { wid: { _serialized: '573118587974@c.us' } },
+    getProfilePicUrl: async () => {
+      picCalls++;
+      return 'https://pps.whatsapp.net/avatar-test.jpg';
+    }
+  };
+
+  registerAdminChatRoutes(mockApp, {
+    getClient: () => mockClient,
+    userStates: createUserStateStore({ autoSave: false }),
+    saveUserStates: () => {},
+    resolveJidForPhone: async (p) => `${String(p).replace(/\D/g, '')}@c.us`,
+    resolveClaimedTimestamp: () => Date.now()
+  });
+
+  const expected = [
+    'GET /api/admin/chat-messages',
+    'GET /api/admin/chat-avatar',
+    'POST /api/admin/chat-messages/sync',
+    'POST /api/admin/chat-messages/send',
+    'POST /api/admin/chat-messages/send-media',
+    'POST /api/admin/chat-messages/send-audio',
+    'POST /api/admin/chat-messages/delete',
+    'POST /api/admin/chat-messages/react',
+    'POST /api/admin/chat-messages/edit',
+    'POST /api/admin/chat-messages/improve'
+  ];
+  const registered = routes.map(r => `${r.method} ${r.path}`);
+  for (const exp of expected) {
+    assert.ok(registered.includes(exp), `Falta ruta registrada: ${exp}`);
+  }
+
+  // Verificar que /api/admin/chat-avatar exige autenticación
+  const avatarRoute = routes.find(r => r.path === '/api/admin/chat-avatar');
+  let statusCode = 200;
+  let jsonBody = null;
+  const makeRes = () => ({
+    status(code) { statusCode = code; return this; },
+    json(body) { jsonBody = body; return this; }
+  });
+
+  await avatarRoute.handler({ query: { phone: '573001234567' }, headers: {}, body: {} }, makeRes());
+  assert.equal(statusCode, 401);
+  assert.equal(jsonBody.success, false);
+
+  // Con header de admin configurado temporalmente, debe obtener y cachear URL
+  const { createAdminToken } = require('../middleware/requireAdminAuth');
+  const prevSecret = process.env.ADMIN_JWT_SECRET;
+  let token = null;
+  try {
+    token = typeof createAdminToken === 'function' ? createAdminToken({ email: 'test@sheerit.co', role: 'admin' }) : null;
+  } catch (_) {}
+  if (token) {
+    statusCode = 200;
+    await avatarRoute.handler({ query: { phone: '573001234567' }, headers: { authorization: `Bearer ${token}` }, body: {} }, makeRes());
+    assert.equal(statusCode, 200);
+    assert.equal(jsonBody.url, 'https://pps.whatsapp.net/avatar-test.jpg');
+    assert.equal(picCalls, 1);
+
+    await avatarRoute.handler({ query: { phone: '573001234567' }, headers: { authorization: `Bearer ${token}` }, body: {} }, makeRes());
+    assert.equal(jsonBody.cached, true);
+    assert.equal(picCalls, 1);
+  }
+  if (prevSecret !== undefined) process.env.ADMIN_JWT_SECRET = prevSecret;
+});
+
+test('guardias estáticos: index.js delega en paymentReceiptFlowService y adminChatRoutes', () => {
+  const indexSrc = fs.readFileSync(path.join(ROOT_DIR, 'index.js'), 'utf8');
+  assert.ok(indexSrc.includes('./services/paymentReceiptFlowService'), 'index.js debe importar paymentReceiptFlowService');
+  assert.ok(indexSrc.includes('./routes/adminChatRoutes'), 'index.js debe importar adminChatRoutes');
+  assert.equal(indexSrc.includes("app.get('/api/admin/chat-messages'"), false);
+  assert.equal(indexSrc.includes("app.post('/api/admin/chat-messages/send'"), false);
+
+  const routesSrc = fs.readFileSync(path.join(ROOT_DIR, 'routes', 'adminChatRoutes.js'), 'utf8');
+  assert.ok(routesSrc.includes('paymentDecisionService'), 'adminChatRoutes.js debe usar paymentDecisionService');
+  assert.ok(routesSrc.includes("path.resolve(__dirname, '..')"), 'adminChatRoutes.js debe resolver uploads/media desde ROOT_DIR');
 });
 
 async function main() {

@@ -8,6 +8,7 @@ const { buildTurnContext } = require('./pipeline/contextBuilder');
 const { orchestrateDecision } = require('./pipeline/intentOrchestrator');
 const { dispatchOpenOrSupportTurn } = require('./pipeline/actionDispatcher');
 const paymentDecisionService = require('./services/paymentDecisionService');
+const paymentReceiptFlowService = require('./services/paymentReceiptFlowService');
 
 // Sobrescribir consola para añadir timestamps y desacoplar los logs por origen
 const fs = require('fs');
@@ -2231,6 +2232,7 @@ const { registerAdminAgentsAndPayrollRoutes, runRpaRecipe } = require('./routes/
 const { registerClientPortalRoutes, DEMO_ACCOUNTS_LIST, isDemoClientPhone, ADMIN_DEMO_RECIPIENT_PHONE } = require('./routes/clientPortalRoutes');
 const { registerSaasBotRoutes } = require('./routes/saasBotRoutes');
 const { registerClaudeWorkspaceRoutes } = require('./routes/claudeWorkspaceRoutes');
+const { registerAdminChatRoutes, ensureMessageReactionsTable: ensureReactionsTable } = require('./routes/adminChatRoutes');
 
 const routeContext = {
     getClient: () => (typeof client !== 'undefined' ? client : null),
@@ -4545,689 +4547,12 @@ async function resolveJidForPhone(phone) {
     return userId; // Fallback final
 }
 
-app.get('/api/admin/chat-messages', async (req, res) => {
-    try {
-        const { phone } = req.query;
-        if (!phone) return res.status(400).json({ error: 'Falta el número de teléfono' });
-
-        const rawPhone = phone.trim();
-        const targetChatId = await resolveJidForPhone(rawPhone);
-        const cleanDigits = rawPhone.replace(/\D/g, '');
-        const clean10 = cleanDigits.slice(-10);
-
-        // 1. Obtener el historial de la base de datos buscando por todos los posibles identificadores del chat
-        let [rows] = await pool.query(
-            `SELECT * FROM messages 
-             WHERE (chat_id = ? 
-                OR chat_id = ? 
-                OR chat_id = ? 
-                OR chat_id = ?
-                OR (LENGTH(?) >= 10 AND (chat_id LIKE ? OR sender_id LIKE ?)))
-                AND ((body IS NOT NULL AND TRIM(body) <> '') OR media_path IS NOT NULL)
-             ORDER BY created_at DESC LIMIT 60`,
-            [
-                rawPhone,
-                targetChatId,
-                `${cleanDigits}@lid`,
-                `${cleanDigits}@c.us`,
-                clean10,
-                `%${clean10}%`,
-                `%${clean10}%`
-            ]
-        );
-
-        // 2. REGLA MULTIVERSAL: Auto-sincronización en vivo con WhatsApp Puppeteer si la BD no tiene mensajes
-        if ((!rows || rows.length === 0) && client && client.info) {
-            try {
-                console.log(`[Auto-Sync Universal] 🔄 Sincronizando historial en vivo para @${phone} (JID: ${targetChatId})...`);
-                let liveChat = null;
-                const candidates = [targetChatId, rawPhone, `${cleanDigits}@lid`, `57${clean10}@c.us`, `${clean10}@c.us`].filter(Boolean);
-                for (const cId of candidates) {
-                    try {
-                        liveChat = await client.getChatById(cId);
-                        if (liveChat) break;
-                    } catch (e) {}
-                }
-
-                if (liveChat) {
-                    await liveChat.syncHistory().catch(() => { });
-                    const liveMsgs = await liveChat.fetchMessages({ limit: 60 }).catch(() => []);
-
-                    for (const m of liveMsgs) {
-                        try {
-                            await saveMessage(m);
-                        } catch (sErr) { }
-                    }
-
-                    // Vincular customer_phone en tabla chats si es un chat LID
-                    if (clean10 && liveChat.id && liveChat.id._serialized) {
-                        try {
-                            await pool.query(
-                                `INSERT INTO chats (chat_id, customer_phone, last_message_time) 
-                                  VALUES (?, ?, NOW()) 
-                                  ON DUPLICATE KEY UPDATE customer_phone = VALUES(customer_phone)`,
-                                [liveChat.id._serialized, clean10.length === 10 ? '57' + clean10 : clean10]
-                            );
-                        } catch (e) { }
-                    }
-
-                    // Re-consultar la base de datos recién actualizada
-                    [rows] = await pool.query(
-                        `SELECT * FROM messages 
-                         WHERE (chat_id = ? 
-                            OR chat_id = ? 
-                            OR chat_id = ? 
-                            OR (LENGTH(?) >= 10 AND chat_id LIKE ?))
-                            AND ((body IS NOT NULL AND TRIM(body) <> '') OR media_path IS NOT NULL)
-                         ORDER BY created_at DESC LIMIT 60`,
-                        [rawPhone, targetChatId, liveChat.id._serialized, clean10, `%${clean10}%`]
-                    );
-                }
-            } catch (syncErr) {
-                console.error("[Auto-Sync Universal] Error durante sincronización en vivo:", syncErr.message);
-            }
-        }
-
-        const formatted = (rows || []).filter(m => (m.body && m.body.trim() !== '') || !!m.media_path).map(m => ({
-            id: m.message_id || `msg_${m.id}`,
-            body: m.body || (m.media_path ? '📷 Foto / Archivo' : ''),
-            fromMe: m.is_from_me === 1 || m.direction === 'outbound',
-            timestamp: new Date(m.created_at).getTime(),
-            type: m.message_type || (m.media_path ? 'media' : 'text'),
-            hasMedia: !!m.media_path,
-            mediaPath: m.media_path,
-            mediaMime: m.media_mime,
-            reactions: []
-        })).reverse();
-
-        // Adjuntar reacciones de WhatsApp si existen
-        const msgIds = formatted.map(m => m.id).filter(id => id && !String(id).startsWith('msg_'));
-        if (msgIds.length > 0) {
-            try {
-                await ensureMessageReactionsTable();
-                const [reactRows] = await pool.query(
-                    `SELECT message_id, emoji, is_from_me FROM message_reactions WHERE message_id IN (?)`,
-                    [msgIds]
-                );
-                if (reactRows && reactRows.length > 0) {
-                    const reactMap = new Map();
-                    for (const rr of reactRows) {
-                        if (!rr.emoji) continue;
-                        if (!reactMap.has(rr.message_id)) reactMap.set(rr.message_id, new Map());
-                        const emMap = reactMap.get(rr.message_id);
-                        const prev = emMap.get(rr.emoji) || { emoji: rr.emoji, count: 0, fromMe: false };
-                        prev.count += 1;
-                        if (rr.is_from_me === 1) prev.fromMe = true;
-                        emMap.set(rr.emoji, prev);
-                    }
-                    for (const fm of formatted) {
-                        const emMap = reactMap.get(fm.id);
-                        if (emMap) fm.reactions = Array.from(emMap.values());
-                    }
-                }
-            } catch (reactErr) {
-                console.warn('[Reactions] Error cargando reacciones:', reactErr.message);
-            }
-        }
-
-        return res.json(formatted);
-    } catch (err) {
-        console.error("Error fetching chat messages from DB:", err.message);
-        return res.status(500).json({ error: 'Error interno al obtener los mensajes del chat' });
-    }
-});
-
-const _waAvatarCache = new Map();
-const WA_AVATAR_TTL_FOUND_MS = 6 * 60 * 60 * 1000;
-const WA_AVATAR_TTL_MISS_MS = 30 * 60 * 1000;
-
-app.get('/api/admin/chat-avatar', async (req, res) => {
-    try {
-        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
-        const phone = String(req.query.phone || '').trim();
-        if (!phone) return res.status(400).json({ success: false, url: null });
-
-        const cached = _waAvatarCache.get(phone);
-        if (cached && cached.expiresAt > Date.now()) {
-            return res.json({ success: true, url: cached.url, cached: true });
-        }
-
-        if (!client || !client.info) {
-            return res.json({ success: true, url: null, ready: false });
-        }
-
-        let targetChatId = phone;
-        if (!phone.includes('@')) {
-            try {
-                targetChatId = await resolveJidForPhone(phone);
-            } catch (_) {
-                const digits = phone.replace(/\D/g, '');
-                targetChatId = digits ? `${digits}@c.us` : phone;
-            }
-        }
-
-        let url = null;
-        try {
-            url = (await client.getProfilePicUrl(targetChatId)) || null;
-        } catch (_) {
-            url = null;
-        }
-
-        _waAvatarCache.set(phone, {
-            url,
-            expiresAt: Date.now() + (url ? WA_AVATAR_TTL_FOUND_MS : WA_AVATAR_TTL_MISS_MS)
-        });
-        return res.json({ success: true, url });
-    } catch (err) {
-        return res.json({ success: true, url: null });
-    }
-});
-
-app.post('/api/admin/chat-messages/sync', async (req, res) => {
-    try {
-        const { phone } = req.body;
-        if (!phone) return res.status(400).json({ error: 'Falta el número de teléfono' });
-
-        if (!client || !client.info) {
-            return res.status(503).json({ error: 'WhatsApp client is not ready' });
-        }
-
-        const targetChatId = await resolveJidForPhone(phone);
-
-        const chat = await client.getChatById(targetChatId);
-        await chat.syncHistory().catch(() => { });
-        const messages = await chat.fetchMessages({ limit: 50 });
-
-        // Guardar/actualizar en base de datos de manera secuencial para no saturar
-        for (const msg of messages) {
-            try {
-                await saveMessage(msg);
-            } catch (err) {
-                console.error("Error guardando mensaje en sincronización:", err.message);
-            }
-        }
-
-        // Recuperar historial actualizado desde la base de datos usando el ID resuelto
-        const [rows] = await pool.query(
-            `SELECT * FROM messages WHERE chat_id = ? AND ((body IS NOT NULL AND TRIM(body) <> '') OR media_path IS NOT NULL) ORDER BY created_at DESC LIMIT 40`,
-            [targetChatId]
-        );
-
-        const formatted = rows.filter(m => (m.body && m.body.trim() !== '') || !!m.media_path).map(m => ({
-            id: m.message_id,
-            body: m.body || "",
-            fromMe: m.direction ? (m.direction === 'outbound') : (m.is_from_me === 1 || m.isFromMe === 1),
-            timestamp: new Date(m.created_at).getTime(),
-            type: m.message_type || 'text',
-            hasMedia: !!m.media_path,
-            mediaPath: m.media_path,
-            mediaMime: m.media_mime
-        }));
-
-        formatted.reverse();
-        res.json({ success: true, messages: formatted });
-    } catch (e) {
-        res.status(500).json({ success: false, error: e.message });
-    }
-});
-
-app.post('/api/admin/chat-messages/send', async (req, res) => {
-    try {
-        const { phone, message, emoji, agentName, password, fromLine, overrideCartTotal, clearCart } = req.body;
-        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
-        if (!phone || !message) return res.status(400).json({ success: false, message: 'Faltan campos obligatorios' });
-
-        // Concatenar el emoji del asesor si está presente
-        const prefix = emoji ? `${emoji.trim()} ` : "";
-        const finalMessage = prefix + message;
-
-        // Extraer total si el mensaje contiene una nueva cotización/combo explícita (regla centralizada)
-        const applyCartUpdate = (baseState) => {
-            const safeBase = baseState && typeof baseState === 'object' ? baseState : {};
-            const updated = paymentDecisionService.applyCartUpdate(safeBase, {
-                finalMessage,
-                overrideCartTotal,
-                clearCart
-            });
-            if (updated !== safeBase && updated.cartResetAt !== safeBase.cartResetAt) {
-                console.log(`[ChatSend] 🔄 Actualizando carrito para ${phone}: total=${updated.total} (clearCart=${Boolean(clearCart)}, explicit=${overrideCartTotal !== undefined && overrideCartTotal !== null && Number(overrideCartTotal) > 0})`);
-            }
-            return updated;
-        };
-
-        let targetChatId = String(phone).trim();
-        if (client && client.info) {
-            try {
-                targetChatId = await resolveJidForPhone(phone);
-            } catch (_) {}
-        }
-        const currentState = userStates.get(targetChatId) || userStates.get(phone) || {};
-        const effectiveLine = fromLine === '310'
-            ? '310'
-            : (fromLine === '311' ? '311' : (currentState.sourceLine === '310' ? '310' : '311'));
-
-        const isBotManagedMessage = !paymentDecisionService.shouldMuteBotOnAdminSend(finalMessage);
-
-        if (effectiveLine === '310') {
-            const targetPhoneOrJid = currentState.realPhone || targetChatId || phone;
-            const bRes = await fetch('http://127.0.0.1:3005/send', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ phone: targetPhoneOrJid, message: finalMessage }),
-                signal: AbortSignal.timeout(12000)
-            });
-            const bData = await bRes.json().catch(() => null);
-            if (!bRes.ok || !bData?.success) {
-                return res.status(bRes.status || 503).json({
-                    success: false,
-                    message: bData?.message || 'Error enviando mensaje por Línea 310 (Baileys).'
-                });
-            }
-
-            if (isBotManagedMessage) {
-                // Mensaje marcado con 🤖: mantener gestión automática del bot sin pasar a waiting_human/advisor
-                userStates.set(targetChatId, applyCartUpdate({
-                    ...currentState,
-                    sourceLine: '310',
-                    lastMessage: finalMessage,
-                    lastMessageTime: Date.now()
-                }));
-            } else {
-                userStates.set(targetChatId, applyCartUpdate({
-                    ...currentState,
-                    state: 'waiting_human',
-                    waitingCount: 0,
-                    claimedAt: resolveClaimedTimestamp(currentState),
-                    lastHumanInteraction: Date.now(),
-                    waiting_human_mode: 'advisor',
-                    sourceLine: '310',
-                    agent: agentName || currentState.agent || null,
-                    lastMessage: finalMessage,
-                    lastMessageTime: Date.now()
-                }));
-                if (global.supportQueue) {
-                    const qIdx = global.supportQueue.indexOf(targetChatId);
-                    if (qIdx !== -1) global.supportQueue.splice(qIdx, 1);
-                }
-            }
-            if (typeof saveUserStates === 'function') saveUserStates();
-            return res.json({
-                success: true,
-                message: 'Mensaje enviado por Línea 310 (Baileys)',
-                sentFromLine: '310',
-                sentFromPhone: bData.sentFromPhone || '573107946794'
-            });
-        }
-
-        if (!client || !client.info) {
-            return res.status(503).json({ success: false, message: 'WhatsApp client (311) is not ready' });
-        }
-
-        await client.sendMessage(targetChatId, finalMessage);
-
-        if (isBotManagedMessage) {
-            // Mensaje marcado con 🤖: no silenciar el bot ni forzar estado waiting_human/advisor
-            userStates.set(targetChatId, applyCartUpdate({
-                ...currentState,
-                sourceLine: '311',
-                lastMessage: finalMessage,
-                lastMessageTime: Date.now()
-            }));
-        } else {
-            // Silenciar el bot para este usuario (modo advisor) ya que hay interacción manual
-            userStates.set(targetChatId, applyCartUpdate({
-                ...currentState,
-                state: 'waiting_human',
-                waitingCount: 0,
-                claimedAt: resolveClaimedTimestamp(currentState),
-                lastHumanInteraction: Date.now(),
-                waiting_human_mode: 'advisor',
-                sourceLine: '311',
-                agent: agentName || currentState.agent || null,
-                lastMessage: finalMessage,
-                lastMessageTime: Date.now()
-            }));
-
-            // Remover de la cola de soporte activo si está en ella
-            if (global.supportQueue) {
-                const qIdx = global.supportQueue.indexOf(targetChatId);
-                if (qIdx !== -1) global.supportQueue.splice(qIdx, 1);
-            }
-        }
-
-        res.json({
-            success: true,
-            message: 'Mensaje enviado correctamente',
-            sentFromLine: '311',
-            sentFromPhone: '573118587974'
-        });
-    } catch (e) {
-        res.status(500).json({ success: false, message: e.message });
-    }
-});
-
-app.post('/api/admin/chat-messages/send-media', express.json({ limit: '10mb' }), async (req, res) => {
-    try {
-        const { phone, mediaPath, caption } = req.body || {};
-        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
-        if (!phone || !mediaPath) return res.status(400).json({ success: false, message: 'Faltan phone o mediaPath' });
-        if (!client || !client.info) return res.status(503).json({ success: false, message: 'WhatsApp client (311) is not ready' });
-
-        const uploadsRoot = path.resolve(__dirname, 'uploads', 'media');
-        const absPath = path.resolve(__dirname, String(mediaPath));
-        if (!absPath.startsWith(uploadsRoot + path.sep) || !fs.existsSync(absPath)) {
-            return res.status(400).json({ success: false, message: 'Archivo media inválido o no encontrado' });
-        }
-
-        const targetChatId = await resolveJidForPhone(phone);
-        const { MessageMedia } = require('whatsapp-web.js');
-        const media = MessageMedia.fromFilePath(absPath);
-        await client.sendMessage(targetChatId, media, caption ? { caption: String(caption) } : undefined);
-
-        return res.json({
-            success: true,
-            message: 'Media enviado correctamente',
-            sentTo: targetChatId,
-            sentFromLine: '311'
-        });
-    } catch (e) {
-        console.error('[send-media] Error:', e.message);
-        return res.status(500).json({ success: false, message: e.message });
-    }
-});
-
-app.post('/api/admin/chat-messages/send-audio', express.json({ limit: '10mb' }), async (req, res) => {
-    try {
-        const { phone, audio, mimetype, agentName, password, fromLine } = req.body;
-        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
-        if (!phone || !audio || !mimetype) return res.status(400).json({ success: false, message: 'Faltan campos obligatorios' });
-
-        const userId = phone.includes('@') ? phone : phone + '@c.us';
-        const currentAudioState = userStates.get(userId) || userStates.get(phone) || {};
-        const use310Audio = fromLine === '310' || currentAudioState.sourceLine === '310' || (!client || !client.info);
-        if (use310Audio) {
-            const bRes = await fetch('http://127.0.0.1:3005/send-audio', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    phone: currentAudioState.realPhone || userId || phone,
-                    audio,
-                    mimetype,
-                    agentName
-                }),
-                signal: AbortSignal.timeout(15000)
-            });
-            const bData = await bRes.json().catch(() => null);
-            if (!bRes.ok || !bData?.success) {
-                return res.status(bRes.status || 503).json({
-                    success: false,
-                    message: bData?.message || 'Error enviando nota de voz por Línea 310 (Baileys).'
-                });
-            }
-            userStates.set(userId, {
-                ...currentAudioState,
-                state: 'waiting_human',
-                waitingCount: 0,
-                claimedAt: resolveClaimedTimestamp(currentAudioState),
-                lastHumanInteraction: Date.now(),
-                waiting_human_mode: 'advisor',
-                sourceLine: '310',
-                agent: agentName || currentAudioState.agent || null,
-                lastMessage: '🎙️ Nota de voz',
-                lastMessageTime: Date.now()
-            });
-            if (typeof saveUserStates === 'function') saveUserStates();
-            return res.json({
-                success: true,
-                message: 'Nota de voz enviada por Línea 310 (Baileys)',
-                sentFromLine: '310',
-                sentFromPhone: bData.sentFromPhone || '573107946794'
-            });
-        }
-        if (!client || !client.info) {
-            return res.status(503).json({ success: false, message: 'WhatsApp client is not ready' });
-        }
-
-        // Parse base64
-        let base64Data = audio;
-        if (audio.includes('base64,')) {
-            base64Data = audio.split('base64,')[1];
-        }
-
-        const fs = require('fs');
-        const path = require('path');
-        const { exec } = require('child_process');
-        const uploadDir = path.join(__dirname, 'uploads', 'media');
-        if (!fs.existsSync(uploadDir)) {
-            fs.mkdirSync(uploadDir, { recursive: true });
-        }
-
-        const tempId = Date.now();
-        const tempRawPath = path.join(uploadDir, `temp_raw_${tempId}`);
-        const tempOpusPath = path.join(uploadDir, `temp_opus_${tempId}.ogg`);
-
-        // Write raw WebM/audio data to temporary file
-        fs.writeFileSync(tempRawPath, Buffer.from(base64Data, 'base64'));
-
-        // Convert raw WebM to proper Ogg/Opus voice note
-        await new Promise((resolve, reject) => {
-            exec(`ffmpeg -y -i "${tempRawPath}" -c:a libopus -b:a 64k "${tempOpusPath}"`, (err, stdout, stderr) => {
-                if (err) {
-                    console.error("[send-audio] ffmpeg error:", stderr);
-                    reject(err);
-                } else {
-                    resolve();
-                }
-            });
-        });
-
-        // Read the proper Opus Ogg file
-        const opusBuffer = fs.readFileSync(tempOpusPath);
-        const base64Opus = opusBuffer.toString('base64');
-
-        // Delete temporary files
-        try {
-            if (fs.existsSync(tempRawPath)) fs.unlinkSync(tempRawPath);
-            if (fs.existsSync(tempOpusPath)) fs.unlinkSync(tempOpusPath);
-        } catch (delErr) {
-            console.error("[send-audio] Error cleaning temp files:", delErr);
-        }
-
-        const { MessageMedia } = require('whatsapp-web.js');
-        const media = new MessageMedia('audio/ogg; codecs=opus', base64Opus, 'voice.ogg');
-
-        const targetChatId = await resolveJidForPhone(phone);
-
-        // Send audio as voice note
-        const msg = await client.sendMessage(targetChatId, media, { sendAudioAsVoice: true });
-
-        // Save proper audio file in uploads directory
-        const fileName = `${Date.now()}_voice.ogg`;
-        const filePath = path.join(uploadDir, fileName);
-        fs.writeFileSync(filePath, opusBuffer);
-
-        // Save message to MySQL using targetChatId
-        try {
-            await pool.query(
-                `INSERT INTO messages (message_id, chat_id, body, is_from_me, created_at, message_type, media_path, media_mime)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-                [
-                    msg.id ? msg.id._serialized : `voice_${Date.now()}`,
-                    targetChatId,
-                    "",
-                    1,
-                    new Date(),
-                    'audio',
-                    `uploads/media/${fileName}`,
-                    mimetype
-                ]
-            );
-        } catch (dbErr) {
-            console.error("Error guardando nota de voz enviada en DB:", dbErr.message);
-        }
-
-        // Silenciar bot para este usuario (modo advisor)
-        const currentState = userStates.get(userId) || {};
-        userStates.set(userId, {
-            ...currentState,
-            state: 'waiting_human',
-            waitingCount: 0,
-            claimedAt: resolveClaimedTimestamp(currentState),
-            lastHumanInteraction: Date.now(),
-            waiting_human_mode: 'advisor',
-            agent: agentName || currentState.agent || null,
-            lastMessage: "🎙️ Nota de voz",
-            lastMessageTime: Date.now()
-        });
-
-        if (global.supportQueue) {
-            const qIdx = global.supportQueue.indexOf(userId);
-            if (qIdx !== -1) global.supportQueue.splice(qIdx, 1);
-        }
-
-        res.json({ success: true, message: 'Nota de voz enviada correctamente' });
-    } catch (e) {
-        console.error("[send-audio] Error sending voice note:", e);
-        res.status(500).json({ success: false, message: e.message || String(e) });
-    }
-});
-
-app.post('/api/admin/chat-messages/delete', express.json(), async (req, res) => {
-    try {
-        const { messageId, password } = req.body;
-        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
-        if (!messageId) return res.status(400).json({ success: false, message: 'Falta el id del mensaje' });
-
-        // Intentar eliminar para todos (revoke) en WhatsApp Web
-        try {
-            const msg = await client.getMessageById(messageId);
-            if (msg) {
-                await msg.delete(true);
-            }
-        } catch (waErr) {
-            console.error('[Delete Message WA] No se pudo borrar el mensaje en WhatsApp:', waErr.message);
-        }
-
-        await pool.query('DELETE FROM messages WHERE message_id = ?', [messageId]);
-        res.json({ success: true, message: 'Mensaje eliminado correctamente de WhatsApp y la base de datos' });
-    } catch (e) {
-        console.error('[Delete Message] Error:', e.message);
-        res.status(500).json({ success: false, message: e.message });
-    }
-});
-
-let __reactionsTableReady = false;
-async function ensureMessageReactionsTable() {
-    if (__reactionsTableReady) return;
-    await pool.query(`
-        CREATE TABLE IF NOT EXISTS message_reactions (
-            message_id VARCHAR(191) NOT NULL,
-            sender_id VARCHAR(128) NOT NULL,
-            emoji VARCHAR(32) NOT NULL,
-            is_from_me TINYINT(1) NOT NULL DEFAULT 0,
-            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-            PRIMARY KEY (message_id, sender_id),
-            KEY idx_msg_react_id (message_id)
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
-    `);
-    __reactionsTableReady = true;
-}
-
-app.post('/api/admin/chat-messages/react', express.json(), async (req, res) => {
-    try {
-        const { messageId, emoji } = req.body || {};
-        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
-        if (!messageId) return res.status(400).json({ success: false, message: 'Falta el id del mensaje' });
-
-        const cleanEmoji = typeof emoji === 'string' ? emoji.trim() : '';
-
-        // Enviar reacción en WhatsApp Web (cadena vacía quita la reacción)
-        let waReacted = false;
-        try {
-            if (client && client.info) {
-                const msg = await client.getMessageById(messageId);
-                if (msg && typeof msg.react === 'function') {
-                    await msg.react(cleanEmoji);
-                    waReacted = true;
-                }
-            }
-        } catch (waErr) {
-            console.error('[React Message WA] Error reaccionando en WhatsApp:', waErr.message);
-        }
-
-        await ensureMessageReactionsTable();
-        if (!cleanEmoji) {
-            await pool.query(
-                'DELETE FROM message_reactions WHERE message_id = ? AND sender_id = ?',
-                [messageId, 'me']
-            );
-        } else {
-            await pool.query(
-                `INSERT INTO message_reactions (message_id, sender_id, emoji, is_from_me)
-                 VALUES (?, 'me', ?, 1)
-                 ON DUPLICATE KEY UPDATE emoji = VALUES(emoji), is_from_me = 1, updated_at = NOW()`,
-                [messageId, cleanEmoji]
-            );
-        }
-
-        res.json({ success: true, waReacted, emoji: cleanEmoji });
-    } catch (e) {
-        console.error('[React Message] Error:', e.message);
-        res.status(500).json({ success: false, message: e.message });
-    }
-});
-
-app.post('/api/admin/chat-messages/edit', express.json(), async (req, res) => {
-    try {
-        const { messageId, newBody, password } = req.body;
-        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
-        if (!messageId || !newBody) return res.status(400).json({ success: false, message: 'Faltan parámetros' });
-
-        // Intentar editar en WhatsApp Web
-        try {
-            const msg = await client.getMessageById(messageId);
-            if (msg) {
-                await msg.edit(newBody);
-            }
-        } catch (waErr) {
-            console.error('[Edit Message WA] No se pudo editar el mensaje en WhatsApp:', waErr.message);
-        }
-
-        await pool.query('UPDATE messages SET body = ? WHERE message_id = ?', [newBody, messageId]);
-        res.json({ success: true, message: 'Mensaje editado correctamente en WhatsApp y la base de datos' });
-    } catch (e) {
-        console.error('[Edit Message] Error:', e.message);
-        res.status(500).json({ success: false, message: e.message });
-    }
-});
-
-app.post('/api/admin/chat-messages/improve', express.json(), async (req, res) => {
-    try {
-        if (!isAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
-        const rawText = String((req.body && req.body.text) || '').trim();
-        if (rawText.length < 2) return res.status(400).json({ success: false, message: 'Escribe un mensaje antes de mejorarlo.' });
-        if (rawText.length > 2000) return res.status(400).json({ success: false, message: 'El mensaje es demasiado largo (máx. 2000 caracteres).' });
-
-        const { callDeepSeek } = require('./aiService');
-        const prompt = `Eres editor de mensajes de soporte y ventas de Sheerit en WhatsApp.
-Reescribe el siguiente borrador en español colombiano claro, amable, directo y profesional:
-- Corrige ortografía, tildes, puntuación y redacción.
-- Usa frases cortas y una idea por línea si hay varios puntos.
-- CONSERVA EXACTAMENTE todos los precios, números, correos, enlaces, fechas, nombres y emojis originales (no los inventes ni los cambies).
-- No agregues promesas nuevas ni cambies el sentido del mensaje.
-- Devuelve ÚNICAMENTE el texto final mejorado, sin comillas ni explicaciones.
-
-Borrador:
-${rawText}`;
-
-        const improved = await callDeepSeek(prompt);
-        const cleaned = String(improved || '').trim().replace(/^["«]|["»]$/g, '').trim();
-        if (!cleaned) return res.status(500).json({ success: false, message: 'No se pudo generar una versión mejorada.' });
-        res.json({ success: true, improved: cleaned });
-    } catch (e) {
-        console.error('[Improve Message] Error:', e.message);
-        res.status(500).json({ success: false, message: e.message || 'Error mejorando redacción' });
-    }
+const ensureMessageReactionsTable = () => ensureReactionsTable(pool);
+registerAdminChatRoutes(app, {
+    ...routeContext,
+    saveUserStates,
+    resolveJidForPhone,
+    resolveClaimedTimestamp
 });
 
 
@@ -11687,17 +11012,12 @@ REGLAS:
                         if (isShortPayment) {
                             console.log(`[PAYMENT AUTO-VALIDATE] ❌ Monto del comprobante ($${check.amount}) + anterior ($${stateData.checkAmount || 0}) es menor al total esperado ($${expectedTotal}) para @${userId}. No se auto-validará.`);
 
-                            userStates.set(userId, {
-                                ...stateData,
-                                state: 'awaiting_payment_confirmation',
-                                paymentMethod: check.bank || 'Transferencia',
-                                checkAmount: totalPaidSoFar,
-                                lastUnmatchedReceipt: paymentDecisionService.buildLastUnmatchedReceipt({
-                                    totalPaidSoFar,
-                                    rawAmount: check.amount,
-                                    check
-                                })
-                            });
+                            userStates.set(userId, paymentReceiptFlowService.buildShortPaymentState({
+                                stateData,
+                                totalPaidSoFar,
+                                rawAmount: check.amount,
+                                check
+                            }));
                             globalLastPaymentUserId = userId;
 
                             const diff = expectedTotal - totalPaidSoFar;
@@ -11709,78 +11029,35 @@ REGLAS:
                             await applyLabelToChat(userId, client, ['pago', 'revisión', 'manual']);
 
                             try {
-                                const groupChat = await client.getChatById(GROUP_ID);
-                                if (groupChat) {
-                                    const displayTarget = realPhone || userId.replace('@c.us', '').replace('@lid', '');
-                                    const targetEmails = (stateData.items && stateData.items.length > 0)
-                                        ? stateData.items.map(i => i.correo || i.Correo || i.email).filter(Boolean)
-                                        : (userAccounts && userAccounts.length > 0)
-                                            ? userAccounts.map(i => i.correo || i.Correo || i.email).filter(Boolean)
-                                            : [];
-                                    const emailLine = targetEmails.length > 0 ? `📧 *Cuenta(s):* \`${targetEmails.join(', ')}\`\n` : '';
+                                const displayTarget = realPhone || userId.replace('@c.us', '').replace('@lid', '');
+                                const targetEmails = (stateData.items && stateData.items.length > 0)
+                                    ? stateData.items.map(i => i.correo || i.Correo || i.email).filter(Boolean)
+                                    : (userAccounts && userAccounts.length > 0)
+                                        ? userAccounts.map(i => i.correo || i.Correo || i.email).filter(Boolean)
+                                        : [];
+                                const emailLine = targetEmails.length > 0 ? `📧 *Cuenta(s):* \`${targetEmails.join(', ')}\`\n` : '';
 
-                                    let adminMsg = `🚨 *COMPROBANTE DETECTADO INCOMPLETO* (@${displayTarget})\n` +
-                                        `⚠️ *PAGO INCOMPLETO ACUMULADO* (Faltan $${diff})\n` +
-                                        `${emailLine}` +
-                                        `Banco: ${check.bank || 'No identificado'}\n` +
-                                        `Monto Recibido: $${check.amount}\n` +
-                                        `Total Acumulado: $${totalPaidSoFar}\n` +
-                                        `Monto Esperado: $${expectedTotal}\n\n` +
-                                        `Valida el pago y confirma usando:\n*confirmar ${displayTarget}*`;
+                                const adminMsg = `🚨 *COMPROBANTE DETECTADO INCOMPLETO* (@${displayTarget})\n` +
+                                    `⚠️ *PAGO INCOMPLETO ACUMULADO* (Faltan $${diff})\n` +
+                                    `${emailLine}` +
+                                    `Banco: ${check.bank || 'No identificado'}\n` +
+                                    `Monto Recibido: $${check.amount}\n` +
+                                    `Total Acumulado: $${totalPaidSoFar}\n` +
+                                    `Monto Esperado: $${expectedTotal}\n\n` +
+                                    `Valida el pago y confirma usando:\n*confirmar ${displayTarget}*`;
 
-                                    let textSentToGroup = false;
-                                    try {
-                                        let mediaToForward = null;
-                                        const mediaMsg = (typeof messages !== 'undefined' && Array.isArray(messages))
-                                            ? messages.find(m => m && m.hasMedia)
-                                            : (message && message.hasMedia ? message : null);
-                                        if (mediaMsg) {
-                                            const downloaded = await downloadMediaWithRetry(mediaMsg);
-                                            if (downloaded && downloaded.data) {
-                                                const { MessageMedia } = require('whatsapp-web.js');
-                                                const mime = downloaded.mimetype || 'image/jpeg';
-                                                const ext = mime.includes('png') ? 'png' : (mime.includes('webp') ? 'webp' : 'jpg');
-                                                mediaToForward = new MessageMedia(mime, downloaded.data, downloaded.filename || `comprobante.${ext}`);
-                                            }
-                                        }
-                                        if (!mediaToForward && mediaData.length > 0 && mediaData[0].data) {
-                                            const { MessageMedia } = require('whatsapp-web.js');
-                                            const mime = mediaData[0].mimeType || mediaData[0].mimetype || 'image/jpeg';
-                                            const ext = mime.includes('png') ? 'png' : (mime.includes('webp') ? 'webp' : 'jpg');
-                                            mediaToForward = new MessageMedia(mime, mediaData[0].data, `comprobante.${ext}`);
-                                        }
-
-                                        if (mediaToForward) {
-                                            try {
-                                                await groupChat.sendMessage(mediaToForward, { caption: adminMsg, sendSeen: false });
-                                                textSentToGroup = true;
-                                            } catch (captionErr) {
-                                                await groupChat.sendMessage(adminMsg, { sendSeen: false });
-                                                textSentToGroup = true;
-                                                let forwarded = false;
-                                                if (mediaMsg && typeof mediaMsg.forward === 'function') {
-                                                    try {
-                                                        await mediaMsg.forward(groupChat.id._serialized);
-                                                        forwarded = true;
-                                                    } catch (fwdErr) { }
-                                                }
-                                                if (!forwarded) {
-                                                    await groupChat.sendMessage(mediaToForward, { sendMediaAsDocument: true, sendSeen: false }).catch(e => {
-                                                        console.warn("No se pudo adjuntar imagen del comprobante incompleto al grupo (texto ya enviado):", e.message);
-                                                    });
-                                                }
-                                            }
-                                        } else {
-                                            await groupChat.sendMessage(adminMsg, { sendSeen: false });
-                                            textSentToGroup = true;
-                                        }
-                                    } catch (mediaSendErr) {
-                                        console.warn("No se pudo adjuntar imagen del comprobante incompleto al grupo:", mediaSendErr.message);
-                                        if (!textSentToGroup) {
-                                            await groupChat.sendMessage(adminMsg, { sendSeen: false });
-                                        }
-                                    }
-                                }
+                                const mediaMsg = (typeof messages !== 'undefined' && Array.isArray(messages))
+                                    ? messages.find(m => m && m.hasMedia)
+                                    : (message && message.hasMedia ? message : null);
+                                await paymentReceiptFlowService.forwardReceiptToAdminGroup({
+                                    client,
+                                    groupId: GROUP_ID,
+                                    caption: adminMsg,
+                                    mediaMsg,
+                                    mediaDataList: typeof mediaData !== 'undefined' ? mediaData : null,
+                                    downloadMediaWithRetry,
+                                    sendSeen: false
+                                });
                             } catch (adminErr) {
                                 console.error("Error notificando al grupo sobre pago incompleto:", adminErr.message);
                             }
@@ -11803,28 +11080,22 @@ REGLAS:
                                 userId
                             });
 
-                            const paymentMatchMeta = {
-                                reference: (typeof receiptCheck !== 'undefined' && receiptCheck && receiptCheck.ref) || check.transactionReference || null,
-                                receiptDateISO: (typeof receiptCheck !== 'undefined' && receiptCheck && receiptCheck.receiptDateISO) || check.receiptDate || null,
-                                bank: check.bank || null,
-                                payerName: check.payerName || (typeof foundName !== 'undefined' ? foundName : null) || null
-                            };
-                            let match = await findMatchingPayment(check.amount, 60, userId, paymentMatchMeta); // Ventana de 60 min
-                            // Si es Bre-V / QR Negocios / Bancolombia y el correo del banco viene retrasado unos segundos,
-                            // esperar 8s y reintentar silenciosamente ANTES de responder con el aviso manual.
-                            if (!match) {
-                                const rawKeyQuick = String(check.destinationKey || '').replace(/[\s\-\.]/g, '');
-                                const rawNameQuick = String(check.destinationName || '').toUpperCase();
-                                const rawBankQuick = String(check.bank || '').toLowerCase();
-                                const isFastAutoPayment = ['0087387259', '46772753713', '1032936324'].some(k => rawKeyQuick.includes(k)) ||
-                                    rawNameQuick.includes('SHEERIT') || rawNameQuick.includes('ESTEBAN AVILA') ||
-                                    /bancolombia|bre-?b|bre-?v/.test(rawBankQuick);
-                                if (isFastAutoPayment && check.amount) {
-                                    console.log(`[PAYMENT AUTO-VALIDATE] ⏳ Primer intento sin match para Bre-V/QR ($${check.amount}). Esperando 8s y reintentando antes de escalar...`);
-                                    await new Promise(r => setTimeout(r, 8000));
-                                    match = await findMatchingPayment(check.amount, 60, userId, paymentMatchMeta);
-                                }
-                            }
+                            const paymentMatchMeta = paymentReceiptFlowService.buildGmailSearchMeta({
+                                check,
+                                receiptCheck: (typeof receiptCheck !== 'undefined' && receiptCheck) ? receiptCheck : null,
+                                stateData,
+                                fallbackPayerName: (typeof foundName !== 'undefined' ? foundName : null)
+                            });
+                            const { match } = await paymentReceiptFlowService.findGmailMatchWithRetry({
+                                findMatchingPayment,
+                                currentAmount: check.amount,
+                                totalPaidSoFar,
+                                previousPaid: previousCheckPaid,
+                                userId,
+                                check,
+                                gmailSearchOpts: paymentMatchMeta,
+                                logPrefix: '[PAYMENT AUTO-VALIDATE]'
+                            });
                             if (match) {
                                 console.log(`[PAYMENT AUTO-VALIDATE] ✅ Match encontrado en Gmail para @${userId} (${check.amount})`);
 
@@ -16070,13 +15341,6 @@ async function handleAwaitingPaymentConfirmation(message, userId, isMedia = fals
             try {
                 const { isPaymentReceipt } = require('./aiService');
 
-                // Llaves de validación AUTOMÁTICA (Bre-V 0087387259, CC 1032936324 y Bancolombia Ahorros 46772753713 -> alertas en Gmail)
-                const AUTO_KEYS = ['0087387259', '46772753713', '1032936324'];
-                // Llaves de validación MANUAL (requieren revisión de asesor)
-                const MANUAL_KEYS = ['3118587974', '24111572331'];
-                const ALL_VALID_KEYS = [...AUTO_KEYS, ...MANUAL_KEYS];
-                const normalizeKey = (k) => (k || '').replace(/[\s\-\.]/g, '');
-
                 const check = (precomputedCheck && precomputedCheck.isReceipt)
                     ? precomputedCheck
                     : await isPaymentReceipt(singleMediaData, `El usuario está en estado de confirmación de pago. Carrito: ${JSON.stringify(stateData.items || [])}. Total esperado: ${stateData.total || 'desconocido'}`);
@@ -16114,28 +15378,24 @@ async function handleAwaitingPaymentConfirmation(message, userId, isMedia = fals
                         return;
                     }
 
-                    const rawKey = normalizeKey(check.destinationKey);
-                    const rawName = (check.destinationName || '').toUpperCase();
-
-                    // QR de negocios: el nombre del negocio aparece en vez de la llave
-                    const QR_NAMES = ['SHEERIT', 'ESTEBAN AVILA'];
-                    const isQrMatch = QR_NAMES.some(n => rawName.includes(n));
-
-                    const isAutoKey = rawKey && AUTO_KEYS.some(vk => rawKey.includes(vk) || vk.includes(rawKey));
-                    const isManualKey = rawKey && !isAutoKey && MANUAL_KEYS.some(vk => rawKey.includes(vk) || vk.includes(rawKey));
-                    const keyFound = !!rawKey;
-                    const isOurKey = isAutoKey || isManualKey;
-                    // Si el comprobante (ej. DaviPlata COMPRA CON QR EN COMERCIO) no imprime llave ni destinatario pero sí monto válido, consultar Gmail Match antes de escalar a manual
-                    const isKeylessGmailCandidate = !keyFound && !rawName && Number(check.amount) > 0;
-                    // Auto si es llave Bre-V, QR con nombre del negocio, o comprobante sin llave/nombre con monto legible para cruce en Gmail
-                    const isAutoValidate = isAutoKey || isQrMatch || isKeylessGmailCandidate;
+                    const {
+                        rawKey,
+                        rawName,
+                        keyFound,
+                        isAutoKey,
+                        isManualKey,
+                        isQrMatch,
+                        isInvalidKey,
+                        isKeylessGmailCandidate,
+                        isAutoValidate
+                    } = paymentReceiptFlowService.classifyReceiptDestination(check);
 
                     console.log(`[AUTO-VALIDATE] key="${rawKey}" name="${rawName}" isAutoKey=${isAutoKey} isQrMatch=${isQrMatch} isManualKey=${isManualKey} isKeylessGmailCandidate=${isKeylessGmailCandidate}`);
                     if (!isAutoValidate && !isManualKey && (!keyFound || !check.amount || Number(check.amount) <= 0)) {
                         console.warn(`[AUTO-VALIDATE] ⚠️ Comprobante OCR incompleto para ${userId}: amount=${check.amount}, bank=${check.bank || 'N/A'}, ref=${check.transactionReference || 'N/A'}, destinationKey=${check.destinationKey || 'null'}, destinationName=${check.destinationName || 'null'}. Escalando a flujo manual.`);
                     }
 
-                    if (keyFound && !isOurKey && !isQrMatch) {
+                    if (isInvalidKey) {
                         // Llave detectada pero NO es la nuestra y no es QR del negocio → decirle al cliente directamente
                         console.log(`[AUTO-VALIDATE] ❌ Llave destino inválida: ${rawKey}`);
                         await message.reply(
@@ -16152,46 +15412,26 @@ async function handleAwaitingPaymentConfirmation(message, userId, isMedia = fals
                         // Llave válida pero de validación MANUAL → notificar al grupo y esperar asesor
                         console.log(`[AUTO-VALIDATE] ✅ Llave manual detectada (${rawKey}). Notificando al grupo para validación manual.`);
                         try {
-                            const groupChat = await client.getChatById(GROUP_ID);
-                            if (groupChat) {
-                                let contact;
-                                try { contact = await message.getContact(); } catch (e) { contact = { number: userId.replace(/\D/g, '') }; }
-                                const realPhone = (contact && contact.number) ? contact.number : userId.replace(/\D/g, '');
+                            let contact;
+                            try { contact = await message.getContact(); } catch (e) { contact = { number: userId.replace(/\D/g, '') }; }
+                            const realPhone = (contact && contact.number) ? contact.number : userId.replace(/\D/g, '');
+                            const renewalEmails = (stateData.items || []).map(i => i.correo || i.Correo || i.email).filter(Boolean);
+                            const emailLine = renewalEmails.length > 0 ? `📧 *Cuenta:* \`${renewalEmails.join(', ')}\`\n` : '';
+                            const manualMsg = `📸 *COMPROBANTE VALIDADO - REVISIÓN MANUAL* (@${realPhone})\n` +
+                                `Monto: $${check.amount || '?'}\n` +
+                                `Banco: ${check.bank || 'Desconocido'}\n` +
+                                `Llave destino: ${check.destinationKey}\n` +
+                                `${emailLine}\n` +
+                                `⚠️ Es una de nuestras cuentas (manual). Para aprobar: *@bot confirmar ${realPhone}*`;
 
-                                const renewalEmails = (stateData.items || []).map(i => i.correo || i.Correo || i.email).filter(Boolean);
-                                const emailLine = renewalEmails.length > 0 ? `📧 *Cuenta:* \`${renewalEmails.join(', ')}\`\n` : '';
-
-                                const manualMsg = `📸 *COMPROBANTE VALIDADO - REVISIÓN MANUAL* (@${realPhone})\n` +
-                                    `Monto: $${check.amount || '?'}\n` +
-                                    `Banco: ${check.bank || 'Desconocido'}\n` +
-                                    `Llave destino: ${check.destinationKey}\n` +
-                                    `${emailLine}\n` +
-                                    `⚠️ Es una de nuestras cuentas (manual). Para aprobar: *@bot confirmar ${realPhone}*`;
-
-                                let mediaToForward = null;
-                                if (singleMediaData && singleMediaData.data) {
-                                    const { MessageMedia } = require('whatsapp-web.js');
-                                    const mime = singleMediaData.mimeType || singleMediaData.mimetype || 'image/jpeg';
-                                    mediaToForward = new MessageMedia(mime, singleMediaData.data);
-                                } else if (message.hasMedia) {
-                                    const downloaded = await downloadMediaWithRetry(message);
-                                    if (downloaded && downloaded.data) {
-                                        const { MessageMedia } = require('whatsapp-web.js');
-                                        mediaToForward = new MessageMedia(downloaded.mimetype || 'image/jpeg', downloaded.data);
-                                    }
-                                }
-
-                                if (mediaToForward) {
-                                    try {
-                                        await groupChat.sendMessage(mediaToForward, { caption: manualMsg });
-                                    } catch (captionErr) {
-                                        await groupChat.sendMessage(manualMsg);
-                                        await groupChat.sendMessage(mediaToForward);
-                                    }
-                                } else {
-                                    await groupChat.sendMessage(manualMsg);
-                                }
-                            }
+                            await paymentReceiptFlowService.forwardReceiptToAdminGroup({
+                                client,
+                                groupId: GROUP_ID,
+                                caption: manualMsg,
+                                singleMediaData,
+                                message,
+                                downloadMediaWithRetry
+                            });
                         } catch (e) { }
                         if (stateData.isRenewal) {
                             await message.reply("🤖 ¡Gracias! He recibido tu comprobante y lo he enviado a nuestro equipo para validación. En breve un asesor confirmará tu pago y renovará tu suscripción. 😊");
@@ -16207,41 +15447,24 @@ async function handleAwaitingPaymentConfirmation(message, userId, isMedia = fals
                         if (!check.amount || Number(check.amount) <= 0) {
                             console.warn(`[AUTO-VALIDATE] ⚠️ Comprobante válido sin monto legible (amount=${check.amount}). Escalando a revisión manual para ${userId}.`);
                             try {
-                                const groupChat = await client.getChatById(GROUP_ID);
-                                if (groupChat) {
-                                    let contact;
-                                    try { contact = await message.getContact(); } catch (e) { contact = { number: userId.replace(/\D/g, '') }; }
-                                    const realPhone = (contact && contact.number) ? contact.number : userId.replace(/\D/g, '');
-                                    const renewalEmails = (stateData.items || []).map(i => i.correo || i.Correo || i.email).filter(Boolean);
-                                    const emailLine = renewalEmails.length > 0 ? `📧 *Cuenta:* \`${renewalEmails.join(', ')}\`\n` : '';
-                                    const manualMsg = `📸 *COMPROBANTE SIN MONTO LEGIBLE - REVISIÓN MANUAL* (@${realPhone})\n` +
-                                        `Banco: ${check.bank || 'Desconocido'}\n` +
-                                        `Llave/Destino: ${check.destinationKey || check.destinationName || 'No detectado'}\n` +
-                                        `${emailLine}\n` +
-                                        `⚠️ El OCR no pudo leer el monto exacto. Para aprobar: *@bot confirmar ${realPhone}*`;
-                                    let mediaToForward = null;
-                                    if (singleMediaData && singleMediaData.data) {
-                                        const { MessageMedia } = require('whatsapp-web.js');
-                                        const mime = singleMediaData.mimeType || singleMediaData.mimetype || 'image/jpeg';
-                                        mediaToForward = new MessageMedia(mime, singleMediaData.data);
-                                    } else if (message.hasMedia) {
-                                        const downloaded = await downloadMediaWithRetry(message);
-                                        if (downloaded && downloaded.data) {
-                                            const { MessageMedia } = require('whatsapp-web.js');
-                                            mediaToForward = new MessageMedia(downloaded.mimetype || 'image/jpeg', downloaded.data);
-                                        }
-                                    }
-                                    if (mediaToForward) {
-                                        try {
-                                            await groupChat.sendMessage(mediaToForward, { caption: manualMsg });
-                                        } catch (captionErr) {
-                                            await groupChat.sendMessage(manualMsg);
-                                            await groupChat.sendMessage(mediaToForward);
-                                        }
-                                    } else {
-                                        await groupChat.sendMessage(manualMsg);
-                                    }
-                                }
+                                let contact;
+                                try { contact = await message.getContact(); } catch (e) { contact = { number: userId.replace(/\D/g, '') }; }
+                                const realPhone = (contact && contact.number) ? contact.number : userId.replace(/\D/g, '');
+                                const renewalEmails = (stateData.items || []).map(i => i.correo || i.Correo || i.email).filter(Boolean);
+                                const emailLine = renewalEmails.length > 0 ? `📧 *Cuenta:* \`${renewalEmails.join(', ')}\`\n` : '';
+                                const manualMsg = `📸 *COMPROBANTE SIN MONTO LEGIBLE - REVISIÓN MANUAL* (@${realPhone})\n` +
+                                    `Banco: ${check.bank || 'Desconocido'}\n` +
+                                    `Llave/Destino: ${check.destinationKey || check.destinationName || 'No detectado'}\n` +
+                                    `${emailLine}\n` +
+                                    `⚠️ El OCR no pudo leer el monto exacto. Para aprobar: *@bot confirmar ${realPhone}*`;
+                                await paymentReceiptFlowService.forwardReceiptToAdminGroup({
+                                    client,
+                                    groupId: GROUP_ID,
+                                    caption: manualMsg,
+                                    singleMediaData,
+                                    message,
+                                    downloadMediaWithRetry
+                                });
                             } catch (e) { }
                             if (stateData.isRenewal) {
                                 await message.reply("🤖 ¡Gracias! He recibido tu comprobante y lo he enviado a nuestro equipo para validación. En breve un asesor confirmará tu pago y renovará tu suscripción. 😊");
@@ -16408,18 +15631,13 @@ async function handleAwaitingPaymentConfirmation(message, userId, isMedia = fals
                         if (!amountMatches) {
                             if (amountEval.isShortPayment) {
                                 console.log(`[AUTO-VALIDATE] ❌ Monto acumulado ${totalPaidSoFar} es menor a esperado ${expectedTotal}. Guardando pago corto.`);
-                                userStates.set(userId, {
-                                    ...stateData,
-                                    state: 'awaiting_payment_confirmation',
-                                    paymentMethod: check.bank || 'Transferencia',
-                                    checkAmount: totalPaidSoFar,
-                                    lastUnmatchedReceipt: paymentDecisionService.buildLastUnmatchedReceipt({
-                                        totalPaidSoFar,
-                                        rawAmount: currentAmount,
-                                        check,
-                                        receiptCheck
-                                    })
-                                });
+                                userStates.set(userId, paymentReceiptFlowService.buildShortPaymentState({
+                                    stateData,
+                                    totalPaidSoFar,
+                                    rawAmount: currentAmount,
+                                    check,
+                                    receiptCheck
+                                }));
                                 const diff = expectedTotal - totalPaidSoFar;
                                 await safeReply(
                                     message,
@@ -16447,25 +15665,23 @@ async function handleAwaitingPaymentConfirmation(message, userId, isMedia = fals
                         let gmailMatch = null;
                         try {
                             const { findMatchingPayment } = require('./gmailService');
-                            const payerFromDetailsMatch = String(check.extractedDetails || '').match(/remitente\s+([^,\n]+)/i);
-                            const payerName = (check && check.payerName) ||
-                                (payerFromDetailsMatch ? payerFromDetailsMatch[1].trim() : null) ||
-                                (stateData && (stateData.clientName || stateData.name)) ||
-                                (message && message._data && message._data.notifyName) ||
-                                null;
-                            const gmailSearchOpts = {
-                                reference: (receiptCheck && receiptCheck.ref) || check.transactionReference || null,
-                                receiptDateISO: (receiptCheck && receiptCheck.receiptDateISO) || check.receiptDate || null,
-                                bank: check.bank || null,
-                                payerName
-                            };
-                            const gmailToleranceMinutes = paymentDecisionService.resolveGmailToleranceMinutes({
-                                receiptDateISO: gmailSearchOpts.receiptDateISO
+                            const gmailSearchOpts = paymentReceiptFlowService.buildGmailSearchMeta({
+                                check,
+                                receiptCheck,
+                                stateData,
+                                message
                             });
-                            gmailMatch = await findMatchingPayment(currentAmount, gmailToleranceMinutes, userId, gmailSearchOpts);
-                            if ((!gmailMatch || !gmailMatch.id) && previousPaid > 0 && totalPaidSoFar !== currentAmount) {
-                                gmailMatch = await findMatchingPayment(totalPaidSoFar, gmailToleranceMinutes, userId, gmailSearchOpts);
-                            }
+                            const lookup = await paymentReceiptFlowService.findGmailMatchWithRetry({
+                                findMatchingPayment,
+                                currentAmount,
+                                totalPaidSoFar,
+                                previousPaid,
+                                userId,
+                                check,
+                                gmailSearchOpts,
+                                logPrefix: '[AUTO-VALIDATE]'
+                            });
+                            gmailMatch = lookup.match;
                         } catch (gmErr) {
                             console.warn('[AUTO-VALIDATE] Error consultando Gmail Match:', gmErr.message);
                         }
@@ -16640,19 +15856,12 @@ async function handleAwaitingPaymentConfirmation(message, userId, isMedia = fals
                     }
 
                 } else {
-                    if (check.ocrError) {
+                    const rejectInfo = paymentReceiptFlowService.classifyNonReceiptImage(check);
+                    if (rejectInfo.shouldEscalateManual) {
                         console.warn(`[AUTO-VALIDATE] Error técnico de OCR en IA (${check.errorDetails || 'Error desconocido'}). Pasando a flujo de revisión manual de asesores.`);
                     } else {
-                        const detailsLower = String(check.extractedDetails || '').toLowerCase();
-                        const isPreTransfer = Boolean(check.isPreTransfer) || detailsLower.includes('previa') || detailsLower.includes('transferir plata') || detailsLower.includes('sin confirmar') || detailsLower.includes('no es comprobante final');
-                        console.log(`[AUTO-VALIDATE] ❌ Imagen rechazada (no es comprobante final). isCodeScreen=${!!check.isCodeScreen}, isPreTransfer=${isPreTransfer}, details="${check.extractedDetails || ''}"`);
-                        if (check.isCodeScreen) {
-                            await message.reply("🤖 La imagen que enviaste corresponde a una pantalla de inicio de sesión o código de verificación, no a un comprobante de pago. Por favor envíanos la captura del comprobante de transferencia realizada para continuar. 😊");
-                        } else if (isPreTransfer) {
-                            await message.reply("🤖 La captura que enviaste corresponde a la pantalla previa a realizar la transferencia (aún aparece el botón *Transferir plata* sin confirmar). Por favor completa la transferencia y envíanos el comprobante final del pago realizado para validar tu suscripción. 😊");
-                        } else {
-                            await message.reply("🤖 La imagen que enviaste no corresponde a un comprobante de transferencia finalizada. Por favor asegúrate de completar el pago y envíanos la captura del comprobante final para poder validarlo. 😊");
-                        }
+                        console.log(`[AUTO-VALIDATE] ❌ Imagen rechazada (${rejectInfo.rejectCategory}). details="${check.extractedDetails || ''}"`);
+                        await message.reply(rejectInfo.replyText);
                         userStates.set(userId, { ...stateData, state: 'awaiting_payment_confirmation' });
                         return;
                     }
@@ -16664,63 +15873,39 @@ async function handleAwaitingPaymentConfirmation(message, userId, isMedia = fals
 
         // --- FALLBACK MANUAL: AVISO AL GRUPO ---
         try {
-            const chat = await client.getChatById(GROUP_ID);
-            if (chat) {
-                const type = message.hasMedia ? "📸 Comprobante de pago" : "✅ Confirmación de pago por texto";
-                const { getClientDisplayInfo } = require('./billingService');
-                const clientInfo = await getClientDisplayInfo(userId, client, message, stateData);
-                
-                let confirmOptions = `*@bot confirmar ${clientInfo.primaryId}*`;
-                if (clientInfo.secondaryId) {
-                    confirmOptions += ` o *@bot confirmar ${clientInfo.secondaryId}*`;
-                }
-
-                const ocrCheck = stateData && stateData._lastOcrCheck ? stateData._lastOcrCheck : null;
-                const ocrLines = ocrCheck ? (
-                    `\n💰 *Monto OCR:* ${ocrCheck.amount || '?'}` +
-                    `\n🏦 *Banco:* ${ocrCheck.bank || 'Desconocido'}` +
-                    (ocrCheck.destinationKey || ocrCheck.destinationName ? `\n🔑 *Destino:* ${ocrCheck.destinationKey || ocrCheck.destinationName}` : '') +
-                    (ocrCheck.transactionReference ? `\n🧾 *Ref:* ${ocrCheck.transactionReference}` : '')
-                ) : '';
-                const fallbackMsg = `🚨 ${type} recibido de ${clientInfo.userTag}. Por favor revisar.${ocrLines}\n\nPara validar: ${confirmOptions} o *si me llegó ${clientInfo.primaryId}*`;
-
-                let mediaToForward = null;
-                if (singleMediaData && singleMediaData.data) {
-                    const { MessageMedia } = require('whatsapp-web.js');
-                    const mime = singleMediaData.mimeType || singleMediaData.mimetype || 'image/jpeg';
-                    mediaToForward = new MessageMedia(mime, singleMediaData.data);
-                } else if (message.hasMedia) {
-                    const downloaded = await downloadMediaWithRetry(message);
-                    if (downloaded && downloaded.data) {
-                        const { MessageMedia } = require('whatsapp-web.js');
-                        mediaToForward = new MessageMedia(downloaded.mimetype || 'image/jpeg', downloaded.data);
-                    }
-                }
-
-                if (mediaToForward) {
-                    try {
-                        await chat.sendMessage(mediaToForward, { caption: fallbackMsg });
-                    } catch (captionErr) {
-                        await chat.sendMessage(fallbackMsg);
-                        await chat.sendMessage(mediaToForward);
-                    }
-                } else {
-                    await chat.sendMessage(fallbackMsg);
-                }
+            const type = message.hasMedia ? "📸 Comprobante de pago" : "✅ Confirmación de pago por texto";
+            const { getClientDisplayInfo } = require('./billingService');
+            const clientInfo = await getClientDisplayInfo(userId, client, message, stateData);
+            
+            let confirmOptions = `*@bot confirmar ${clientInfo.primaryId}*`;
+            if (clientInfo.secondaryId) {
+                confirmOptions += ` o *@bot confirmar ${clientInfo.secondaryId}*`;
             }
+
+            const ocrCheck = stateData && stateData._lastOcrCheck ? stateData._lastOcrCheck : null;
+            const ocrLines = ocrCheck ? (
+                `\n💰 *Monto OCR:* ${ocrCheck.amount || '?'}` +
+                `\n🏦 *Banco:* ${ocrCheck.bank || 'Desconocido'}` +
+                (ocrCheck.destinationKey || ocrCheck.destinationName ? `\n🔑 *Destino:* ${ocrCheck.destinationKey || ocrCheck.destinationName}` : '') +
+                (ocrCheck.transactionReference ? `\n🧾 *Ref:* ${ocrCheck.transactionReference}` : '')
+            ) : '';
+            const fallbackMsg = `🚨 ${type} recibido de ${clientInfo.userTag}. Por favor revisar.${ocrLines}\n\nPara validar: ${confirmOptions} o *si me llegó ${clientInfo.primaryId}*`;
+
+            await paymentReceiptFlowService.forwardReceiptToAdminGroup({
+                client,
+                groupId: GROUP_ID,
+                caption: fallbackMsg,
+                singleMediaData,
+                message,
+                downloadMediaWithRetry
+            });
         } catch (error) {
             console.error('Error enviando notificación al grupo:', error);
         }
         await applyLabelToChat(userId, client, ['pago', 'revisión', 'manual']);
 
         // Revisar Netflix para pedir operador
-        let hasNetflix = false;
-        if (stateData.items && Array.isArray(stateData.items)) {
-            hasNetflix = stateData.items.some(item => {
-                const name = (item.Streaming || (item.platform ? item.platform.name : "") || item.name || "").toLowerCase();
-                return name.includes('netflix') && !name.includes('extra');
-            });
-        }
+        const hasNetflix = paymentReceiptFlowService.hasStandardNetflixItem(stateData.items);
 
         if (hasNetflix && !stateData.isRenewal) {
             await message.reply("🤖 ¡Gracias! He recibido tu comprobante de pago. 🎉\n\nListo, me confirmas por favor localidad o municipio donde se va a usar y operador de internet\n\nEj. suba-movistar");
