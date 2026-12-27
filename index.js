@@ -16759,9 +16759,12 @@ async function handleAwaitingPaymentConfirmation(message, userId, isMedia = fals
                                 bank: check.bank || null,
                                 payerName
                             };
-                            gmailMatch = await findMatchingPayment(currentAmount, 60, userId, gmailSearchOpts);
+                            const todayBogotaISO = new Date(Date.now() - 5 * 3600 * 1000).toISOString().slice(0, 10);
+                            const isSameDayReceipt = Boolean(gmailSearchOpts.receiptDateISO && gmailSearchOpts.receiptDateISO === todayBogotaISO);
+                            const gmailToleranceMinutes = isSameDayReceipt ? 240 : 180;
+                            gmailMatch = await findMatchingPayment(currentAmount, gmailToleranceMinutes, userId, gmailSearchOpts);
                             if ((!gmailMatch || !gmailMatch.id) && previousPaid > 0 && totalPaidSoFar !== currentAmount) {
-                                gmailMatch = await findMatchingPayment(totalPaidSoFar, 60, userId, gmailSearchOpts);
+                                gmailMatch = await findMatchingPayment(totalPaidSoFar, gmailToleranceMinutes, userId, gmailSearchOpts);
                             }
                         } catch (gmErr) {
                             console.warn('[AUTO-VALIDATE] Error consultando Gmail Match:', gmErr.message);
