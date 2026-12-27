@@ -8,12 +8,19 @@
 
 const assert = require('assert/strict');
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 
 const ROOT_DIR = path.resolve(__dirname, '..');
 
 const paymentDecision = require('../services/paymentDecisionService');
 const { submitAdjustmentRequest } = require('../services/cashFlowAdjustmentService');
+const {
+  createUserStateStore,
+  MAX_PAYMENT_STATE_TTL_MS,
+  MAX_PENDING_AGE_MS,
+  MAX_RECEIPT_TTL_MS
+} = require('../services/userStateStore');
 
 const tests = [];
 function test(name, fn) {
@@ -416,6 +423,260 @@ test('index.js, salesService.js, billingService.js y gmailService.js usan paymen
       `Se esperaba que ${rel} importara paymentDecisionService`
     );
   }
+});
+
+// --- 12. userStateStore: unificación @lid/@c.us, limpieza de flags zombi y TTL ---
+test('UserStateStore: es instancia de Map y compatible con Object.fromEntries', () => {
+  const store = createUserStateStore({ autoSave: false });
+  assert.equal(store instanceof Map, true);
+  store.set('573132101187@c.us', { state: 'bot_active', nombre: 'Tania' });
+  const obj = Object.fromEntries(store);
+  assert.equal(obj['573132101187@c.us'].nombre, 'Tania');
+});
+
+test('UserStateStore: canoniza variantes de teléfono colombiano en una sola entrada', () => {
+  const store = createUserStateStore({ autoSave: false });
+  store.set('3132101187', { state: 'bot_active', nombre: 'Tania' });
+  assert.equal(store.size, 1);
+  assert.equal(store.has('573132101187'), true);
+  assert.equal(store.has('573132101187@c.us'), true);
+  assert.equal(store.has('3132101187@c.us'), true);
+  assert.equal(store.has('573132101187@s.whatsapp.net'), true);
+  assert.equal(store.get('3132101187@c.us').nombre, 'Tania');
+  store.set('573132101187@s.whatsapp.net', { state: 'main_menu', nombre: 'Tania Actualizada' });
+  assert.equal(store.size, 1);
+  assert.equal(store.get('573132101187@c.us').nombre, 'Tania Actualizada');
+});
+
+test('UserStateStore: unifica alias @lid y @c.us y migra cuando aparece realPhone', () => {
+  const store = createUserStateStore({ autoSave: false });
+  store.set('573132101187@c.us', {
+    state: 'bot_active',
+    nombre: 'Tania',
+    chatJid: '209876543210987@lid',
+    realPhone: '573132101187'
+  });
+  assert.equal(store.has('209876543210987@lid'), true);
+  assert.equal(store.get('209876543210987@lid').nombre, 'Tania');
+
+  // Escribir bajo @lid actualiza la misma entrada canónica sin duplicar y preserva chatJid/realPhone
+  store.set('209876543210987@lid', { state: 'main_menu', nombre: 'Tania LID' });
+  assert.equal(store.size, 1);
+  assert.equal(store.get('573132101187@c.us').nombre, 'Tania LID');
+  assert.equal(store.get('573132101187@c.us').chatJid, '209876543210987@lid');
+  assert.equal(store.get('573132101187@c.us').realPhone, '573132101187');
+
+  // LID nuevo sin mapear -> al recibir realPhone migra a @c.us y elimina la clave @lid
+  store.set('999888777666555@lid', { state: 'bot_active', nombre: 'Nuevo' });
+  assert.equal(store.size, 2);
+  store.set('999888777666555@lid', { state: 'bot_active', nombre: 'Nuevo', realPhone: '573001112233' });
+  assert.equal(store.size, 2);
+  assert.equal(store.get('573001112233@c.us').nombre, 'Nuevo');
+  assert.equal(store.get('573001112233@c.us').chatJid, '999888777666555@lid');
+  assert.equal(Array.from(store.keys()).includes('999888777666555@lid'), false);
+});
+
+test('UserStateStore: no altera grupos/broadcast ni colisiona números internacionales', () => {
+  const store = createUserStateStore({ autoSave: false });
+  store.set('120363427163636523@g.us', { state: 'group_ok' });
+  store.set('status@broadcast', { state: 'ignored' });
+  store.set('14155551234@c.us', { state: 'bot_active', nombre: 'US' });
+  store.set('574155551234@c.us', { state: 'bot_active', nombre: 'CO' });
+  assert.equal(store.size, 4);
+  assert.equal(store.get('120363427163636523@g.us').state, 'group_ok');
+  assert.equal(store.get('status@broadcast').state, 'ignored');
+  assert.equal(store.get('14155551234@c.us').nombre, 'US');
+  assert.equal(store.get('574155551234@c.us').nombre, 'CO');
+});
+
+test('UserStateStore: limpia flags zombi de pago al pasar a resolved y main_menu', () => {
+  const now = 1798300000000;
+  const store = createUserStateStore({ autoSave: false, clock: () => now });
+  const baseDirty = {
+    state: 'awaiting_payment_confirmation',
+    nombre: 'Jorge',
+    realPhone: '573132101187',
+    chatJid: '209876543210987@lid',
+    lastPaymentValidated: now - 1000,
+    isRenewal: true,
+    items: [{ name: 'HBO' }],
+    selected: [{ name: 'HBO' }],
+    total: 8000,
+    checkAmount: 8000,
+    fromOcrReconstruction: true,
+    lastUnmatchedReceipt: { amount: 8000, receivedAt: now - 5000 }
+  };
+
+  store.set('573132101187@c.us', { ...baseDirty, state: 'resolved', resolvedAt: now });
+  const resolved = store.get('573132101187@c.us');
+  assert.equal(resolved.state, 'resolved');
+  assert.equal(resolved.nombre, 'Jorge');
+  assert.equal(resolved.realPhone, '573132101187');
+  assert.equal(resolved.chatJid, '209876543210987@lid');
+  assert.equal(resolved.lastPaymentValidated, now - 1000);
+  assert.equal('isRenewal' in resolved, false);
+  assert.equal('items' in resolved, false);
+  assert.equal('total' in resolved, false);
+  assert.equal('fromOcrReconstruction' in resolved, false);
+  assert.equal('lastUnmatchedReceipt' in resolved, false);
+
+  store.set('573132101187@c.us', { ...baseDirty, state: 'main_menu' });
+  const menu = store.get('573132101187@c.us');
+  assert.equal(menu.state, 'main_menu');
+  assert.equal('isRenewal' in menu, false);
+  assert.equal('items' in menu, false);
+  assert.equal('total' in menu, false);
+  assert.equal(menu.lastUnmatchedReceipt, null);
+});
+
+test('UserStateStore: TTL en lectura degrada awaiting_payment, preserva waiting_human y expira recibo a 60m', () => {
+  let fakeNow = 1798300000000;
+  const store = createUserStateStore({ autoSave: false, clock: () => fakeNow });
+
+  store.set('573001111111@c.us', {
+    state: 'awaiting_payment_confirmation',
+    isRenewal: true,
+    items: [{ name: 'Netflix' }],
+    total: 18000,
+    lastUnmatchedReceipt: { amount: 17000, receivedAt: fakeNow }
+  });
+  store.set('573002222222@c.us', {
+    state: 'waiting_human',
+    isRenewal: true,
+    items: [{ name: 'Spotify' }],
+    total: 10000
+  });
+
+  // +30 min: comprobante reciente aún vigente
+  fakeNow += 30 * 60 * 1000;
+  assert.equal(store.get('573001111111@c.us').lastUnmatchedReceipt.amount, 17000);
+  assert.equal(store.get('573001111111@c.us').state, 'awaiting_payment_confirmation');
+
+  // +35 min (65 min total): comprobante expira a null pero estado aún no supera 4h
+  fakeNow += 35 * 60 * 1000;
+  assert.equal(store.get('573001111111@c.us').lastUnmatchedReceipt, null);
+  assert.equal(store.get('573001111111@c.us').state, 'awaiting_payment_confirmation');
+
+  // +4h: awaiting_payment degrada a bot_active; waiting_human permanece abierto sin flags de pago
+  fakeNow += MAX_PAYMENT_STATE_TTL_MS;
+  const paySt = store.get('573001111111@c.us');
+  assert.equal(paySt.state, 'bot_active');
+  assert.equal('isRenewal' in paySt, false);
+  assert.equal('items' in paySt, false);
+  assert.equal('total' in paySt, false);
+
+  const humanSt = store.get('573002222222@c.us');
+  assert.equal(humanSt.state, 'waiting_human');
+  assert.equal('isRenewal' in humanSt, false);
+  assert.equal('items' in humanSt, false);
+  assert.equal('total' in humanSt, false);
+});
+
+test('UserStateStore: waiting_human conserva waitingTimestamp y respeta clientWaitingSince === null', () => {
+  let fakeNow = 1798300000000;
+  const store = createUserStateStore({ autoSave: false, clock: () => fakeNow });
+
+  store.set('573003333333@c.us', { state: 'waiting_human' });
+  const first = store.get('573003333333@c.us');
+  assert.equal(first.waitingTimestamp, fakeNow);
+  assert.equal(first.clientWaitingSince, fakeNow);
+
+  fakeNow += 5000;
+  store.set('573003333333@c.us', { state: 'waiting_human', clientWaitingSince: null });
+  const second = store.get('573003333333@c.us');
+  assert.equal(second.waitingTimestamp, 1798300000000);
+  assert.equal(second.clientWaitingSince, null);
+});
+
+test('UserStateStore: consolidateCanonicalIdentities fusiona LID y respeta precedencia resolved', async () => {
+  const now = 1798300000000;
+  const store = createUserStateStore({ autoSave: false, clock: () => now });
+  Map.prototype.set.call(store, '573105556677@c.us', {
+    state: 'resolved',
+    resolvedAt: now - 1000,
+    nombre: 'Canon',
+    isRenewal: true
+  });
+  Map.prototype.set.call(store, '777888999000111@lid', {
+    state: 'waiting_human',
+    lastMessageTime: now - 5000,
+    isRenewal: true,
+    total: 15000
+  });
+
+  const mockPool = {
+    query: async () => [[{ chat_id: '777888999000111@lid', customer_phone: '573105556677' }]]
+  };
+  const res = await store.consolidateCanonicalIdentities(mockPool);
+  assert.equal(res.mergedCount, 1);
+  assert.equal(store.size, 1);
+  const merged = store.get('573105556677@c.us');
+  assert.equal(merged.state, 'resolved');
+  assert.equal(merged.chatJid, '777888999000111@lid');
+  assert.equal('isRenewal' in merged, false);
+  assert.equal('total' in merged, false);
+  assert.equal(store.get('777888999000111@lid').state, 'resolved');
+});
+
+test('UserStateStore: loadFromDisk purga obsoletos en worker, no purga en api, y flushToDisk persiste', async () => {
+  const now = 1798300000000;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'whatbot-userstate-'));
+  const filePath = path.join(tmpDir, 'user_states.json');
+  try {
+    const seed = {
+      '573001111111@c.us': {
+        state: 'waiting_human',
+        lastMessageTime: now - (MAX_PENDING_AGE_MS + 60000),
+        isRenewal: true
+      },
+      '573002222222@c.us': {
+        state: 'awaiting_payment_confirmation',
+        lastMessageTime: now - (MAX_PAYMENT_STATE_TTL_MS + 60000),
+        total: 18000
+      },
+      '573003333333@c.us': {
+        state: 'waiting_human',
+        lastMessageTime: now - (MAX_RECEIPT_TTL_MS / 2)
+      }
+    };
+    fs.writeFileSync(filePath, JSON.stringify(seed), 'utf8');
+
+    const apiStore = createUserStateStore({ filePath, autoSave: false, clock: () => now });
+    const apiLoad = apiStore.loadFromDisk({ role: 'api' });
+    assert.equal(apiLoad.purgedCount, 0);
+    assert.equal(apiStore.get('573001111111@c.us').state, 'waiting_human');
+
+    const workerStore = createUserStateStore({ filePath, autoSave: false, clock: () => now });
+    const workerLoad = workerStore.loadFromDisk({ role: 'worker' });
+    assert.equal(workerLoad.purgedCount, 2);
+    assert.equal(workerLoad.remainingPending, 1);
+    assert.equal(workerStore.get('573001111111@c.us').state, 'resolved');
+    assert.equal('isRenewal' in workerStore.get('573001111111@c.us'), false);
+    assert.equal(workerStore.get('573002222222@c.us').state, 'resolved');
+    assert.equal(workerStore.get('573003333333@c.us').state, 'waiting_human');
+
+    workerStore.set('573004444444@c.us', { state: 'bot_active', nombre: 'Persistido' });
+    await workerStore.flushToDisk();
+    const persisted = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    assert.equal(persisted['573004444444@c.us'].nombre, 'Persistido');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('UserStateStore: findKeysForPhone resuelve claves canónicas y variantes', () => {
+  const store = createUserStateStore({ autoSave: false });
+  store.set('573112223344@c.us', { state: 'bot_active', realPhone: '573112223344' });
+  const keys = store.findKeysForPhone('3112223344');
+  assert.deepEqual(keys, ['573112223344@c.us']);
+  const missing = store.findKeysForPhone('3998887766');
+  assert.deepEqual(missing, ['573998887766@c.us']);
+});
+
+test('index.js delega persistencia y findUserStateKeys en services/userStateStore', () => {
+  const src = fs.readFileSync(path.join(ROOT_DIR, 'index.js'), 'utf8');
+  assert.ok(src.includes('./services/userStateStore'), 'index.js debe importar ./services/userStateStore');
+  assert.match(src, /function findUserStateKeys\(phone\)\s*\{\s*return userStates\.findKeysForPhone\(phone\);/);
 });
 
 async function main() {

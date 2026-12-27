@@ -412,30 +412,9 @@ function savePendingSales(map) {
 }
 
 // --- CONSTANTES Y ESTADOS GLOBALES ---
+const { createUserStateStore } = require('./services/userStateStore');
 const USER_STATES_FILE = path.join(__dirname, 'user_states.json');
-
-function decorateMap(mapInstance) {
-    const originalSet = mapInstance.set;
-    mapInstance.set = function (key, value) {
-        if (value && typeof value === 'object') {
-            const stateStr = value.state;
-            if (stateStr === 'waiting_human') {
-                const existing = mapInstance.get(key);
-                if (!value.waitingTimestamp) {
-                    if (existing && typeof existing === 'object' && existing.state === 'waiting_human' && existing.waitingTimestamp) {
-                        value.waitingTimestamp = existing.waitingTimestamp;
-                    } else {
-                        value.waitingTimestamp = Date.now();
-                    }
-                }
-            }
-        }
-        return originalSet.call(this, key, value);
-    };
-    return mapInstance;
-}
-
-let userStates = decorateMap(new Map());
+const userStates = createUserStateStore({ filePath: USER_STATES_FILE });
 
 // Deduplicador de mensajes para evitar doble procesamiento (Batch vs PendingChats)
 const processedMessageIds = new Set();
@@ -444,103 +423,14 @@ setInterval(() => processedMessageIds.clear(), 5 * 60 * 1000); // Limpiar cada 5
 // Control de usuarios en procesamiento activo para evitar ejecuciones simultáneas / duplicadas
 const activeProcessingUsers = new Set();
 
-// Cargar estados al iniciar
-try {
-    if (fs.existsSync(USER_STATES_FILE)) {
-        const data = fs.readFileSync(USER_STATES_FILE, 'utf8');
-        const parsed = JSON.parse(data);
-        userStates = decorateMap(new Map(Object.entries(parsed)));
-        console.log(`[System] ${userStates.size} estados de usuario cargados desde el disco.`);
-
-        const roleNow = (process.env.PROCESS_ROLE || 'all').toLowerCase();
-        if (roleNow !== 'api') {
-            const purgeNow = Date.now();
-            const MAX_PENDING_AGE_MS = 48 * 60 * 60 * 1000;
-            const MAX_PAYMENT_AGE_MS = 4 * 60 * 60 * 1000;
-            const pendingSet = new Set(['waiting_human', 'awaiting_payment_confirmation', 'waiting_admin_confirmation']);
-            let purgedCount = 0;
-            let remainingPending = 0;
-
-            for (const [uid, st] of userStates.entries()) {
-                if (!st) continue;
-                const stateStr = typeof st === 'object' ? st.state : st;
-                if (!pendingSet.has(stateStr)) continue;
-
-                const ts = typeof st === 'object'
-                    ? Number(st.lastMessageTime || st.lastUpdated || st.updatedAt || st.timestamp || st.mutedAt || 0)
-                    : 0;
-                const isBareDuplicate = !String(uid).includes('@') && userStates.has(`${uid}@c.us`);
-                const isExpiredGeneral = !ts || (purgeNow - ts) > MAX_PENDING_AGE_MS;
-                const isExpiredPayment = stateStr === 'awaiting_payment_confirmation' && (purgeNow - ts) > MAX_PAYMENT_AGE_MS;
-
-                if (isBareDuplicate || isExpiredGeneral || isExpiredPayment) {
-                    const baseObj = (typeof st === 'object' && st) ? { ...st } : {};
-                    userStates.set(uid, {
-                        ...baseObj,
-                        state: 'resolved',
-                        assignedAgent: null,
-                        resolvedAt: purgeNow,
-                        purgedReason: 'stale_auto_purge'
-                    });
-                    purgedCount++;
-                } else {
-                    remainingPending++;
-                }
-            }
-
-            if (purgedCount > 0) {
-                const serialized = JSON.stringify(Object.fromEntries(userStates), null, 2);
-                if (purgedCount >= 20) {
-                    try {
-                        fs.writeFileSync(path.join(__dirname, 'user_states.backup_pre_purge.json'), data, 'utf8');
-                    } catch (_) {}
-                }
-                const tmpFile = `${USER_STATES_FILE}.tmp`;
-                fs.writeFileSync(tmpFile, serialized, 'utf8');
-                fs.renameSync(tmpFile, USER_STATES_FILE);
-                console.log(`🧹 [Stale Purge] ${purgedCount} tickets obsoletos marcados como 'resolved' (restantes pendientes recientes: ${remainingPending}).`);
-            }
-        }
-    }
-} catch (e) {
-    console.error("[System] Error cargando user_states.json:", e.message);
-}
+// Cargar estados al iniciar y purgar obsoletos (en rol worker/all)
+userStates.loadFromDisk({ role: process.env.PROCESS_ROLE || 'all' });
 
 /**
- * Guarda los estados actuales en el disco de forma atómica y segura.
+ * Guarda los estados actuales en el disco de forma atómica y segura (delegado a userStateStore).
  */
-let _saveUserStatesTimer = null;
-let _isSavingUserStates = false;
-let _pendingSaveUserStates = false;
-
-async function _flushUserStatesToDisk() {
-    if (_isSavingUserStates) {
-        _pendingSaveUserStates = true;
-        return;
-    }
-    _isSavingUserStates = true;
-    try {
-        const obj = Object.fromEntries(userStates);
-        const tmpFile = `${USER_STATES_FILE}.${process.pid}.tmp`;
-        await fs.promises.writeFile(tmpFile, JSON.stringify(obj), 'utf8');
-        await fs.promises.rename(tmpFile, USER_STATES_FILE);
-    } catch (e) {
-        console.error("[System] Error guardando user_states.json:", e.message);
-    } finally {
-        _isSavingUserStates = false;
-        if (_pendingSaveUserStates) {
-            _pendingSaveUserStates = false;
-            setImmediate(_flushUserStatesToDisk);
-        }
-    }
-}
-
 function saveUserStates() {
-    if (_saveUserStatesTimer) return;
-    _saveUserStatesTimer = setTimeout(() => {
-        _saveUserStatesTimer = null;
-        _flushUserStatesToDisk();
-    }, 1000);
+    userStates.save();
 }
 
 /**
@@ -548,134 +438,11 @@ function saveUserStates() {
  * Elimina duplicados de memoria y de disco usando la tabla chats de MariaDB y userStates.
  */
 async function consolidateCanonicalUserStates() {
-    let mergedCount = 0;
-    const lidToPhoneMap = new Map();
-
-    // 1. Obtener mapeos desde MariaDB
-    try {
-        const [rows] = await pool.query("SELECT chat_id, customer_phone FROM chats WHERE customer_phone IS NOT NULL AND customer_phone != ''");
-        rows.forEach(r => {
-            const cleanPhone = r.customer_phone.replace(/\D/g, '');
-            if (cleanPhone && cleanPhone.length >= 10) {
-                const cleanLid = r.chat_id.replace(/\D/g, '');
-                lidToPhoneMap.set(cleanLid, cleanPhone);
-                lidToPhoneMap.set(r.chat_id, cleanPhone);
-            }
-        });
-    } catch (e) { }
-
-    // 2. Obtener mapeos desde userStates existentes
-    for (const [key, state] of userStates.entries()) {
-        if (!state) continue;
-        const cleanKey = key.replace(/\D/g, '');
-        const realPhone = state.realPhone ? String(state.realPhone).replace(/\D/g, '') : '';
-        const chatJid = state.chatJid ? String(state.chatJid).replace(/\D/g, '') : '';
-        
-        if (cleanKey.length >= 10 && cleanKey.length <= 12 && chatJid && chatJid.length > 12) {
-            lidToPhoneMap.set(chatJid, cleanKey);
-        }
-        if (realPhone && realPhone.length >= 10 && realPhone.length <= 12 && cleanKey.length > 12) {
-            lidToPhoneMap.set(cleanKey, realPhone);
-        }
-    }
-
-    // 3. Consolidar todas las entradas de userStates
-    for (const [key, state] of Array.from(userStates.entries())) {
-        if (!state) continue;
-        const cleanKey = key.replace(/\D/g, '');
-        const isLidKey = key.includes('@lid') || cleanKey.length > 12;
-
-        let realPhone = state.realPhone ? String(state.realPhone).replace(/\D/g, '') : '';
-        if ((!realPhone || realPhone === cleanKey) && isLidKey) {
-            realPhone = lidToPhoneMap.get(cleanKey) || lidToPhoneMap.get(key) || '';
-        }
-
-        if (isLidKey && realPhone && realPhone !== cleanKey) {
-            const canonicalKey = realPhone + '@c.us';
-            const existingCanonical = userStates.get(canonicalKey) || {};
-            const canonObj = typeof existingCanonical === 'object' ? existingCanonical : { state: existingCanonical };
-            const lidObj = typeof state === 'object' ? state : { state };
-
-            const canonResolved = canonObj.state === 'resolved';
-            const lidResolved = lidObj.state === 'resolved';
-            const canonResolvedAt = Number(canonObj.resolvedAt || 0);
-            const lidMsgTs = Number(lidObj.lastMessageTime || lidObj.lastHumanInteraction || lidObj.waitingTimestamp || lidObj.timestamp || 0);
-            const canonTs = Math.max(canonResolvedAt, Number(canonObj.lastMessageTime || 0), Number(canonObj.waitingTimestamp || 0), Number(canonObj.timestamp || 0));
-
-            let mergedState;
-            if (canonResolved && (!lidMsgTs || lidMsgTs <= canonResolvedAt)) {
-                // Preservar el estado resolved canónico si el LID no trae un mensaje entrante más reciente
-                mergedState = {
-                    ...lidObj,
-                    ...canonObj,
-                    state: 'resolved',
-                    resolvedAt: canonResolvedAt || Date.now(),
-                    realPhone,
-                    chatJid: key.includes('@lid') ? key : (canonObj.chatJid || lidObj.chatJid || `${cleanKey}@lid`)
-                };
-            } else if (lidResolved && !canonResolved && Number(lidObj.resolvedAt || 0) >= canonTs) {
-                mergedState = {
-                    ...canonObj,
-                    ...lidObj,
-                    state: 'resolved',
-                    realPhone,
-                    chatJid: key.includes('@lid') ? key : (lidObj.chatJid || canonObj.chatJid || `${cleanKey}@lid`)
-                };
-            } else if (canonTs > lidMsgTs && canonObj.state) {
-                mergedState = {
-                    ...lidObj,
-                    ...canonObj,
-                    realPhone,
-                    chatJid: key.includes('@lid') ? key : (canonObj.chatJid || lidObj.chatJid || `${cleanKey}@lid`)
-                };
-            } else {
-                mergedState = {
-                    ...canonObj,
-                    ...lidObj,
-                    realPhone,
-                    chatJid: key.includes('@lid') ? key : (lidObj.chatJid || canonObj.chatJid || `${cleanKey}@lid`)
-                };
-            }
-
-            userStates.set(canonicalKey, mergedState);
-            userStates.delete(key);
-            mergedCount++;
-        }
-    }
-
-    if (mergedCount > 0) {
-        console.log(`[Canonical Identity] 🔄 Consolidados ${mergedCount} estados LID duplicados en sus identidades canónicas reales.`);
-        saveUserStates();
-    }
+    return userStates.consolidateCanonicalIdentities(pool);
 }
 
 // Ejecutar consolidación inicial
 consolidateCanonicalUserStates().catch(err => console.error("[Canonical Identity Init]", err));
-
-// Sobrescribir Map.set y Map.delete para auto-guardar
-const originalSet = userStates.set.bind(userStates);
-userStates.set = function (key, value) {
-    if (value && typeof value === 'object' && value.state === 'waiting_human') {
-        if (!value.waitingTimestamp) {
-            value.waitingTimestamp = Date.now();
-        }
-        // Si entra en waiting_human y no tiene clientWaitingSince explicitamente en null (marcado por intervencion saliente manual del asesor),
-        // asegurar que clientWaitingSince esté activo para que aparezca de inmediato en Tickets Libres del panel
-        if (!value.clientWaitingSince && value.clientWaitingSince !== null) {
-            value.clientWaitingSince = Date.now();
-        }
-    }
-    const result = originalSet(key, value);
-    saveUserStates();
-    return result;
-};
-
-const originalDelete = userStates.delete.bind(userStates);
-userStates.delete = function (key) {
-    const result = originalDelete(key);
-    saveUserStates();
-    return result;
-};
 
 const pendingConfirmations = new Map();
 global.pendingConfirmations = pendingConfirmations;
@@ -3251,58 +3018,7 @@ app.get('/api/admin/tickets', async (req, res) => {
  * manejando variantes con o sin '+', '@c.us', '@lid', números de 10 dígitos o con prefijo de país.
  */
 function findUserStateKeys(phone) {
-    if (!phone) return [];
-    const raw = String(phone).trim();
-    const cleanPhone = raw.replace(/@c\.us|@lid/g, '').replace(/\D/g, '');
-    const last10 = cleanPhone.length >= 10 ? cleanPhone.slice(-10) : cleanPhone;
-    const normalized57 = last10.length === 10 ? '57' + last10 : cleanPhone;
-
-    const matchedKeys = new Set();
-
-    // 1. Coincidencias directas con variantes estándar
-    const directCandidates = [
-        raw,
-        cleanPhone + '@c.us',
-        cleanPhone + '@lid',
-        normalized57 + '@c.us',
-        normalized57 + '@lid',
-        last10 + '@c.us'
-    ];
-    for (const c of directCandidates) {
-        if (userStates.has(c)) {
-            matchedKeys.add(c);
-        }
-    }
-
-    // 2. Búsqueda exhaustiva en userStates por realPhone, phone, chatJid o dígitos de la clave
-    const targetVariants = [cleanPhone, normalized57, last10].filter(v => v && v.length >= 7);
-    for (const [sKey, sVal] of userStates.entries()) {
-        if (matchedKeys.has(sKey)) continue;
-        const sClean = sKey.replace(/\D/g, '');
-        const sReal = sVal && sVal.realPhone ? String(sVal.realPhone).replace(/\D/g, '') : '';
-        const sPhone = sVal && sVal.phone ? String(sVal.phone).replace(/\D/g, '') : '';
-        const sChatJid = sVal && sVal.chatJid ? String(sVal.chatJid).replace(/\D/g, '') : '';
-
-        for (const v of targetVariants) {
-            if (
-                sClean === v ||
-                sReal === v ||
-                sPhone === v ||
-                sChatJid === v ||
-                (v.length >= 10 && (sClean.endsWith(v.slice(-10)) || sReal.endsWith(v.slice(-10)) || sPhone.endsWith(v.slice(-10))))
-            ) {
-                matchedKeys.add(sKey);
-                break;
-            }
-        }
-    }
-
-    // 3. Fallback canónico si no existía ninguna clave previa
-    if (matchedKeys.size === 0) {
-        matchedKeys.add(normalized57 ? normalized57 + '@c.us' : (cleanPhone ? cleanPhone + '@c.us' : raw));
-    }
-
-    return Array.from(matchedKeys);
+    return userStates.findKeysForPhone(phone);
 }
 
 function resolveClaimedTimestamp(prevState) {
