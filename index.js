@@ -7380,13 +7380,24 @@ async function processAccountVerificationCode(message, userId, targetAccount, re
 
                     const rpaResult = await Promise.race([
                         runRpaRecipe(recipeJson, rpaVariables),
-                        new Promise((_, reject) => setTimeout(() => reject(new Error('Timeout ejecutando receta RPA (75s)')), 75000))
+                        new Promise((_, reject) => setTimeout(() => reject(new Error('Timeout ejecutando receta RPA (50s)')), 50000))
                     ]);
 
                     if (rpaResult && rpaResult.success && rpaResult.data) {
-                        const extractedCode = Object.values(rpaResult.data).find(v => v && v.toString().trim().length >= 4);
+                        const rawValues = Object.values(rpaResult.data)
+                            .filter(v => v !== null && v !== undefined)
+                            .map(v => v.toString().trim())
+                            .filter(Boolean);
+                        const notRequestedMsg = rawValues.find(v => /no ha solicitado el c[oó]digo|[uú]ltimos 20 min/i.test(v));
+                        if (notRequestedMsg) {
+                            await safeReply(message, `🤖 Para obtener tu código de *${streamingName}* (${accountEmail}), primero solicita el código desde tu dispositivo y vuelve a escribirme en unos segundos.`, userId);
+                            userStates.delete(userId);
+                            return;
+                        }
+                        const codeCandidate = rawValues.find(v => !/⚠️|error|timeout|fall[oó]|no pediste/i.test(v) && /\b\d{4,8}\b/.test(v));
+                        const extractedCode = codeCandidate ? codeCandidate.match(/\b\d{4,8}\b/)[0] : null;
                         if (extractedCode) {
-                            const sent = await safeReply(message, `🤖 🔐 *Tu código de acceso para ${streamingName}:* 🚀\n\n🔢 Código: *${extractedCode.toString().trim()}*\n\n_Úsalo pronto para iniciar sesión en tu dispositivo._`, userId);
+                            const sent = await safeReply(message, `🤖 🔐 *Tu código de acceso para ${streamingName}:* 🚀\n\n🔢 Código: *${extractedCode}*\n\n_Úsalo pronto para iniciar sesión en tu dispositivo._`, userId);
                             if (sent !== false) {
                                 userStates.delete(userId);
                                 return;

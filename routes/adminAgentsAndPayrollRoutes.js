@@ -446,15 +446,18 @@ async function runRpaRecipe(recipe, variables = {}, jobId = null) {
                 case 'wait_selector': {
                     const nextStep = recipe.steps[stepIdx + 1];
                     const canFallbackToExtract = Boolean(step.optional) || (nextStep && nextStep.action === 'extract_text');
+                    const waitTimeoutMs = canFallbackToExtract
+                        ? Math.min(getTimeout(25000), 25000)
+                        : getTimeout(60000);
                     try {
-                        await waitForSmartSelector(step.selector, getTimeout(60000));
+                        await waitForSmartSelector(step.selector, waitTimeoutMs);
                         lastWaitSelectorFailed = false;
                     } catch (waitErr) {
                         if (!canFallbackToExtract) {
                             throw waitErr;
                         }
                         lastWaitSelectorFailed = true;
-                        console.warn(`[RPA Runner] wait_selector (${step.selector}) agotó el tiempo (${waitErr.message}). Continuando hacia extract_text con fallback inteligente.`);
+                        console.warn(`[RPA Runner] wait_selector (${step.selector}) agotó el tiempo (${waitTimeoutMs}ms: ${waitErr.message}). Continuando hacia extract_text con fallback inteligente.`);
                     }
                     break;
                 }
@@ -561,6 +564,25 @@ async function runRpaRecipe(recipe, variables = {}, jobId = null) {
                             10000,
                             'extracción final de texto'
                         );
+
+                        if (!extracted) {
+                            try {
+                                const debugPreview = await withTimeout(
+                                    page.evaluate(() => {
+                                        const raw = (document.body && document.body.innerText) ? document.body.innerText : '';
+                                        return {
+                                            url: window.location.href,
+                                            snippet: raw.replace(/\s+/g, ' ').trim().slice(0, 350)
+                                        };
+                                    }),
+                                    5000,
+                                    'diagnóstico texto vacío'
+                                );
+                                console.warn(`[RPA Runner] extract_text fallback sin código. URL=${debugPreview.url} | Texto="${debugPreview.snippet}"`);
+                            } catch (dbgErr) {
+                                console.warn(`[RPA Runner] No se pudo capturar texto diagnóstico: ${dbgErr.message}`);
+                            }
+                        }
                     }
 
                     results[step.save_as || 'extracted'] = extracted;
