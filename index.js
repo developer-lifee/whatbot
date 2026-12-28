@@ -87,6 +87,8 @@ function isAutomatedOrBroadcastMessage(msg) {
         body.includes('enlace temporal de hogar') ||
         body.includes('te informo que tu cuenta vence') ||
         body.includes('sheerit te informa que tu cuenta vence') ||
+        body.includes('sheerit te informa que tu cuenta venció') ||
+        body.includes('por disponibilidad de cupo, nos podría confirmar si deseas renovar o ceder el cupo') ||
         body.includes('sheerit te informa realizar el pago') ||
         body.includes('te recomiendo usar la llave') ||
         body.includes('¿en qué plataforma o servicio estás interesad@ hoy?') ||
@@ -7512,7 +7514,7 @@ async function hasRecentHumanMessage(message, limit = 15) {
         const closingKeywords = ['oki', 'ok', 'con gusto', 'a la orden', 'listo', 'de nada', 'feliz dia', 'feliz noche', 'hasta luego', 'que disfrutes', 'perfecto', 'dale', 'vale'];
 
         for (const m of msgs) {
-            if (m.fromMe && !m.body.includes('🤖')) {
+            if (m.fromMe && !m.body.includes('🤖') && !isAutomatedOrBroadcastMessage(m)) {
                 const diffHours = (nowSec - m.timestamp) / 3600;
                 // Si pasaron más de 30 minutos, ya no hay una conversación humana activa en tiempo real
                 if (diffHours > 0.5) continue;
@@ -12574,7 +12576,7 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
                     try {
                         const chat = await message.getChat();
                         const recentMsgs = await chat.fetchMessages({ limit: 15 });
-                        const lastHumanMsg = [...recentMsgs].reverse().find(m => m.fromMe && m.body && !m.body.includes('🤖'));
+                        const lastHumanMsg = [...recentMsgs].reverse().find(m => m.fromMe && m.body && !m.body.includes('🤖') && !isAutomatedOrBroadcastMessage(m));
                         if (lastHumanMsg) {
                             const lastHumanTimeMs = lastHumanMsg.timestamp * 1000;
                             const timeSinceLastHumanMs = Date.now() - lastHumanTimeMs;
