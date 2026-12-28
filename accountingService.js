@@ -529,7 +529,14 @@ async function recordAccountRenewal(data) {
         if (rowEmail !== targetEmailNorm) return false;
         if (cleanPlat) {
           const rowPlatKey = typeof normalizePlatformKey === 'function' ? normalizePlatformKey(c.Streaming || '') : (c.Streaming || '').toLowerCase();
-          return rowPlatKey === targetPlatKey || (targetPlatKey === 'NETFLIX' && rowPlatKey === 'NETFLIX EXTRA');
+          return (
+            rowPlatKey === targetPlatKey ||
+            (targetPlatKey === 'NETFLIX' && rowPlatKey === 'NETFLIX EXTRA') ||
+            (targetPlatKey === 'SPOTIFY' && rowPlatKey === 'SPOTIFY OWNER') ||
+            (targetPlatKey === 'SPOTIFY OWNER' && rowPlatKey === 'SPOTIFY') ||
+            (targetPlatKey === 'YOUTUBE' && rowPlatKey === 'YOUTUBE OWNER') ||
+            (targetPlatKey === 'YOUTUBE OWNER' && rowPlatKey === 'YOUTUBE')
+          );
         }
         return true;
       });
