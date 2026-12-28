@@ -8652,8 +8652,12 @@ REGLAS:
         let isBotSolvable = false;
         const isNonAudioMedia = Boolean(message.hasMedia && message.type !== 'ptt' && message.type !== 'audio');
         if (isNonAudioMedia) {
-            isBotSolvable = true;
-            console.log(`[BOT MUTE BYPASS] Imagen/media detectada para @${userId}. Permitiendo análisis visual del bot aunque haya asesor activo.`);
+            if (minsSinceHumanRaw < 5) {
+                console.log(`[BOT MUTE ACTIVE] Imagen/media recibida para @${userId}, pero un asesor intervino hace ${minsSinceHumanRaw.toFixed(1)} min (<5 min). Manteniendo silencio estricto.`);
+            } else {
+                isBotSolvable = true;
+                console.log(`[BOT MUTE BYPASS] Imagen/media detectada para @${userId}. Permitiendo análisis visual del bot aunque haya asesor activo.`);
+            }
         } else {
             try {
                 const { detectInitialIntent } = require('./aiService');
@@ -10361,7 +10365,21 @@ REGLAS:
     }
 
     // --- GENERAL CODE INTERCEPTOR (Netflix, Disney+, Max, Amazon, GPT, Apple, etc.) ---
-    async function tryHandleVerificationCodeRequest(rawInputText, hasVisualMedia = false, isCodeScreenFromImage = false, codeScreenMeta = null) {
+    async function tryHandleVerificationCodeRequest(rawInputText, hasVisualMedia = false, isCodeScreenFromImage = false, codeScreenMeta = null, processingStartTs = null) {
+        const hasAdvisorIntervenedSinceStart = () => {
+            if (!processingStartTs) return false;
+            const latestStates = [userStates.get(userId), cleanPhoneJid ? userStates.get(cleanPhoneJid) : null].filter(Boolean);
+            return latestStates.some(st =>
+                typeof st === 'object' && (
+                    st.botMuted === true ||
+                    (st.lastHumanInteraction && st.lastHumanInteraction >= processingStartTs)
+                )
+            );
+        };
+        if (hasAdvisorIntervenedSinceStart()) {
+            console.log(`[BOT MUTE GUARD] Abortando tryHandleVerificationCodeRequest para @${userId}: asesor intervino durante el procesamiento.`);
+            return true;
+        }
         const lowerBody = String(rawInputText || '').trim().toLowerCase();
         const hasConfirmedCodeScreen = Boolean(isCodeScreenFromImage && codeScreenMeta && (codeScreenMeta.screenStage === 'pre_otp_action' || codeScreenMeta.screenStage === 'awaiting_code_input'));
         if (!lowerBody && !hasConfirmedCodeScreen) return false;
@@ -10375,6 +10393,10 @@ REGLAS:
             try {
                 const { getAccountsByPhone } = require('./apiService');
                 const preAccounts = await getAccountsByPhone(realPhone, foundName).catch(() => []);
+                if (hasAdvisorIntervenedSinceStart()) {
+                    console.log(`[BOT MUTE GUARD] Abortando respuesta pre_otp_action para @${userId}: asesor intervino durante la consulta de cuentas.`);
+                    return true;
+                }
                 const matchedAcc = prePlat
                     ? (preAccounts || []).find(a => (a.Streaming || '').toLowerCase().includes(prePlat))
                     : null;
@@ -10707,6 +10729,7 @@ REGLAS:
 
         // --- INTERCEPTOR GLOBAL DE PAGOS ---
         if (mediaData.length > 0) {
+            const mediaProcessingStartTs = Date.now();
             const batchText = messages.map(m => m.body).filter(b => b).join('\n');
             const receiptContext = `[TEXTO EN ESTE LOTE: ${batchText}]\n\n${history}`;
             const checks = [];
@@ -10738,7 +10761,9 @@ REGLAS:
                     inferredPlatform: validChecks.map(c => c.inferredPlatform).find(Boolean) || validChecks[0].inferredPlatform || null
                 };
             }
-            const rawCodeScreenCheck = checks.find(c => c && c.isCodeScreen === true) || null;
+            const codeScreenChecks = checks.filter(c => c && c.isCodeScreen === true);
+            const awaitingCodeChecks = codeScreenChecks.filter(c => c.screenStage === 'awaiting_code_input');
+            const rawCodeScreenCheck = (awaitingCodeChecks.length > 0 ? awaitingCodeChecks[awaitingCodeChecks.length - 1] : codeScreenChecks[codeScreenChecks.length - 1]) || null;
             const credentialErrorCheck = checks.find(c => c && c.isCredentialError === true) || null;
             const codeScreenPlatform = (rawCodeScreenCheck && rawCodeScreenCheck.inferredPlatform) || (credentialErrorCheck && credentialErrorCheck.inferredPlatform) || checks.map(c => c && c.inferredPlatform).find(Boolean) || check.inferredPlatform || '';
             const combinedProfileOcrText = `${cleanBody || ''} ${rawCodeScreenCheck?.ocrDescription || ''} ${check?.ocrDescription || ''}`.toLowerCase();
@@ -10760,8 +10785,19 @@ REGLAS:
             console.log(`[PAYMENT INTERCEPTOR DEBUG] Result check: isReceipt=${check.isReceipt}, isCodeScreen=${hasCodeScreenImage}, isCredentialError=${Boolean(credentialErrorCheck)}, stage=${codeScreenMeta?.screenStage || 'n/a'}, amount=${check.amount}, bank=${check.bank}, platform=${codeScreenPlatform || check.inferredPlatform}, receipts=${Array.isArray(check.receipts) ? check.receipts.length : 1}`);
 
             if (!check.isReceipt && !isCredentialOrNonOtpScreen && (cleanBody || hasCodeScreenImage)) {
+                const latestStatesAfterOcr = [userStates.get(userId), cleanPhoneJid ? userStates.get(cleanPhoneJid) : null].filter(Boolean);
+                const advisorIntervenedDuringOcr = latestStatesAfterOcr.some(st =>
+                    typeof st === 'object' && (
+                        st.botMuted === true ||
+                        (st.lastHumanInteraction && st.lastHumanInteraction >= mediaProcessingStartTs)
+                    )
+                );
+                if (advisorIntervenedDuringOcr) {
+                    console.log(`[BOT MUTE GUARD] Abortando respuesta de código/OCR para @${userId}: asesor intervino durante el análisis de imágenes.`);
+                    return;
+                }
                 const codeInputText = [cleanBody, codeScreenPlatform].filter(Boolean).join(' ').trim();
-                if (await tryHandleVerificationCodeRequest(codeInputText, true, hasCodeScreenImage, codeScreenMeta)) {
+                if (await tryHandleVerificationCodeRequest(codeInputText, true, hasCodeScreenImage, codeScreenMeta, mediaProcessingStartTs)) {
                     return;
                 }
             }
