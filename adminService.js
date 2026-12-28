@@ -1020,45 +1020,90 @@ async function getUpcomingExpirationsReport(targetEmailsArray = null) {
     try {
         const data = await fetchCustomersData();
 
-        // 1. Filtrar por fecha y por la regla de cuentas propias (incluyendo Spotify para evitar cortes en cuentas propias)
-        const upcoming = data.filter(c => {
+        const normalizePlatform = (raw) => {
+            const upper = (raw || "Servicio").toString().toUpperCase().trim();
+            return upper.includes('SPOTIFY') ? 'SPOTIFY' : upper;
+        };
+
+        const formatDateYMD = (d) => {
+            const y = d.getFullYear();
+            const m = String(d.getMonth() + 1).padStart(2, '0');
+            const day = String(d.getDate()).padStart(2, '0');
+            return `${y}-${m}-${day}`;
+        };
+
+        // 1. Calcular fecha máxima de vencimiento por cuenta y plataforma normalizada sobre TODO Excel
+        const accountMap = new Map();
+        data.forEach(c => {
+            const emailRaw = (c.correo || "Sin Correo").toString().trim();
+            const emailLower = emailRaw.toLowerCase();
+            const displayStreaming = normalizePlatform(c.Streaming || c.Plataforma);
+            const key = `${emailLower}|${displayStreaming}`;
             const expDate = getJsDateFromExcel(c.vencimiento);
-            const isWithinWindow = expDate && expDate >= startDate && expDate <= endDate;
-            if (!isWithinWindow) return false;
+            if (!expDate) return;
 
-            const clientEmail = (c.correo || "").toString().toLowerCase().trim();
-            const streamingUpper = (c.Streaming || c.Plataforma || "").toString().toUpperCase().trim();
-            const isSpotify = streamingUpper.includes('SPOTIFY');
-            
-            // En reporte interno (targetEmailsArray === null), incluir siempre cuentas de Spotify aunque el correo esté en managedEmails
-            if (managedEmails.includes(clientEmail) && !(!targetEmailsArray && isSpotify)) return false;
-
-            // If a specific list of provider emails is requested, restrict strictly to it
-            if (targetEmailsArray && !targetEmailsArray.includes(clientEmail)) {
-                return false;
-            }
-
-            return true;
-        });
-
-        if (upcoming.length === 0) return "No hay vencimientos programados para el periodo reportado. ✅";
-
-        // 2. Agrupar por correo para evitar duplicados (normalizando SPOTIFY OWNER -> SPOTIFY)
-        const uniqueAccounts = new Map();
-        upcoming.forEach(c => {
-            const email = (c.correo || "Sin Correo").trim();
-            const streaming = (c.Streaming || c.Plataforma || "Servicio").toUpperCase().trim();
-            const displayStreaming = streaming.includes('SPOTIFY') ? 'SPOTIFY' : streaming;
-            const key = `${email.toLowerCase()}|${displayStreaming}`;
-
-            if (!uniqueAccounts.has(key)) {
-                uniqueAccounts.set(key, {
-                    email,
+            const existing = accountMap.get(key);
+            if (!existing || expDate > existing.expDate) {
+                accountMap.set(key, {
+                    email: emailRaw,
+                    emailLower,
                     streaming: displayStreaming,
-                    vencimiento: c.vencimiento
+                    expDate,
+                    vencimiento: formatDateYMD(expDate)
                 });
             }
         });
+
+        // 2. Cruzar con account_renewals en MariaDB para descartar cuentas ya renovadas
+        try {
+            const { pool } = require('./database');
+            const [renewals] = await pool.query(
+                `SELECT LOWER(TRIM(account_email)) AS email, UPPER(TRIM(platform)) AS platform, MAX(expiration_date) AS max_exp
+                 FROM account_renewals
+                 WHERE expiration_date IS NOT NULL
+                 GROUP BY LOWER(TRIM(account_email)), UPPER(TRIM(platform))`
+            );
+            renewals.forEach(r => {
+                const emailLower = (r.email || '').toLowerCase().trim();
+                if (!emailLower || !r.max_exp) return;
+                const displayStreaming = normalizePlatform(r.platform);
+                const key = `${emailLower}|${displayStreaming}`;
+                const dbDateRaw = r.max_exp instanceof Date ? formatDateYMD(r.max_exp) : String(r.max_exp).slice(0, 10);
+                const dbExpDate = getJsDateFromExcel(dbDateRaw);
+                if (!dbExpDate) return;
+
+                const existing = accountMap.get(key);
+                if (existing && dbExpDate > existing.expDate) {
+                    existing.expDate = dbExpDate;
+                    existing.vencimiento = formatDateYMD(dbExpDate);
+                }
+            });
+        } catch (dbErr) {
+            console.error("Warning: no se pudo consultar account_renewals para filtrar vencimientos:", dbErr.message);
+        }
+
+        // 3. Filtrar usando únicamente la fecha de vencimiento efectiva más reciente
+        const uniqueAccounts = new Map();
+        accountMap.forEach((acc, key) => {
+            const isWithinWindow = acc.expDate >= startDate && acc.expDate <= endDate;
+            if (!isWithinWindow) return;
+
+            const isSpotify = acc.streaming.includes('SPOTIFY');
+
+            // En reporte interno (targetEmailsArray === null), incluir siempre cuentas de Spotify aunque el correo esté en managedEmails
+            if (managedEmails.includes(acc.emailLower) && !(!targetEmailsArray && isSpotify)) return;
+
+            // If a specific list of provider emails is requested, restrict strictly to it
+            if (targetEmailsArray && !targetEmailsArray.includes(acc.emailLower)) return;
+
+            uniqueAccounts.set(key, {
+                email: acc.email,
+                streaming: acc.streaming,
+                vencimiento: acc.vencimiento
+            });
+        });
+
+        if (uniqueAccounts.size === 0) return "No hay vencimientos programados para el periodo reportado. ✅";
 
         let report = `📅 *VENCIMIENTOS PRÓXIMOS (Ventana extendida)*\n\n`;
         uniqueAccounts.forEach(acc => {

@@ -307,10 +307,10 @@ function initDailyAutomation(client, userStates, pendingConfirmations, groupId, 
             if (chat) {
                 await chat.sendMessage(`🤖 *REPORTE AUTOMÁTICO DE LAS 12:00 PM (MEDIODÍA)*\n\n${report}`);
             }
-            
-            // Notificamos al proveedor de forma automática
+
+            // Notificamos al proveedor reutilizando el cruce contra account_renewals y fecha máxima en getUpcomingExpirationsReport
             await notifyProviderExpiringAccounts(client);
-            
+
         } catch (err) {
             console.error('❌ Error en tarea automática de las 12:00 PM:', err);
         }
