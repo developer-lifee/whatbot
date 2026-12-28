@@ -12759,13 +12759,48 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
                 console.log(`[Cierre] Guard Colombia: '${_cancelMsgText}' interpretado como promesa de pago (no cancelación) para ${userId}.`);
                 detection.intent = 'cierre';
             }
+            // Guard defensivo: no renovación parcial (ej. 'Solo renové Netflix\nGracias')
+            const _partialRenewMatch = _cancelMsgText.match(/\b(?:solo|s[oó]lo|solamente|[uú]nicamente)\s+(?:renov[eé]|renuevo|voy\s+a\s+renovar|pagu[eé]|pago|sigo\s+con|contin[uú]o\s+con|me\s+quedo\s+con)\s+([a-záéíóúñ0-9\s,+y/]+?)(?:[.,;!\n]|\bgracias\b|\bya\b|\bpor\s+ahora\b|$)/i);
+            const _isPartialNonRenewal = Boolean(_partialRenewMatch && userAccounts && userAccounts.length > 1);
+            if (_isPartialNonRenewal && ['cierre', 'desconocido', 'renovar', 'pagar', 'duda_contexto'].includes(detection.intent)) {
+                console.log(`[Cierre] Guard no renovación parcial: '${_cancelMsgText}' reclasificado de '${detection.intent}' a 'cancelar' para ${userId}.`);
+                detection.intent = 'cancelar';
+            }
             if (detection.intent === 'cancelar') {
                 console.log(`[Cierre] Intent 'cancelar' detectado para ${userId}. Pidiendo razón de churn.`);
 
                 let rowsToCancel = [];
                 if (userAccounts && userAccounts.length > 0) {
                     let targetAccounts = [];
-                    if (detection.detectedPlatform) {
+                    if (_isPartialNonRenewal) {
+                        const renewedTokens = String(_partialRenewMatch[1] || '')
+                            .split(/\s*(?:,|\/|;|\by\b|\be\b|\+)\s*/i)
+                            .map(t => t.toLowerCase().replace(/[^a-z0-9]/g, ''))
+                            .filter(t => t.length >= 2);
+                        const otherAccounts = userAccounts.filter(a => {
+                            const st = (a.Streaming || "").toLowerCase().replace(/[^a-z0-9]/g, '');
+                            return st && !renewedTokens.some(tok => st.includes(tok) || tok.includes(st));
+                        });
+                        if (otherAccounts.length === 1) {
+                            targetAccounts = [otherAccounts[0]];
+                        } else if (otherAccounts.length > 1) {
+                            const parseExpMsPartial = (acc) => {
+                                const raw = String(acc.vencimiento || acc.Columna4 || acc.deben || '').trim();
+                                if (!raw) return Infinity;
+                                const iso = raw.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+                                if (iso) return new Date(Number(iso[1]), Number(iso[2]) - 1, Number(iso[3])).getTime();
+                                const dmy = raw.match(/^(\d{1,2})[\/-](\d{1,2})[\/-](\d{2,4})/);
+                                if (dmy) {
+                                    const yr = dmy[3].length === 2 ? 2000 + Number(dmy[3]) : Number(dmy[3]);
+                                    return new Date(yr, Number(dmy[2]) - 1, Number(dmy[1])).getTime();
+                                }
+                                const parsed = Date.parse(raw);
+                                return Number.isNaN(parsed) ? Infinity : parsed;
+                            };
+                            const dueOthers = otherAccounts.filter(acc => (parseExpMsPartial(acc) - Date.now()) <= (3 * 24 * 60 * 60 * 1000));
+                            targetAccounts = dueOthers.length > 0 ? dueOthers : otherAccounts;
+                        }
+                    } else if (detection.detectedPlatform) {
                         const tokens = String(detection.detectedPlatform)
                             .split(/\s*(?:,|\/|;|\by\b|\be\b)\s*/i)
                             .map(t => t.toLowerCase().replace(/[^a-z0-9]/g, ''))
