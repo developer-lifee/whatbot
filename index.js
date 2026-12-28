@@ -3571,10 +3571,10 @@ app.post('/api/admin/tickets/resolve', async (req, res) => {
 
         for (const k of keysToClean) {
             if (!k || k === canonicalKey) continue;
-            originalDelete(k);
+            userStates.delete(k);
         }
 
-        originalSet(canonicalKey, {
+        userStates.set(canonicalKey, {
             ...mergedMeta,
             state: 'resolved',
             agent: agentName,
