@@ -7078,6 +7078,36 @@ async function processAccountVerificationCode(message, userId, targetAccount, re
                         return { ...c, code: validClaudeCode };
                     }).filter(c => c.link || c.code || /claude|anthropic/i.test(`${c.subject || ''} ${c.snippet || ''}`));
 
+                    // Descartar enlaces mágicos de Claude ya abiertos/consumidos (hits > 0) para no entregar enlaces caducados
+                    const totalClaudeCandidates = codes.length;
+                    try {
+                        const shortener = require('./urlShortenerService');
+                        const checkConsumed = (targetUrl) => {
+                            if (!targetUrl) return false;
+                            if (typeof shortener.isUrlConsumed === 'function') return Boolean(shortener.isUrlConsumed(targetUrl));
+                            if (typeof shortener.hasHits === 'function') return Boolean(shortener.hasHits(targetUrl));
+                            return false;
+                        };
+                        codes = codes.filter(c => {
+                            if (c.code) return true;
+                            if (c.link && checkConsumed(c.link)) return false;
+                            return true;
+                        });
+                    } catch (_) {}
+
+                    if (totalClaudeCandidates > 0 && codes.length === 0) {
+                        const usedLinkMsg = `⚠️ El último enlace de acceso de *${streamingName}* que llegó al correo ya fue abierto/usado y Claude solo permite usar cada enlace una vez.\n\nPor favor presiona *"Reenviar código"* en Claude, espera unos segundos y vuelve a escribirme *código* para enviarte un enlace nuevo. 😊`;
+                        if (!message.isWebRequest) {
+                            await safeReply(message, usedLinkMsg, userId);
+                        }
+                        userStates.delete(userId);
+                        return {
+                            success: false,
+                            linkExpired: true,
+                            message: `El último enlace de ${streamingName} ya fue usado. Solicita uno nuevo en Claude.`
+                        };
+                    }
+
                     codes.sort((a, b) => {
                         const aScore = (a.link ? 2 : 0) + (a.code ? 1 : 0);
                         const bScore = (b.link ? 2 : 0) + (b.code ? 1 : 0);
@@ -7263,7 +7293,16 @@ async function processAccountVerificationCode(message, userId, targetAccount, re
                             recentlySentCodes.set(hintKey, nowMs);
                             let hintMsg = '';
                             if (isClaude && deliveredLink) {
-                                hintMsg = `🤖 Tu código de 6 dígitos de *${streamingName}* está dentro del enlace que te acabamos de enviar:\n👉 ${deliveredLink}\n\nÁbrelo en tu navegador para ver el código o iniciar sesión. Si ya venció, presiona *"Reenviar código"* en Claude y vuelve a escribirme.`;
+                                let wasAlreadyOpened = false;
+                                try {
+                                    const shortener = require('./urlShortenerService');
+                                    const shortCode = String(deliveredLink).split('/l/')[1]?.split(/[?#]/)[0];
+                                    const rec = shortCode && typeof shortener.getUrlRecord === 'function' ? shortener.getUrlRecord(shortCode) : null;
+                                    wasAlreadyOpened = Boolean(rec && Array.isArray(rec.hits) && rec.hits.length > 0);
+                                } catch (_) {}
+                                hintMsg = wasAlreadyOpened
+                                    ? `⚠️ El enlace anterior de *${streamingName}* ya fue abierto y Claude solo permite un único uso.\n\nPor favor presiona *"Reenviar código"* en Claude, espera unos segundos y vuelve a escribirme *código* para enviarte uno nuevo. 😊`
+                                    : `🤖 El último enlace disponible de *${streamingName}* es el que te acabamos de enviar. Si no te deja ingresar o ya venció, presiona *"Reenviar código"* en Claude y vuelve a escribirme.`;
                             } else if (deliveredLink) {
                                 hintMsg = `🤖 Ese enlace que te acabamos de enviar (${deliveredLink}) sigue siendo el más reciente para *${streamingName}*. Si necesitas uno nuevo, presiona *"Reenviar"* en tu pantalla y vuelve a escribirme.`;
                             } else if (latest.code) {

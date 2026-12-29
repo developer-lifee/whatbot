@@ -615,6 +615,11 @@ async function findRecentCodes(email, toleranceMinutes = 10, searchQuery = '', s
             messages.map(m => gmail.users.messages.get({ userId: 'me', id: m.id }).catch(() => null))
         );
 
+        let urlShortener = null;
+        try {
+            urlShortener = require('./urlShortenerService');
+        } catch (_) {}
+
         const codesFound = [];
 
         for (const fullMsg of fullMsgs) {
@@ -759,15 +764,37 @@ async function findRecentCodes(email, toleranceMinutes = 10, searchQuery = '', s
                 continue;
             }
 
+            let isConsumed = false;
+            if (isClaudeMail && link && urlShortener) {
+                try {
+                    if (typeof urlShortener.isUrlConsumed === 'function') {
+                        isConsumed = Boolean(urlShortener.isUrlConsumed(link));
+                    } else if (typeof urlShortener.hasHits === 'function') {
+                        isConsumed = Boolean(urlShortener.hasHits(link));
+                    }
+                } catch (_) {}
+            }
+
             codesFound.push({
                 id: fullMsg.data.id,
                 subject: decodedSubject,
                 snippet: decodedSnippet.substring(0, 150),
                 code,
                 link,
+                isConsumed,
+                internalDate,
                 time: Math.round(diffMinutes)
             });
         }
+
+        // Priorizar siempre enlaces no consumidos y correos más recientes
+        codesFound.sort((a, b) => {
+            if (Boolean(a.isConsumed) !== Boolean(b.isConsumed)) {
+                return a.isConsumed ? 1 : -1;
+            }
+            return (b.internalDate || 0) - (a.internalDate || 0);
+        });
+
         return codesFound;
     } catch (error) {
         console.error('❌ Error en findRecentCodes:', error.message);
