@@ -1274,6 +1274,46 @@ test('fallbackEscalationService y aiTicketClassificationService exportan factori
   assert.equal(indexSrc.includes('async function updateAiTicketsClassification('), false);
 });
 
+// --- 28. Strangler Fig: jidResolutionService + supportQueueService ---
+test('supportQueueService: filtra respuestas vacías/emoji, omite tardías y descarta lotes vacíos', async () => {
+  const { createSupportQueueService } = require('../services/supportQueueService');
+  const { createJidResolver } = require('../services/jidResolutionService');
+  const sent = [];
+  const processed = [];
+  const queues = new Map();
+  const svc = createSupportQueueService({
+    messageQueues: queues,
+    processIncomingMessage: async (batch) => processed.push(batch),
+    safeSendOverride: async (_m, content, uid) => { sent.push({ uid, content }); return true; }
+  });
+
+  // Omitir vacío / solo emoji
+  assert.equal(await svc.safeReply({}, '🤖👍 ', '573001112233@c.us'), null);
+  assert.equal(sent.length, 0);
+
+  // Omitir tardía si hay mensaje nuevo en cola
+  queues.set('573001112233@c.us', { messages: [{ body: 'otro' }] });
+  assert.equal(await svc.safeReply({}, 'Respuesta vieja', '573001112233@c.us'), null);
+  assert.equal(sent.length, 0);
+
+  // Enviar cuando cola está limpia
+  queues.delete('573001112233@c.us');
+  assert.equal(await svc.safeReply({}, 'Hola mundo', '573001112233@c.us'), true);
+  assert.equal(sent.length, 1);
+
+  // Descartar lote sin contenido accionable
+  await svc.addToGlobalProcessingQueue('573001112233@c.us', [{ type: 'e2e_notification', body: '' }]);
+  assert.equal(svc.getQueueLength(), 0);
+  assert.equal(processed.length, 0);
+
+  const resolver = createJidResolver({ getClient: () => null, userStates: createUserStateStore({ autoSave: false }) });
+  assert.equal(typeof resolver.resolveJidForPhone, 'function');
+
+  const indexSrc = fs.readFileSync(path.join(ROOT_DIR, 'index.js'), 'utf8');
+  assert.ok(indexSrc.includes('./services/jidResolutionService'));
+  assert.ok(indexSrc.includes('./services/supportQueueService'));
+});
+
 async function main() {
   const startedAt = Date.now();
   let passed = 0;
