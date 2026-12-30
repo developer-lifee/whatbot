@@ -2487,16 +2487,7 @@ registerAdminTicketRoutes(app, {
     updateAiTicketsClassification,
     probablyFinishedTickets,
     aiTicketsSummaries,
-    getQueuePosition,
-    getAccountsByPhone,
-    fetchRawData,
-    updateExcelData,
-    getJsDateFromExcel,
-    getTodayInBogota,
     processIncomingMessage,
-    resolveRealPhoneFromJid,
-    saveLidPhoneMapping,
-    searchContactByPhone,
     activeProcessingUsers
 });
 

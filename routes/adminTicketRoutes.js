@@ -8,6 +8,11 @@ const express = require('express');
 const { pool } = require('../database');
 
 const ROOT_DIR = path.resolve(__dirname, '..');
+const { getQueuePosition } = require('../supportScheduleService');
+const { getAccountsByPhone, fetchRawData, updateExcelData, getJsDateFromExcel, getTodayInBogota } = require('../apiService');
+const { resolveRealPhoneFromJid } = require('../billingService');
+const { saveLidPhoneMapping } = require('../database');
+const { searchContactByPhone } = require('../googleContactsService');
 
 function registerAdminTicketRoutes(app, ctx = {}) {
     const {
@@ -20,16 +25,7 @@ function registerAdminTicketRoutes(app, ctx = {}) {
         updateAiTicketsClassification,
         probablyFinishedTickets,
         aiTicketsSummaries,
-        getQueuePosition,
-        getAccountsByPhone,
-        fetchRawData,
-        updateExcelData,
-        getJsDateFromExcel,
-        getTodayInBogota,
         processIncomingMessage,
-        resolveRealPhoneFromJid,
-        saveLidPhoneMapping,
-        searchContactByPhone,
         activeProcessingUsers
     } = ctx;
 
