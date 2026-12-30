@@ -1259,6 +1259,21 @@ test('menuAndPaymentFlowHandlers exporta los 4 handlers y desacopla index.js', (
   assert.equal(/(?<![.\w$])client(?![\w$:])/.test(src.replace(/\/\/.*$/gm, '')), false, 'menuAndPaymentFlowHandlers no debe tener referencias sueltas a client');
 });
 
+// --- 27. Strangler Fig: fallbackEscalationService + aiTicketClassificationService ---
+test('fallbackEscalationService y aiTicketClassificationService exportan factories limpias y desacoplan index.js', () => {
+  const { createFallbackEscalationHandler } = require('../services/fallbackEscalationService');
+  const { createAiTicketClassifier } = require('../services/aiTicketClassificationService');
+  const fb = createFallbackEscalationHandler({ getClient: () => null, userStates: createUserStateStore({ autoSave: false }), GROUP_ID: '120363102144405222@g.us' });
+  const ai = createAiTicketClassifier({ getClient: () => null, userStates: createUserStateStore({ autoSave: false }) });
+  assert.equal(typeof fb.processFallbackWithEscalation, 'function');
+  assert.equal(typeof ai.updateAiTicketsClassification, 'function');
+  const indexSrc = fs.readFileSync(path.join(ROOT_DIR, 'index.js'), 'utf8');
+  assert.ok(indexSrc.includes('./services/fallbackEscalationService'));
+  assert.ok(indexSrc.includes('./services/aiTicketClassificationService'));
+  assert.equal(indexSrc.includes('async function processFallbackWithEscalation('), false);
+  assert.equal(indexSrc.includes('async function updateAiTicketsClassification('), false);
+});
+
 async function main() {
   const startedAt = Date.now();
   let passed = 0;
