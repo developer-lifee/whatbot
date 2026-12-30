@@ -1238,6 +1238,27 @@ test('paymentConfirmationHandler exporta factory limpia y desacopla index.js', (
   assert.equal(/(?<![.\w$])client(?![\w$:])/.test(src.replace(/\/\/.*$/gm, '')), false, 'paymentConfirmationHandler no debe tener referencias sueltas a client');
 });
 
+// --- 26. Strangler Fig: services/menuAndPaymentFlowHandlers.js ---
+test('menuAndPaymentFlowHandlers exporta los 4 handlers y desacopla index.js', () => {
+  const { createMenuAndPaymentFlowHandlers } = require('../services/menuAndPaymentFlowHandlers');
+  const h = createMenuAndPaymentFlowHandlers({
+    getClient: () => null,
+    userStates: createUserStateStore({ autoSave: false }),
+    GROUP_ID: '120363102144405222@g.us'
+  });
+  for (const fn of ['handleMainMenuSelection', 'handleRenewalModification', 'handleAwaitingPaymentMethod', 'processPaymentSelection']) {
+    assert.equal(typeof h[fn], 'function', `Falta handler exportado: ${fn}`);
+  }
+  const indexSrc = fs.readFileSync(path.join(ROOT_DIR, 'index.js'), 'utf8');
+  assert.ok(indexSrc.includes('./services/menuAndPaymentFlowHandlers'));
+  assert.equal(indexSrc.includes('async function handleMainMenuSelection('), false);
+  assert.equal(indexSrc.includes('async function handleRenewalModification('), false);
+  assert.equal(indexSrc.includes('async function handleAwaitingPaymentMethod('), false);
+  assert.equal(indexSrc.includes('async function processPaymentSelection('), false);
+  const src = fs.readFileSync(path.join(ROOT_DIR, 'services', 'menuAndPaymentFlowHandlers.js'), 'utf8');
+  assert.equal(/(?<![.\w$])client(?![\w$:])/.test(src.replace(/\/\/.*$/gm, '')), false, 'menuAndPaymentFlowHandlers no debe tener referencias sueltas a client');
+});
+
 async function main() {
   const startedAt = Date.now();
   let passed = 0;
