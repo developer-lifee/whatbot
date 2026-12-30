@@ -1000,6 +1000,7 @@ test('saasBotManager: separa internal_diagnosis, persiste pausas en MariaDB y lo
   assert.ok(src.includes('async function hydrateChatPausesFromDb'), 'Debe restaurar pausas/handoffs al iniciar');
   assert.ok(src.includes('Gemini (${model}) HTTP ${res.status}'), 'Debe loggear status HTTP cuando Gemini falla');
   assert.ok(src.includes('replace(/,\\s*([}\\]])/g'), 'safeParseLlmJson debe tolerar comas finales inválidas');
+  assert.ok(src.includes('const simChatFacts = { hasPriorOutbound: simHasPriorOutbound, sentAudioIds: simSentAudioIds };'), 'simulateTenantChatTurn debe pasar chatFacts igual que WhatsApp en vivo');
 });
 
 // --- 19. Strangler Fig: routes/boldRoutes.js ---

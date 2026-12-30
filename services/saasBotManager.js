@@ -3824,7 +3824,53 @@ async function simulateTenantChatTurn(tenantId, { messages = [], history = [], h
   const liveDataContext = await buildLiveDataContextForMessage(tenant, effectiveIncomingText).catch(() => '');
 
   if (activeAudios.length > 0) {
-    const decision = await decideTenantReplyWithAudioLibrary(tenant, activeAudios, effectiveHistory, effectiveIncomingText, liveDataContext, 'simulator');
+    // Alinear Simulador con WhatsApp en vivo (#37/#38/#39): construir chatFacts desde effectiveHistory
+    const simSentAudioIds = new Set();
+    let simHasPriorOutbound = false;
+    for (const h of effectiveHistory) {
+      if (h.role === 'assistant') {
+        simHasPriorOutbound = true;
+        const idMatches = String(h.content || '').matchAll(/\bID\s*(\d+)\b/gi);
+        for (const m of idMatches) {
+          const n = Number(m[1]);
+          if (Number.isInteger(n) && n > 0) simSentAudioIds.add(n);
+        }
+        // También inferir por título exacto si el resumen no incluyó "ID N"
+        const lowContent = String(h.content || '').toLowerCase();
+        for (const a of activeAudios) {
+          const cleanTitle = String(a.title || '').trim().toLowerCase();
+          if (cleanTitle.length >= 4 && lowContent.includes(cleanTitle)) {
+            simSentAudioIds.add(Number(a.id));
+          }
+        }
+      }
+    }
+    const simChatFacts = { hasPriorOutbound: simHasPriorOutbound, sentAudioIds: simSentAudioIds };
+
+    const decision = await decideTenantReplyWithAudioLibrary(
+      tenant,
+      activeAudios,
+      effectiveHistory,
+      effectiveIncomingText,
+      liveDataContext,
+      'simulator',
+      simChatFacts
+    );
+
+    if (Array.isArray(decision.pickedAudios) && decision.pickedAudios.length > 0 && !userExplicitlyAsksToRepeat(effectiveIncomingText)) {
+      const filtered = decision.pickedAudios.filter(a => {
+        if (simChatFacts.hasPriorOutbound && isWelcomeAudio(a)) return false;
+        if (simChatFacts.sentAudioIds.has(Number(a.id))) return false;
+        return true;
+      });
+      if (filtered.length !== decision.pickedAudios.length) {
+        decision.pickedAudios = filtered;
+        if (filtered.length === 0) {
+          decision.mode = decision.replyText ? 'text' : 'handoff';
+        }
+      }
+    }
+
     const pickedAudios = decision.pickedAudios.map(a => ({
       id: Number(a.id),
       title: a.title,
