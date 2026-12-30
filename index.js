@@ -6959,10 +6959,44 @@ async function processAccountVerificationCode(message, userId, targetAccount, re
                 const isAi = isAiLimitedPlatform(streamingName);
                 let deviceStatus = null;
 
+                const totpDedupKey = `totp:${realPhone || userId}:${accountEmail}`;
+                const totpNowMs = Date.now();
+                const totpLastSentMs = recentlySentCodes.get(totpDedupKey) || 0;
+                if (totpLastSentMs > 0 && (totpNowMs - totpLastSentMs) < RECENT_CODE_TTL_MS) {
+                    const waitSecs = Math.max(1, Math.ceil((RECENT_CODE_TTL_MS - (totpNowMs - totpLastSentMs)) / 1000));
+                    console.log(`[Code Dedup] 🛑 Omitiendo envío duplicado TOTP (${totpDedupKey}) para @${String(userId).replace('@c.us', '')} (enviado hace ${Math.round((totpNowMs - totpLastSentMs) / 1000)}s).`);
+                    const cooldownMsg = `🤖 *Código 2FA enviado recientemente*\n\nPor seguridad, espera *${waitSecs} segundos* antes de solicitar un nuevo código para *${streamingName}*.\n\n_Usa el último código que te enviamos o comunícate con un asesor si necesitas ayuda._`;
+                    await message.reply(cooldownMsg);
+                    return {
+                        success: false,
+                        cooldownActive: true,
+                        rateLimited: true,
+                        retryAfterSeconds: waitSecs,
+                        isLimitedPlatform: isAi,
+                        message: `Por seguridad, espera ${waitSecs} segundos antes de solicitar un nuevo código para ${streamingName}.`
+                    };
+                }
+
                 if (isAi) {
                     const profileIdent = targetAccount ? (targetAccount.Nombre || targetAccount.nombre || targetAccount["pin perfil"] || targetAccount.perfil || "") : "";
                     deviceStatus = checkAndIncrementUsage(realPhone, accountEmail, 3, 3 * 60 * 1000, profileIdent, clientIp, deviceInfo);
                     if (!deviceStatus.canRequest) {
+                        if (deviceStatus.cooldownActive || deviceStatus.rateLimited) {
+                            const rateMsg = `🤖 *Límite temporal de códigos alcanzado*\n\n${deviceStatus.message || 'Espera unos momentos antes de solicitar otro código.'}\n\n_Si no logras ingresar, por favor comunícate con un asesor para ayudarte._`;
+                            await message.reply(rateMsg);
+                            return {
+                                success: false,
+                                cooldownActive: Boolean(deviceStatus.cooldownActive),
+                                rateLimited: true,
+                                retryAfterSeconds: deviceStatus.retryAfterSeconds || 60,
+                                isLimitedPlatform: true,
+                                devicesUsed: deviceStatus.devicesUsed,
+                                devicesRemaining: deviceStatus.devicesRemaining,
+                                maxDevices: deviceStatus.maxDevices || 3,
+                                registeredDevices: deviceStatus.registeredDevices || [],
+                                message: deviceStatus.message || "Límite temporal de solicitudes alcanzado. Intenta nuevamente en unos momentos."
+                            };
+                        }
                         const webHint = !message.isWebRequest
                             ? `\n\n💡 *¿Estás en uno de tus equipos habituales?* Pide el código abriendo https://sheerit.co/mis-servicios desde ese mismo equipo para reconocerlo automáticamente sin descontar cupo.`
                             : '';
@@ -7002,6 +7036,7 @@ async function processAccountVerificationCode(message, userId, targetAccount, re
                         ? `\n\n🔐 *Por seguridad:* Ingresa con *correo + contraseña* ("Continuar con contraseña") para que ChatGPT te pida este código de *2FA* y no uno al correo.`
                         : '';
                     await message.reply(`🤖 🔐 *Tu código de acceso (2FA) para ${streamingName}:* 🚀\n\n🔢 Código: *${code}*${remainingMsg}\n\n_Este código cambia cada 30 segundos. Úsalo pronto._${chatGptTotpHint}`);
+                    recentlySentCodes.set(totpDedupKey, Date.now());
                     userStates.delete(userId);
                     return {
                         success: true,

@@ -2,6 +2,9 @@ const fs = require('fs');
 const path = require('path');
 
 const DEVICE_USAGE_FILE = path.join(__dirname, 'tokens', 'device_usage.json');
+const EXISTING_DEVICE_COOLDOWN_MS = 60 * 1000; // 60s mínimo entre códigos para un mismo equipo ya registrado
+const EXISTING_DEVICE_WINDOW_MS = 60 * 60 * 1000; // Ventana móvil de 1 hora
+const MAX_CODES_PER_HOUR_EXISTING_DEVICE = 3; // Máximo de códigos por hora para un equipo ya registrado
 
 // Asegurar existencia de directorio tokens
 if (!fs.existsSync(path.join(__dirname, 'tokens'))) {
@@ -118,7 +121,7 @@ function getDeviceUsage(phone, emailOrPlatform, maxAllowed = 3, profile = null, 
 /**
  * Registra un intento de acceso / código.
  * Si llega con deviceToken persistente o huella web (IP + SO/navegador), reconoce equipos ya vinculados sin gastar cupo extra
- * y descuenta de inmediato si entra desde un equipo diferente.
+ * (aplicando cooldown de 60s y máximo de códigos por hora para evitar ráfagas) y descuenta de inmediato si entra desde un equipo diferente.
  * Sin huella web (ej. WhatsApp), concede máximo 1 reintento en una ventana corta de 3 minutos.
  */
 function registerDeviceRequest(phone, emailOrPlatform, clientIp = null, maxAllowed = 3, sessionWindowMs = 3 * 60 * 1000, profile = null, slotId = null, deviceInfo = null) {
@@ -167,6 +170,8 @@ function registerDeviceRequest(phone, emailOrPlatform, clientIp = null, maxAllow
                 {
                     sessionIndex: 1,
                     timestamp: now,
+                    lastSeenAt: now,
+                    recentRequests: [now],
                     ip: cleanIp || 'unknown',
                     deviceLabel: entryLabel,
                     ...(cleanDeviceToken ? { deviceToken: cleanDeviceToken } : {}),
@@ -210,6 +215,74 @@ function registerDeviceRequest(phone, emailOrPlatform, clientIp = null, maxAllow
         }
 
         if (existingSession) {
+            const rawHistory = Array.isArray(existingSession.recentRequests)
+                ? existingSession.recentRequests
+                : (existingSession.lastSeenAt
+                    ? [existingSession.lastSeenAt]
+                    : (existingSession.timestamp ? [existingSession.timestamp] : []));
+            const recentRequests = rawHistory
+                .filter(ts => typeof ts === 'number' && (now - ts) < EXISTING_DEVICE_WINDOW_MS)
+                .sort((a, b) => a - b);
+
+            const lastTs = recentRequests.length > 0
+                ? recentRequests[recentRequests.length - 1]
+                : (existingSession.lastSeenAt || existingSession.timestamp || 0);
+            const msSinceLast = now - lastTs;
+
+            // 1. Cooldown mínimo entre envíos consecutivos desde el mismo equipo
+            if (lastTs > 0 && msSinceLast < EXISTING_DEVICE_COOLDOWN_MS) {
+                const retryAfterSeconds = Math.max(1, Math.ceil((EXISTING_DEVICE_COOLDOWN_MS - msSinceLast) / 1000));
+                existingSession.recentRequests = recentRequests;
+                usage[key] = record;
+                saveDeviceUsage(usage);
+
+                return {
+                    canRequest: false,
+                    cooldownActive: true,
+                    rateLimited: true,
+                    limitReason: 'cooldown',
+                    retryAfterSeconds,
+                    devicesUsed: record.count,
+                    devicesRemaining: Math.max(0, effectiveMax - record.count),
+                    maxDevices: effectiveMax,
+                    isNewDevice: false,
+                    deviceAlreadyRegistered: true,
+                    deviceLabel: existingSession.deviceLabel || deviceLabel,
+                    registeredDevices: extractRegisteredDevices(record),
+                    message: `Por seguridad, espera ${retryAfterSeconds} segundos antes de solicitar otro código desde este dispositivo.`
+                };
+            }
+
+            // 2. Máximo de códigos permitidos por ventana móvil (1 hora) para evitar ráfagas
+            if (recentRequests.length >= MAX_CODES_PER_HOUR_EXISTING_DEVICE) {
+                const oldestTs = recentRequests[0];
+                const retryAfterSeconds = Math.max(1, Math.ceil((EXISTING_DEVICE_WINDOW_MS - (now - oldestTs)) / 1000));
+                const retryAfterMinutes = Math.max(1, Math.ceil(retryAfterSeconds / 60));
+                existingSession.recentRequests = recentRequests;
+                usage[key] = record;
+                saveDeviceUsage(usage);
+
+                return {
+                    canRequest: false,
+                    cooldownActive: false,
+                    rateLimited: true,
+                    limitReason: 'rate_limit',
+                    retryAfterSeconds,
+                    codesInWindow: recentRequests.length,
+                    maxCodesPerWindow: MAX_CODES_PER_HOUR_EXISTING_DEVICE,
+                    devicesUsed: record.count,
+                    devicesRemaining: Math.max(0, effectiveMax - record.count),
+                    maxDevices: effectiveMax,
+                    isNewDevice: false,
+                    deviceAlreadyRegistered: true,
+                    deviceLabel: existingSession.deviceLabel || deviceLabel,
+                    registeredDevices: extractRegisteredDevices(record),
+                    message: `Ya alcanzaste el límite temporal de ${MAX_CODES_PER_HOUR_EXISTING_DEVICE} códigos en la última hora para este equipo. Intenta nuevamente en aproximadamente ${retryAfterMinutes} min o comunícate con un asesor.`
+                };
+            }
+
+            recentRequests.push(now);
+            existingSession.recentRequests = recentRequests;
             record.lastRequestAt = now;
             existingSession.lastSeenAt = now;
             if (cleanIp) existingSession.ip = cleanIp;
@@ -229,6 +302,8 @@ function registerDeviceRequest(phone, emailOrPlatform, clientIp = null, maxAllow
                 maxDevices: effectiveMax,
                 isNewDevice: false,
                 deviceAlreadyRegistered: true,
+                codesInWindow: recentRequests.length,
+                maxCodesPerWindow: MAX_CODES_PER_HOUR_EXISTING_DEVICE,
                 deviceLabel: existingSession.deviceLabel || deviceLabel,
                 registeredDevices: extractRegisteredDevices(record)
             };
@@ -283,6 +358,8 @@ function registerDeviceRequest(phone, emailOrPlatform, clientIp = null, maxAllow
     record.sessions.push({
         sessionIndex: record.count,
         timestamp: now,
+        lastSeenAt: now,
+        recentRequests: [now],
         ip: cleanIp || 'unknown',
         deviceLabel: entryLabel,
         ...(cleanDeviceToken ? { deviceToken: cleanDeviceToken } : {}),
