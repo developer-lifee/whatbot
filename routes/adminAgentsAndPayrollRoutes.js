@@ -2707,6 +2707,131 @@ app.get('/api/admin/payroll/history', async (req, res) => {
     }
 });
 
+// GET Read-only Self-Service Payslip for the authenticated agent ONLY
+app.get('/api/agent/my-payroll', async (req, res) => {
+    try {
+        const { extractBearerToken } = require('../middleware/requireAdminAuth');
+        const { verifySessionToken } = require('../authService');
+        const token = extractBearerToken(req);
+        const session = token && token !== 'admin123' ? verifySessionToken(token) : null;
+        if (!session || (!session.id && !session.email)) {
+            return res.status(401).json({ success: false, message: 'Sesión requerida para ver tu desprendible.' });
+        }
+
+        const { pool } = require('../database');
+        const { getSupportScheduleConfig } = require('../supportScheduleService');
+
+        const [[agent]] = session.email
+            ? await pool.query('SELECT id, fullname, email, role FROM agents WHERE LOWER(email) = LOWER(?) LIMIT 1', [session.email])
+            : await pool.query('SELECT id, fullname, email, role FROM agents WHERE id = ? LIMIT 1', [session.id]);
+
+        if (!agent) {
+            return res.status(404).json({ success: false, message: 'Agente no encontrado.' });
+        }
+
+        let payrollMonth = String(req.query.month || '').trim();
+        if (!/^\d{4}-\d{2}$/.test(payrollMonth)) {
+            const nowBog = new Date(Date.now() - 5 * 3600 * 1000);
+            payrollMonth = `${nowBog.getUTCFullYear()}-${String(nowBog.getUTCMonth() + 1).padStart(2, '0')}`;
+        }
+        const [yr, mo] = payrollMonth.split('-').map(Number);
+        const daysInMonth = new Date(yr, mo, 0).getDate();
+        const startDateStr = `${yr}-${String(mo).padStart(2, '0')}-01`;
+        const endDateStr = `${yr}-${String(mo).padStart(2, '0')}-${String(daysInMonth).padStart(2, '0')}`;
+
+        // Calcular semanas (week_start lunes) que cubren el mes
+        const weekStarts = new Set();
+        const daySet = new Set();
+        const getMondayStr = (d) => {
+            const copy = new Date(d);
+            const day = copy.getUTCDay();
+            const diff = copy.getUTCDate() - day + (day === 0 ? -6 : 1);
+            copy.setUTCDate(diff);
+            return copy.toISOString().slice(0, 10);
+        };
+        for (let day = 1; day <= daysInMonth; day++) {
+            const d = new Date(Date.UTC(yr, mo - 1, day, 12, 0, 0));
+            const ds = d.toISOString().slice(0, 10);
+            daySet.add(ds);
+            weekStarts.add(getMondayStr(d));
+        }
+
+        const wsList = Array.from(weekStarts);
+        let totalMinutes = 0;
+        if (wsList.length > 0) {
+            const [schRows] = await pool.query(
+                `SELECT week_start, day_of_week, start_time, end_time, break_type
+                 FROM agent_schedules
+                 WHERE agent_id = ? AND week_start IN (?)`,
+                [agent.id, wsList]
+            );
+            const toMin = (hhmm) => {
+                const [h, m] = String(hhmm || '0:0').split(':').map(Number);
+                return (h || 0) * 60 + (m || 0);
+            };
+            const breakMin = (bt) => {
+                if (!bt || bt === 'none') return 0;
+                const match = String(bt).match(/(\d+)/);
+                return match ? Number(match[1]) : 0;
+            };
+            for (const r of schRows || []) {
+                const ws = r.week_start instanceof Date ? r.week_start.toISOString().slice(0, 10) : String(r.week_start).slice(0, 10);
+                const offset = r.day_of_week === 0 ? 6 : Number(r.day_of_week) - 1;
+                const d = new Date(`${ws}T12:00:00Z`);
+                d.setUTCDate(d.getUTCDate() + offset);
+                const ds = d.toISOString().slice(0, 10);
+                if (!daySet.has(ds)) continue;
+                const raw = toMin(r.end_time) - toMin(r.start_time);
+                totalMinutes += Math.max(0, raw - breakMin(r.break_type));
+            }
+        }
+
+        const supportConfig = getSupportScheduleConfig();
+        const hourlyRate = parseFloat(supportConfig.hourly_rate || 8333);
+        const totalHours = Number((totalMinutes / 60).toFixed(2));
+        const basePay = Math.round(totalHours * hourlyRate);
+
+        const [bonuses] = await pool.query(
+            `SELECT id, bonus_month, amount, reason, created_at
+             FROM agent_bonuses
+             WHERE agent_id = ? AND bonus_month = ?
+             ORDER BY amount DESC, id ASC`,
+            [agent.id, payrollMonth]
+        );
+        const totalBonuses = Math.round(
+            (bonuses || []).reduce((sum, b) => sum + (parseFloat(b.amount) || 0), 0)
+        );
+        const totalPayment = basePay + totalBonuses;
+
+        const [history] = await pool.query(
+            `SELECT id, payroll_month, start_date, end_date, period_label, total_hours, hourly_rate, total_bonuses, total_payment, status, updated_at
+             FROM monthly_payroll
+             WHERE agent_id = ?
+             ORDER BY id DESC
+             LIMIT 24`,
+            [agent.id]
+        );
+
+        res.json({
+            success: true,
+            agent,
+            month: payrollMonth,
+            start_date: startDateStr,
+            end_date: endDateStr,
+            hourly_rate: hourlyRate,
+            total_hours: totalHours,
+            base_pay: basePay,
+            bonuses: bonuses || [],
+            total_bonuses: totalBonuses,
+            total_payment: totalPayment,
+            history: history || []
+        });
+    } catch (e) {
+        console.error('[my-payroll] Error:', e.message);
+        res.status(500).json({ success: false, message: e.message });
+    }
+});
+
 // POST Re-open / Cancel Closed Payroll Period (Admin Only)
 app.post('/api/admin/payroll/reopen', express.json(), async (req, res) => {
     try {
