@@ -1614,6 +1614,24 @@ function registerSaasBotRoutes(app, routeContext = {}) {
     }
   });
 
+  app.post('/api/saas-bot/bug-tickets/:id/comments', requireSaasTenant, express.json(), async (req, res) => {
+    try {
+      const waClient = typeof routeContext?.getClient === 'function' ? routeContext.getClient() : null;
+      const result = await saasBotManager.addSaasBugTicketComment(
+        Number(req.params.id),
+        {
+          tenantId: req.tenantId,
+          authorRole: 'tenant',
+          comment: req.body?.comment
+        },
+        waClient
+      );
+      res.json({ success: true, ...result });
+    } catch (err) {
+      res.status(400).json({ success: false, message: err.message || 'No se pudo enviar el comentario.' });
+    }
+  });
+
   app.get('/api/admin/saas-bots/bug-tickets', async (req, res) => {
     try {
       if (!isSaasAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
@@ -1631,6 +1649,24 @@ function registerSaasBotRoutes(app, routeContext = {}) {
       res.json({ success: true, ticket });
     } catch (err) {
       res.status(400).json({ success: false, message: err.message });
+    }
+  });
+
+  app.post('/api/admin/saas-bots/bug-tickets/:id/comments', express.json(), async (req, res) => {
+    try {
+      if (!isSaasAdminAuthorized(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
+      const result = await saasBotManager.addSaasBugTicketComment(
+        Number(req.params.id),
+        {
+          authorRole: 'admin',
+          authorName: req.body?.authorName || req.adminUser?.fullname || 'Equipo Sheerit',
+          comment: req.body?.comment
+        },
+        null
+      );
+      res.json({ success: true, ...result });
+    } catch (err) {
+      res.status(400).json({ success: false, message: err.message || 'No se pudo enviar el comentario.' });
     }
   });
 

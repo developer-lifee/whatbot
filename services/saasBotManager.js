@@ -429,6 +429,19 @@ async function ensureSaasBotTables() {
   `);
 
   await pool.query(`
+    CREATE TABLE IF NOT EXISTS saas_bot_bug_ticket_comments (
+      id INT AUTO_INCREMENT PRIMARY KEY,
+      ticket_id INT NOT NULL,
+      tenant_id INT NOT NULL,
+      author_role ENUM('tenant','admin') NOT NULL DEFAULT 'tenant',
+      author_name VARCHAR(120) NOT NULL,
+      comment TEXT NOT NULL,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      INDEX idx_ticket_created (ticket_id, created_at)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+  `);
+
+  await pool.query(`
     CREATE TABLE IF NOT EXISTS saas_bot_ai_usage_log (
       id BIGINT AUTO_INCREMENT PRIMARY KEY,
       tenant_id INT NOT NULL,
@@ -4167,25 +4180,130 @@ async function createSaasBugTicket(tenantId, payload = {}, waClient = null) {
 }
 
 /**
+ * Adjunta el hilo de comentarios (saas_bot_bug_ticket_comments) a una lista de tickets.
+ */
+async function attachCommentsToBugTickets(tickets = []) {
+  if (!Array.isArray(tickets) || tickets.length === 0) return tickets;
+  const ids = tickets.map(t => Number(t.id)).filter(n => Number.isInteger(n) && n > 0);
+  if (ids.length === 0) return tickets;
+  const [commentRows] = await pool.query(
+    `SELECT id, ticket_id, tenant_id, author_role, author_name, comment, created_at
+     FROM saas_bot_bug_ticket_comments
+     WHERE ticket_id IN (?)
+     ORDER BY created_at ASC, id ASC`,
+    [ids]
+  );
+  const map = new Map();
+  for (const c of commentRows || []) {
+    const key = Number(c.ticket_id);
+    if (!map.has(key)) map.set(key, []);
+    map.get(key).push(c);
+  }
+  return tickets.map(t => ({
+    ...t,
+    comments: map.get(Number(t.id)) || []
+  }));
+}
+
+/**
  * Lista tickets de bugs de un tenant o todos para el panel administrativo.
  */
 async function listSaasBugTickets(tenantId = null) {
   await ensureSaasBotTables();
+  let rows;
   if (tenantId) {
-    const [rows] = await pool.query(
+    [rows] = await pool.query(
       'SELECT * FROM saas_bot_bug_tickets WHERE tenant_id = ? ORDER BY id DESC LIMIT 100',
       [tenantId]
     );
-    return rows;
+  } else {
+    [rows] = await pool.query(
+      `SELECT b.*, t.business_name, t.owner_name, t.wa_phone, t.slug
+       FROM saas_bot_bug_tickets b
+       LEFT JOIN saas_bot_tenants t ON t.id = b.tenant_id
+       ORDER BY b.id DESC
+       LIMIT 150`
+    );
   }
-  const [rows] = await pool.query(
-    `SELECT b.*, t.business_name, t.owner_name, t.wa_phone, t.slug
+  return attachCommentsToBugTickets(rows);
+}
+
+/**
+ * Agrega un comentario al hilo de un ticket de bug SaaS.
+ * Si comenta el cliente sobre un ticket resuelto/cerrado, lo reabre en 'in_review'
+ * y notifica al grupo Errors bot.
+ */
+async function addSaasBugTicketComment(ticketId, { tenantId = null, authorRole = 'tenant', authorName = null, comment = '' } = {}, waClient = null) {
+  await ensureSaasBotTables();
+  const cleanTicketId = Number(ticketId);
+  if (!Number.isInteger(cleanTicketId) || cleanTicketId <= 0) {
+    throw new Error('ID de ticket inválido.');
+  }
+  const cleanComment = String(comment || '').trim();
+  if (cleanComment.length < 2) {
+    throw new Error('Escribe un comentario de al menos 2 caracteres.');
+  }
+  if (cleanComment.length > 2000) {
+    throw new Error('El comentario no puede superar los 2000 caracteres.');
+  }
+
+  const [[ticket]] = await pool.query(
+    `SELECT b.*, t.business_name, t.owner_name, t.wa_phone
      FROM saas_bot_bug_tickets b
      LEFT JOIN saas_bot_tenants t ON t.id = b.tenant_id
-     ORDER BY b.id DESC
-     LIMIT 150`
+     WHERE b.id = ? LIMIT 1`,
+    [cleanTicketId]
   );
-  return rows;
+  if (!ticket) {
+    throw new Error('Ticket no encontrado.');
+  }
+  if (authorRole === 'tenant' && Number(ticket.tenant_id) !== Number(tenantId)) {
+    throw new Error('No tienes permiso para comentar en este ticket.');
+  }
+
+  const resolvedRole = authorRole === 'admin' ? 'admin' : 'tenant';
+  const resolvedAuthorName = String(
+    authorName ||
+    (resolvedRole === 'admin' ? 'Equipo Sheerit' : (ticket.owner_name || ticket.business_name || 'Cliente'))
+  ).trim().slice(0, 120);
+
+  const [ins] = await pool.query(
+    `INSERT INTO saas_bot_bug_ticket_comments (ticket_id, tenant_id, author_role, author_name, comment)
+     VALUES (?, ?, ?, ?, ?)`,
+    [cleanTicketId, Number(ticket.tenant_id), resolvedRole, resolvedAuthorName, cleanComment]
+  );
+
+  let nextStatus = ticket.status;
+  let reopened = false;
+  if (resolvedRole === 'tenant' && (ticket.status === 'resolved' || ticket.status === 'closed')) {
+    nextStatus = 'in_review';
+    reopened = true;
+    await pool.query(
+      `UPDATE saas_bot_bug_tickets SET status = 'in_review', resolved_at = NULL WHERE id = ?`,
+      [cleanTicketId]
+    );
+  }
+
+  if (resolvedRole === 'tenant' && waClient && typeof waClient.sendMessage === 'function') {
+    const waText =
+      `💬 *NUEVO COMENTARIO EN TICKET SAAS (#${cleanTicketId})*\n` +
+      `🏢 *Negocio:* ${ticket.business_name || `Tenant #${ticket.tenant_id}`} (${resolvedAuthorName})\n` +
+      `📌 *Ticket:* ${ticket.title}${reopened ? '\n🔄 _Reabierto automáticamente a En revisión._' : ''}\n` +
+      `📝 *Comentario:* "${cleanComment.slice(0, 600)}"`;
+    await waClient.sendMessage(ERRORS_BOT_GROUP_ID, waText).catch(() => { });
+  }
+
+  const [[createdComment]] = await pool.query(
+    `SELECT id, ticket_id, tenant_id, author_role, author_name, comment, created_at
+     FROM saas_bot_bug_ticket_comments WHERE id = ? LIMIT 1`,
+    [ins.insertId]
+  );
+
+  return {
+    comment: createdComment,
+    ticketStatus: nextStatus,
+    reopened
+  };
 }
 
 /**
@@ -4227,7 +4345,8 @@ async function updateSaasBugTicketStatus(ticketId, { status, admin_notes } = {})
     [ticketId]
   );
   if (!updated) throw new Error('Ticket de bug no encontrado.');
-  return updated;
+  const [withComments] = await attachCommentsToBugTickets([updated]);
+  return withComments;
 }
 
 module.exports = {
@@ -4287,6 +4406,7 @@ module.exports = {
   runSaasBillingCheck,
   createSaasBugTicket,
   listSaasBugTickets,
+  addSaasBugTicketComment,
   updateSaasBugTicketStatus,
   getTenantsAiUsageSummary,
   findRecentlyDeliveredAudio
