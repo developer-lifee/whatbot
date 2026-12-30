@@ -1144,6 +1144,41 @@ test('registerWhatsappControlRoutes registra las 10 rutas /api/whatsapp/* y desa
   assert.equal(indexSrc.includes("app.post('/api/whatsapp/reset-session'"), false);
 });
 
+// --- 22. Strangler Fig: routes/netflixVerifyRoutes.js + routes/systemAndOpsRoutes.js ---
+test('registerNetflixVerifyRoutes y registerSystemAndOpsRoutes registran sus 6 rutas y desacoplan index.js', () => {
+  const { registerNetflixVerifyRoutes } = require('../routes/netflixVerifyRoutes');
+  const { registerSystemAndOpsRoutes } = require('../routes/systemAndOpsRoutes');
+  const routes = [];
+  const mockApp = {
+    get: (p) => routes.push(`GET ${p}`),
+    post: (p) => routes.push(`POST ${p}`)
+  };
+  registerNetflixVerifyRoutes(mockApp, { getClient: () => null });
+  registerSystemAndOpsRoutes(mockApp, {
+    getClient: () => null,
+    getCurrentWhatsappStatus: () => 'INITIALIZING',
+    getLatestQrCode: () => null,
+    isAdminAuthorized: () => false,
+    userStates: createUserStateStore({ autoSave: false }),
+    saveUserStates: () => {}
+  });
+  for (const exp of [
+    'POST /api/netflix/verify',
+    'GET /api/admin/system-health',
+    'GET /api/admin/baileys-310/status',
+    'GET /api/admin/baileys-310/qr',
+    'POST /internal/baileys-310/mark-ticket',
+    'POST /api/admin/onedrive/renew'
+  ]) {
+    assert.ok(routes.includes(exp), `Falta ruta registrada: ${exp}`);
+  }
+  const indexSrc = fs.readFileSync(path.join(ROOT_DIR, 'index.js'), 'utf8');
+  assert.ok(indexSrc.includes('./routes/netflixVerifyRoutes'));
+  assert.ok(indexSrc.includes('./routes/systemAndOpsRoutes'));
+  assert.equal(indexSrc.includes("app.post('/api/netflix/verify'"), false);
+  assert.equal(indexSrc.includes("app.get('/api/admin/system-health'"), false);
+});
+
 async function main() {
   const startedAt = Date.now();
   let passed = 0;
