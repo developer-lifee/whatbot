@@ -949,6 +949,46 @@ test('saasBotManager (#37/#38/#39): hidrata historial, bloquea bienvenida repeti
   assert.ok(src.includes('earliestArrivalMs ? { createdAt: earliestArrivalMs } : null'), 'Debe guardar timestamp real de WhatsApp en Chats en Vivo');
 });
 
+// --- 17. Strangler Fig: routes/adminTicketRoutes.js ---
+test('registerAdminTicketRoutes registra las 11 rutas de tickets/métricas y desacopla index.js', () => {
+  const { registerAdminTicketRoutes } = require('../routes/adminTicketRoutes');
+  const routes = [];
+  const mockApp = {
+    get: (p) => routes.push(`GET ${p}`),
+    post: (p) => routes.push(`POST ${p}`)
+  };
+  registerAdminTicketRoutes(mockApp, {
+    getClient: () => null,
+    userStates: createUserStateStore({ autoSave: false }),
+    saveUserStates: () => {},
+    findUserStateKeys: () => [],
+    resolveClaimedTimestamp: () => Date.now(),
+    isAdminAuthorized: () => false
+  });
+  const expected = [
+    'GET /api/admin/tickets',
+    'POST /api/admin/tickets/claim',
+    'POST /api/admin/tickets/update-mode',
+    'POST /api/admin/tickets/update-state',
+    'POST /api/admin/tickets/release',
+    'POST /api/admin/tickets/force-bot-reply',
+    'POST /api/admin/tickets/resolve',
+    'GET /api/admin/metrics/agent-performance',
+    'POST /api/admin/tickets/archive',
+    'POST /api/admin/tickets/create',
+    'GET /api/admin/tickets/metrics'
+  ];
+  for (const exp of expected) {
+    assert.ok(routes.includes(exp), `Falta ruta registrada en adminTicketRoutes: ${exp}`);
+  }
+
+  const indexSrc = fs.readFileSync(path.join(ROOT_DIR, 'index.js'), 'utf8');
+  assert.ok(indexSrc.includes('./routes/adminTicketRoutes'), 'index.js debe importar adminTicketRoutes');
+  assert.equal(indexSrc.includes("app.get('/api/admin/tickets'"), false);
+  assert.equal(indexSrc.includes("app.post('/api/admin/tickets/resolve'"), false);
+  assert.equal(indexSrc.includes("app.get('/api/admin/tickets/metrics'"), false);
+});
+
 async function main() {
   const startedAt = Date.now();
   let passed = 0;
