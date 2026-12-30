@@ -941,9 +941,9 @@ test('saasBotManager (#34/#35/#36): canoniza @lid en sync, backfill pasivo de ci
 test('saasBotManager (#37/#38/#39): hidrata historial, bloquea bienvenida repetida, descarta obsoletas y preserva timestamp real', () => {
   const src = fs.readFileSync(path.join(ROOT_DIR, 'services', 'saasBotManager.js'), 'utf8');
   assert.ok(src.includes('async function loadHydratedChatContext'), 'Debe hidratar historial persistente desde MariaDB');
-  assert.ok(src.includes('function isWelcomeAudio'), 'Debe identificar audios de bienvenida');
-  assert.ok(src.includes('chatCtx.hasPriorOutbound && isWelcomeAudio(a)'), 'Debe bloquear bienvenida si ya hubo atención previa');
-  assert.ok(src.includes('chatCtx.sentAudioIds.has(Number(a.id))'), 'Debe evitar repetir audios ya enviados en la conversación');
+  const decSrc = fs.readFileSync(path.join(ROOT_DIR, 'services', 'saasDecisionService.js'), 'utf8');
+  assert.ok(decSrc.includes('function isWelcomeAudio'), 'Debe existir isWelcomeAudio en saasDecisionService');
+  assert.ok(src.includes('filterPickedAudios('), 'Debe delegar filtrado de bienvenida/repetición en filterPickedAudios');
   assert.ok(src.includes('function hasNewerIncomingMessage'), 'Debe verificar mensajes nuevos antes de enviar');
   assert.ok(src.includes('chatBatchVersions'), 'Debe versionar lotes entrantes para descartar respuestas obsoletas');
   assert.ok(src.includes('earliestArrivalMs ? { createdAt: earliestArrivalMs } : null'), 'Debe guardar timestamp real de WhatsApp en Chats en Vivo');
@@ -999,8 +999,9 @@ test('saasBotManager: separa internal_diagnosis, persiste pausas en MariaDB y lo
   assert.ok(src.includes('async function persistChatPauseState'), 'setChatPauseState debe persistir en MariaDB');
   assert.ok(src.includes('async function hydrateChatPausesFromDb'), 'Debe restaurar pausas/handoffs al iniciar');
   assert.ok(src.includes('Gemini (${model}) HTTP ${res.status}'), 'Debe loggear status HTTP cuando Gemini falla');
-  assert.ok(src.includes('replace(/,\\s*([}\\]])/g'), 'safeParseLlmJson debe tolerar comas finales inválidas');
-  assert.ok(src.includes('const simChatFacts = { hasPriorOutbound: simHasPriorOutbound, sentAudioIds: simSentAudioIds };'), 'simulateTenantChatTurn debe pasar chatFacts igual que WhatsApp en vivo');
+  const decSrc = fs.readFileSync(path.join(ROOT_DIR, 'services', 'saasDecisionService.js'), 'utf8');
+  assert.ok(decSrc.includes('replace(/,\\s*([}\\]])/g'), 'safeParseLlmJson debe tolerar comas finales inválidas');
+  assert.ok(src.includes('buildSimChatFacts(effectiveHistory, activeAudios)'), 'simulateTenantChatTurn debe usar buildSimChatFacts');
 });
 
 // --- 19. Strangler Fig: routes/boldRoutes.js ---
@@ -1028,6 +1029,71 @@ test('registerBoldRoutes registra las 3 rutas /api/bold/* y desacopla index.js',
   assert.equal(indexSrc.includes("app.post('/api/bold/generate-token'"), false);
   const boldSrc = fs.readFileSync(path.join(ROOT_DIR, 'routes', 'boldRoutes.js'), 'utf8');
   assert.equal(/(?<![.\w$])client(?![\w$])/.test(boldSrc.replace(/\/\/.*$/gm, '')), false, 'boldRoutes.js no debe tener referencias sueltas a client');
+});
+
+// --- 20. Strangler Fig: routes/webSalesAndStoresRoutes.js + services/saasDecisionService.js ---
+test('registerWebSalesAndStoresRoutes registra las 7 rutas web-sales y public/stores y desacopla index.js', () => {
+  const { registerWebSalesAndStoresRoutes } = require('../routes/webSalesAndStoresRoutes');
+  const routes = [];
+  const mockApp = {
+    get: (p) => routes.push(`GET ${p}`),
+    post: (p) => routes.push(`POST ${p}`),
+    put: (p) => routes.push(`PUT ${p}`)
+  };
+  registerWebSalesAndStoresRoutes(mockApp, { approveBoldOrder: async () => ({ success: true }) });
+  for (const exp of [
+    'GET /api/admin/web-sales/pending',
+    'GET /api/admin/web-sales/approved',
+    'POST /api/admin/web-sales/pending/approve',
+    'POST /api/admin/web-sales/pending/delete',
+    'POST /api/public/stores',
+    'GET /api/public/stores/:slug',
+    'PUT /api/public/stores/:slug/products'
+  ]) {
+    assert.ok(routes.includes(exp), `Falta ruta en webSalesAndStoresRoutes: ${exp}`);
+  }
+  const indexSrc = fs.readFileSync(path.join(ROOT_DIR, 'index.js'), 'utf8');
+  assert.ok(indexSrc.includes('./routes/webSalesAndStoresRoutes'), 'index.js debe importar webSalesAndStoresRoutes');
+  assert.equal(indexSrc.includes("app.get('/api/admin/web-sales/pending'"), false);
+  assert.equal(indexSrc.includes("app.post('/api/public/stores'"), false);
+});
+
+test('saasDecisionService: pruebas unitarias reales de JSON, bienvenida, repetición y chatFacts', () => {
+  const {
+    isWelcomeAudio,
+    userExplicitlyAsksToRepeat,
+    safeParseLlmJson,
+    buildSimChatFacts,
+    filterPickedAudios
+  } = require('../services/saasDecisionService');
+
+  assert.equal(isWelcomeAudio({ title: 'Bienvenida clientes nuevos', trigger_description: '' }), true);
+  assert.equal(isWelcomeAudio({ title: 'Cotización 3 unidades', trigger_description: 'Cuando pide precios' }), false);
+  assert.equal(userExplicitlyAsksToRepeat('me puedes repetir el audio porfa?'), true);
+  assert.equal(userExplicitlyAsksToRepeat('quiero comprar 3'), false);
+
+  assert.deepEqual(safeParseLlmJson('```json\n{"mode":"audio","audio_ids":[1,2,],}\n```'), { mode: 'audio', audio_ids: [1, 2] });
+  assert.equal(safeParseLlmJson('texto sin json'), null);
+
+  const audios = [
+    { id: 1, title: 'Saludo inicial', trigger_description: 'Primer contacto' },
+    { id: 2, title: 'Oferta Combo 3', trigger_description: 'Cotización combo' },
+    { id: 3, title: 'Datos de envío', trigger_description: 'Solicitar datos' }
+  ];
+  const facts = buildSimChatFacts(
+    [{ role: 'user', content: 'hola' }, { role: 'assistant', content: 'Enviado audio ID 2 (Oferta Combo 3)' }],
+    audios
+  );
+  assert.equal(facts.hasPriorOutbound, true);
+  assert.equal(facts.sentAudioIds.has(2), true);
+
+  // Bloquea bienvenida (#1) y oferta repetida (#2), deja pasar datos de envío (#3)
+  const filtered = filterPickedAudios({ pickedAudios: audios, chatFacts: facts, incomingText: 'dale lo quiero' });
+  assert.deepEqual(filtered.map(a => a.id), [3]);
+
+  // Si el cliente pide explícitamente repetir, permite todos
+  const repeated = filterPickedAudios({ pickedAudios: audios, chatFacts: facts, incomingText: 'reenvía de nuevo' });
+  assert.deepEqual(repeated.map(a => a.id), [1, 2, 3]);
 });
 
 async function main() {

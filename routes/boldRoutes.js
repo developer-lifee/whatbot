@@ -743,6 +743,8 @@ app.get('/api/bold/check-status/:orderId', async (req, res) => {
         res.status(500).json({ success: false, error: e.message });
     }
 });
+
+    return { approveBoldOrder };
 }
 
 module.exports = {

@@ -29,16 +29,15 @@ const chatBatchVersions = new Map(); // `${tenantId}:${chatId}` -> incrementing 
 const incomingBatches = new Map(); // `${tenantId}:${chatId}` -> { items: [], timer: Timeout }
 const tenantQueues = new Map(); // tenantId -> Promise chain
 
-const WELCOME_AUDIO_PATTERN = /\b(bienvenid\w*|saludo\s*inicial|primer\s*contacto|presentaci[oó]n)\b/i;
-
-function isWelcomeAudio(audio) {
-  if (!audio) return false;
-  return WELCOME_AUDIO_PATTERN.test(String(audio.title || '')) || WELCOME_AUDIO_PATTERN.test(String(audio.trigger_description || ''));
-}
-
-function userExplicitlyAsksToRepeat(text = '') {
-  return /\b(repite|repetir|otra vez|de nuevo|reenv[ií]a|manda(?:me)? de nuevo|no escuch[eé]|no me lleg[oó])\b/i.test(String(text || ''));
-}
+const {
+  WELCOME_AUDIO_PATTERN,
+  isWelcomeAudio,
+  userExplicitlyAsksToRepeat,
+  safeParseLlmJson,
+  buildSimChatFacts,
+  filterPickedAudios
+} = require('./saasDecisionService');
+void WELCOME_AUDIO_PATTERN;
 
 /**
  * Hidrata el historial reciente desde saas_bot_messages_log y extrae hechos persistentes
@@ -1420,31 +1419,7 @@ function getColombiaDateTimeContext() {
   }
 }
 
-function safeParseLlmJson(raw) {
-  const cleaned = String(raw || '')
-    .replace(/```(?:json)?\s*/gi, '')
-    .replace(/```\s*$/i, '')
-    .trim();
-  if (!cleaned) return null;
-  try {
-    return JSON.parse(cleaned);
-  } catch (_) {
-    const firstBrace = cleaned.indexOf('{');
-    const lastBrace = cleaned.lastIndexOf('}');
-    if (firstBrace !== -1 && lastBrace > firstBrace) {
-      const candidate = cleaned.slice(firstBrace, lastBrace + 1);
-      try {
-        return JSON.parse(candidate);
-      } catch (_) {
-        // Último intento: limpiar comas finales inválidas antes de } o ]
-        try {
-          return JSON.parse(candidate.replace(/,\s*([}\]])/g, '$1'));
-        } catch (_) { }
-      }
-    }
-    return null;
-  }
-}
+// safeParseLlmJson importado desde ./saasDecisionService
 
 async function decideTenantReplyWithAudioLibrary(tenant, activeAudios, history, incomingText, liveDataContext = '', usageSource = 'whatsapp', chatFacts = null) {
   const audioCatalog = activeAudios.map(a => (
@@ -1926,19 +1901,19 @@ async function processHumanTenantBatch(tenantId, remoteJid, batchItems, batchVer
       return;
     }
 
-    // FIX Bug #39 / #37: bloqueo duro de bienvenida si ya hubo atención previa (incluso manual)
-    // y deduplicación de audios ya enviados en la conversación salvo pedido explícito.
-    if (Array.isArray(decision.pickedAudios) && decision.pickedAudios.length > 0 && !userExplicitlyAsksToRepeat(aiIncomingText)) {
-      const filtered = decision.pickedAudios.filter(a => {
-        if (chatCtx.hasPriorOutbound && isWelcomeAudio(a)) {
-          console.log(`[SaaS Bot #${tenantId}] 🛡️ Bloqueado audio de bienvenida #${a.id} (${a.title}) en ${remoteJid} por atención previa existente.`);
-          return false;
+    // FIX Bug #39 / #37: bloqueo duro de bienvenida y deduplicación vía saasDecisionService
+    if (Array.isArray(decision.pickedAudios) && decision.pickedAudios.length > 0) {
+      const filtered = filterPickedAudios({
+        pickedAudios: decision.pickedAudios,
+        chatFacts: chatCtx,
+        incomingText: aiIncomingText,
+        onSkip: (kind, a) => {
+          if (kind === 'welcome') {
+            console.log(`[SaaS Bot #${tenantId}] 🛡️ Bloqueado audio de bienvenida #${a.id} (${a.title}) en ${remoteJid} por atención previa existente.`);
+          } else {
+            console.log(`[SaaS Bot #${tenantId}] 🛡️ Omitido audio repetido #${a.id} (${a.title}) en ${remoteJid}.`);
+          }
         }
-        if (chatCtx.sentAudioIds.has(Number(a.id))) {
-          console.log(`[SaaS Bot #${tenantId}] 🛡️ Omitido audio repetido #${a.id} (${a.title}) en ${remoteJid}.`);
-          return false;
-        }
-        return true;
       });
       if (filtered.length !== decision.pickedAudios.length) {
         decision.pickedAudios = filtered;
@@ -3824,28 +3799,8 @@ async function simulateTenantChatTurn(tenantId, { messages = [], history = [], h
   const liveDataContext = await buildLiveDataContextForMessage(tenant, effectiveIncomingText).catch(() => '');
 
   if (activeAudios.length > 0) {
-    // Alinear Simulador con WhatsApp en vivo (#37/#38/#39): construir chatFacts desde effectiveHistory
-    const simSentAudioIds = new Set();
-    let simHasPriorOutbound = false;
-    for (const h of effectiveHistory) {
-      if (h.role === 'assistant') {
-        simHasPriorOutbound = true;
-        const idMatches = String(h.content || '').matchAll(/\bID\s*(\d+)\b/gi);
-        for (const m of idMatches) {
-          const n = Number(m[1]);
-          if (Number.isInteger(n) && n > 0) simSentAudioIds.add(n);
-        }
-        // También inferir por título exacto si el resumen no incluyó "ID N"
-        const lowContent = String(h.content || '').toLowerCase();
-        for (const a of activeAudios) {
-          const cleanTitle = String(a.title || '').trim().toLowerCase();
-          if (cleanTitle.length >= 4 && lowContent.includes(cleanTitle)) {
-            simSentAudioIds.add(Number(a.id));
-          }
-        }
-      }
-    }
-    const simChatFacts = { hasPriorOutbound: simHasPriorOutbound, sentAudioIds: simSentAudioIds };
+    // Alinear Simulador con WhatsApp en vivo (#37/#38/#39) vía saasDecisionService
+    const simChatFacts = buildSimChatFacts(effectiveHistory, activeAudios);
 
     const decision = await decideTenantReplyWithAudioLibrary(
       tenant,
@@ -3857,11 +3812,11 @@ async function simulateTenantChatTurn(tenantId, { messages = [], history = [], h
       simChatFacts
     );
 
-    if (Array.isArray(decision.pickedAudios) && decision.pickedAudios.length > 0 && !userExplicitlyAsksToRepeat(effectiveIncomingText)) {
-      const filtered = decision.pickedAudios.filter(a => {
-        if (simChatFacts.hasPriorOutbound && isWelcomeAudio(a)) return false;
-        if (simChatFacts.sentAudioIds.has(Number(a.id))) return false;
-        return true;
+    if (Array.isArray(decision.pickedAudios) && decision.pickedAudios.length > 0) {
+      const filtered = filterPickedAudios({
+        pickedAudios: decision.pickedAudios,
+        chatFacts: simChatFacts,
+        incomingText: effectiveIncomingText
       });
       if (filtered.length !== decision.pickedAudios.length) {
         decision.pickedAudios = filtered;
