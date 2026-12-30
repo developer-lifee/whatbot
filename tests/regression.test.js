@@ -1179,6 +1179,40 @@ test('registerNetflixVerifyRoutes y registerSystemAndOpsRoutes registran sus 6 r
   assert.equal(indexSrc.includes("app.get('/api/admin/system-health'"), false);
 });
 
+// --- 23. Strangler Fig: messageClassificationService + publicCatalogAndMusicRoutes ---
+test('messageClassificationService: pruebas unitarias de pagos explícitos y preguntas de asesor', () => {
+  const { isExplicitPaymentMessage, isAdvisorAwaitingReplyQuestion } = require('../services/messageClassificationService');
+  assert.equal(isExplicitPaymentMessage('ya hice el pago por nequi'), true);
+  assert.equal(isExplicitPaymentMessage('ya pagué pero necesito el código 2fa'), false);
+  assert.equal(isExplicitPaymentMessage('hola quiero info'), false);
+  assert.equal(isAdvisorAwaitingReplyQuestion('¿Ya te llegó el enlace?'), true);
+  assert.equal(isAdvisorAwaitingReplyQuestion('me confirmas si ya pudiste entrar'), true);
+  assert.equal(isAdvisorAwaitingReplyQuestion('listo ya quedó'), false);
+});
+
+test('registerPublicCatalogAndMusicRoutes registra las 4 rutas públicas y desacopla index.js', () => {
+  const { registerPublicCatalogAndMusicRoutes } = require('../routes/publicCatalogAndMusicRoutes');
+  const routes = [];
+  const mockApp = {
+    get: (p) => routes.push(`GET ${p}`),
+    all: (p) => routes.push(`ALL ${p}`)
+  };
+  registerPublicCatalogAndMusicRoutes(mockApp);
+  for (const exp of [
+    'ALL /api/music/search',
+    'ALL /api/music/link',
+    'GET /api/music/play',
+    'GET /api/public/recommended-combo'
+  ]) {
+    assert.ok(routes.includes(exp), `Falta ruta registrada: ${exp}`);
+  }
+  const indexSrc = fs.readFileSync(path.join(ROOT_DIR, 'index.js'), 'utf8');
+  assert.ok(indexSrc.includes('./routes/publicCatalogAndMusicRoutes'));
+  assert.ok(indexSrc.includes('./services/messageClassificationService'));
+  assert.equal(indexSrc.includes("app.get('/api/music/play'"), false);
+  assert.equal(indexSrc.includes("app.get('/api/public/recommended-combo'"), false);
+});
+
 async function main() {
   const startedAt = Date.now();
   let passed = 0;
