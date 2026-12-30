@@ -1390,15 +1390,37 @@ async function transcribeIncomingVoiceMessage(tenantId, msg) {
 }
 
 /**
+ * Verifica si una nota de voz/audio ya quedó entregada recientemente en WhatsApp Web
+ * (para resolver timeouts PTT sin duplicar entregas — Bug #28/#29/#36).
+ */
+function findRecentlyDeliveredAudio(recentMsgs, sentAfterSec) {
+  if (!Array.isArray(recentMsgs) || recentMsgs.length === 0) return null;
+  const threshold = (Number(sentAfterSec) || 0) - 3;
+  for (let i = recentMsgs.length - 1; i >= 0; i--) {
+    const m = recentMsgs[i];
+    if (!m || !m.fromMe) continue;
+    const mType = String(m.type || '').toLowerCase();
+    if (mType !== 'ptt' && mType !== 'audio') continue;
+    if (Number(m.timestamp || 0) >= threshold) {
+      return m;
+    }
+  }
+  return null;
+}
+
+/**
  * Envía nota de voz nativa PTT simulando grabación humana proporcional a la duración (sin marca de reenviado).
  */
 async function sendHumanVoiceNote(client, chatId, oggBuffer, durationSec = 5) {
   const recMs = Math.min(Math.max(3500, (Number(durationSec) || 5) * 650), 14000) + randomBetween(200, 900);
-  const chat = await client.getChatById(chatId).catch(() => null);
+  const chat = await withTimeout(client.getChatById(chatId), 6000, 'Timeout getChatById').catch(() => null);
   try {
-    if (chat) await chat.sendStateRecording().catch(() => { });
+    if (chat) {
+      await withTimeout(chat.sendStateRecording(), 3000, 'Timeout sendStateRecording').catch(() => { });
+    }
     await sleep(recMs);
     const media = new MessageMedia('audio/ogg; codecs=opus', oggBuffer.toString('base64'), 'voice.ogg');
+    const sentAfterSec = Math.floor(Date.now() / 1000);
     let sent;
     try {
       sent = await withTimeout(
@@ -1408,9 +1430,18 @@ async function sendHumanVoiceNote(client, chatId, oggBuffer, durationSec = 5) {
       );
     } catch (pttErr) {
       const errMsg = String(pttErr?.message || '');
-      // FIX Bug #28/#29: NO reintentar a ciegas ante timeout porque WhatsApp Web puede ya haber entregado la nota PTT
+      // FIX Bug #28/#29/#36: ante timeout, verificar primero si la nota YA llegó al chat antes de reportar fallo
       if (/timeout/i.test(errMsg)) {
-        console.error(`[SaaS Bot] Timeout enviando PTT (${errMsg}); se omite reintento automático para evitar notas de voz duplicadas.`);
+        if (chat && typeof chat.fetchMessages === 'function') {
+          const recent = await withTimeout(chat.fetchMessages({ limit: 5 }), 5000, 'Timeout verificando PTT').catch(() => []);
+          const delivered = findRecentlyDeliveredAudio(recent, sentAfterSec);
+          if (delivered && delivered.id) {
+            console.log(`[SaaS Bot] ✅ Nota PTT confirmada como entregada tras timeout (${delivered.id._serialized || 'OK'}).`);
+            markBotSentMessage(delivered);
+            return delivered;
+          }
+        }
+        console.error(`[SaaS Bot] Timeout enviando PTT (${errMsg}); no se confirmó entrega y se omite reintento automático para evitar duplicados.`);
         throw pttErr;
       }
       console.warn(`[SaaS Bot] Falló envío PTT (${errMsg}), reintentando como audio estándar...`);
@@ -1431,7 +1462,7 @@ async function sendHumanVoiceNote(client, chatId, oggBuffer, durationSec = 5) {
     markBotSentMessage(sent);
     return sent;
   } finally {
-    if (chat) await chat.clearState().catch(() => { });
+    if (chat) await withTimeout(chat.clearState(), 3000, 'Timeout clearState').catch(() => { });
   }
 }
 
@@ -1689,6 +1720,7 @@ async function processHumanTenantBatch(tenantId, remoteJid, batchItems) {
     if ((decision.mode === 'audio' || decision.mode === 'audio_and_text') && decision.pickedAudios.length > 0) {
       markAutoSending();
       let audioFailed = false;
+      let audioErrorMsg = null;
       const validAudioPaths = decision.pickedAudios
         .map(a => a.file_path)
         .filter(p => p && fs.existsSync(p));
@@ -1705,7 +1737,14 @@ async function processHumanTenantBatch(tenantId, remoteJid, batchItems) {
           logSummary = `[Nota de voz: ${titles} (${built.durationSec}s)]`;
         } catch (audioErr) {
           audioFailed = true;
-          console.warn(`[SaaS Bot #${tenantId}] Error armando/enviando nota de voz de biblioteca:`, audioErr.message);
+          audioErrorMsg = String(audioErr?.message || 'Error enviando audio');
+          console.warn(`[SaaS Bot #${tenantId}] Error armando/enviando nota de voz de biblioteca:`, audioErrorMsg);
+          if (decisionMeta) {
+            decisionMeta.audioFailed = true;
+            decisionMeta.audioError = audioErrorMsg.slice(0, 200);
+            decisionMeta.deliveryStatus = 'partial';
+          }
+          logSummary = `[⚠️ Audio no entregado: ${audioErrorMsg.slice(0, 140)}]`;
         }
       }
 
@@ -1717,7 +1756,7 @@ async function processHumanTenantBatch(tenantId, remoteJid, batchItems) {
           await sendHumanImage(sess.client, sendTargetJid, picked.image_path, cleanFollowup).catch(imgErr => {
             console.warn(`[SaaS Bot #${tenantId}] Error enviando imagen:`, imgErr.message);
           });
-          sentType = 'flow';
+          sentType = audioFailed ? 'partial' : 'flow';
           logSummary += `${logSummary ? '\n' : ''}[Imagen: ${picked.image_filename || 'adjunta'}]`;
           if (cleanFollowup) {
             logSummary += `\n${cleanFollowup}`;
@@ -1728,7 +1767,7 @@ async function processHumanTenantBatch(tenantId, remoteJid, batchItems) {
           await sleep(randomBetween(900, 1800));
           markAutoSending();
           await sendHumanText(sess.client, sendTargetJid, cleanFollowup);
-          sentType = audioFailed ? 'text' : 'audio+text';
+          sentType = audioFailed ? 'partial' : 'audio+text';
           logSummary += `${logSummary ? '\n' : ''}${cleanFollowup}`;
           sentFollowups.add(cleanFollowup);
         }
@@ -1739,7 +1778,7 @@ async function processHumanTenantBatch(tenantId, remoteJid, batchItems) {
         await sleep(randomBetween(1000, 2200));
         markAutoSending();
         await sendHumanText(sess.client, sendTargetJid, decision.replyText);
-        sentType = audioFailed ? 'text' : (sentType === 'flow' ? 'flow' : 'audio+text');
+        sentType = audioFailed ? 'partial' : (sentType === 'flow' ? 'flow' : 'audio+text');
         logSummary += `${logSummary ? '\n' : ''}${decision.replyText}`;
       }
 
@@ -1826,6 +1865,71 @@ async function processHumanTenantBatch(tenantId, remoteJid, batchItems) {
   await logTenantMessage(tenantId, remoteJid, 'out', sentType, logSummary, decisionMeta);
 }
 
+const pendingCiphertextBackfills = new Set();
+const CIPHERTEXT_RETRY_DELAYS_MS = [15000, 45000, 120000, 300000];
+
+/**
+ * FIX Bug #35: Cuando el primer mensaje de un chat de anuncio llega como ciphertext
+ * ("Esperando el mensaje" por negociación E2EE), programa reintentos pasivos para
+ * recuperarlo con su timestamp real en saas_bot_messages_log SIN re-disparar saludos.
+ */
+function scheduleCiphertextBackfill(tenantId, rawJid, msgId, originalTs, attempt = 0) {
+  if (!msgId || pendingCiphertextBackfills.has(msgId) || attempt >= CIPHERTEXT_RETRY_DELAYS_MS.length) {
+    return;
+  }
+  const delayMs = CIPHERTEXT_RETRY_DELAYS_MS[attempt];
+  pendingCiphertextBackfills.add(msgId);
+  const timer = setTimeout(async () => {
+    pendingCiphertextBackfills.delete(msgId);
+    const id = Number(tenantId);
+    const sess = sessions.get(id);
+    if (!sess || !sess.client || typeof sess.client.getChatById !== 'function') return;
+    try {
+      const chat = await withTimeout(sess.client.getChatById(rawJid), 8000, 'Timeout getChatById backfill').catch(() => null);
+      if (!chat || typeof chat.fetchMessages !== 'function') {
+        scheduleCiphertextBackfill(id, rawJid, msgId, originalTs, attempt + 1);
+        return;
+      }
+      const msgs = await withTimeout(chat.fetchMessages({ limit: 15 }), 8000, 'Timeout fetchMessages backfill').catch(() => []);
+      const found = (Array.isArray(msgs) ? msgs : []).find(m => m?.id?._serialized === msgId);
+      const recoveredBody = String(found?.body || '').trim();
+      const recoveredType = String(found?.type || '').toLowerCase();
+
+      if (!found || recoveredType === 'ciphertext' || (!recoveredBody && !found.hasMedia)) {
+        scheduleCiphertextBackfill(id, rawJid, msgId, originalTs, attempt + 1);
+        return;
+      }
+
+      const customerJid = await resolveCanonicalChatJid(id, sess.client, rawJid, found).catch(() => rawJid);
+      const [existing] = await pool.query(
+        `SELECT id FROM saas_bot_messages_log
+         WHERE tenant_id = ? AND customer_jid IN (?, ?) AND decision_meta LIKE ? LIMIT 1`,
+        [id, customerJid, rawJid, `%${msgId}%`]
+      );
+      if (existing.length > 0) return;
+
+      const msgTs = Number(found.timestamp || originalTs || Math.floor(Date.now() / 1000));
+      const logType = (recoveredType === 'ptt' || recoveredType === 'audio') ? 'audio' : (found.hasMedia ? 'media' : 'text');
+      const finalBody = recoveredBody || '[Archivo multimedia]';
+      const metaJson = JSON.stringify({
+        syncedFromHistory: true,
+        recoveredFromCiphertext: true,
+        waMessageId: msgId
+      });
+
+      await pool.query(
+        `INSERT INTO saas_bot_messages_log (tenant_id, customer_jid, direction, message_type, body, decision_meta, created_at)
+         VALUES (?, ?, 'in', ?, ?, ?, FROM_UNIXTIME(?))`,
+        [id, customerJid, logType, finalBody.slice(0, 4000), metaJson, msgTs]
+      );
+      console.log(`[SaaS Bot #${id}] 🧩 Mensaje ciphertext recuperado pasivamente en ${customerJid} (${msgId}, sin reactivar bienvenida).`);
+    } catch (err) {
+      console.warn(`[SaaS Bot #${id}] ⚠️ Error en backfill ciphertext (${msgId}):`, err.message);
+    }
+  }, delayMs);
+  if (typeof timer.unref === 'function') timer.unref();
+}
+
 async function handleIncomingTenantMessage(tenantId, msg) {
   const rawJid = msg?.from;
   if (!rawJid || rawJid.endsWith('@g.us') || rawJid === 'status@broadcast' || rawJid.includes('@newsletter') || msg.fromMe) {
@@ -1833,15 +1937,28 @@ async function handleIncomingTenantMessage(tenantId, msg) {
   }
 
   const msgId = msg.id?._serialized;
-  if (msgId && markHumanMsgProcessed(`in:${msgId}`)) return;
-
-  const isVoiceMsg = msg.type === 'ptt' || msg.type === 'audio';
+  const msgType = String(msg.type || '').toLowerCase();
+  const isVoiceMsg = msgType === 'ptt' || msgType === 'audio';
   const rawText = String(msg.body || '').trim();
+
+  // FIX Bug #35: no descartar para siempre mensajes ciphertext ("Esperando el mensaje")
+  if (msgType === 'ciphertext' || (!rawText && !isVoiceMsg && !msg.hasMedia && msgId)) {
+    console.log(`[SaaS Bot #${tenantId}] ⏳ Mensaje sin descifrar/vacío recibido (rawJid=${rawJid}, type=${msgType || 'unknown'}, id=${msgId || 'n/a'}). Programando backfill pasivo.`);
+    scheduleCiphertextBackfill(tenantId, rawJid, msgId, msg.timestamp);
+    return;
+  }
+
+  if (msgId && markHumanMsgProcessed(`in:${msgId}`)) return;
 
   if (!rawText && !isVoiceMsg) return;
 
   const sess = sessions.get(Number(tenantId));
   const remoteJid = await resolveCanonicalChatJid(tenantId, sess?.client, rawJid, msg).catch(() => rawJid);
+
+  // FIX Bug #34: logging diagnóstico explícito para contactos @lid sin teléfono visible o chats archivados
+  if (isLidJid(remoteJid)) {
+    console.log(`[SaaS Bot #${tenantId}] 📩 Entrante @lid sin teléfono visible: rawJid=${rawJid}, thread=${remoteJid}, type=${msgType || 'text'}, archived=${Boolean(msg?._data?.archive)}`);
+  }
 
   // Capa 2 CTWA: si el mensaje entrante viene de un anuncio CTWA o llega <30s tras un saludo saliente en chat frío, revertir pausa falsa
   const coldKey = `${Number(tenantId)}:${remoteJid}`;
@@ -1940,7 +2057,9 @@ async function syncMissedTenantMessages(tenantId, client) {
       .slice(0, 25);
 
     for (const chat of recentChats) {
-      const customerJid = chat.id._serialized;
+      const rawCustomerJid = chat.id._serialized;
+      // FIX Bug #34: unificar @lid -> @c.us cuando sea posible, manteniendo @lid como hilo válido si no hay teléfono visible
+      const customerJid = await resolveCanonicalChatJid(id, client, rawCustomerJid).catch(() => rawCustomerJid);
       let msgs = [];
       try {
         msgs = await chat.fetchMessages({ limit: 15 });
@@ -1954,8 +2073,8 @@ async function syncMissedTenantMessages(tenantId, client) {
       const [existingRows] = await pool.query(
         `SELECT direction, body, decision_meta, UNIX_TIMESTAMP(created_at) AS ts
          FROM saas_bot_messages_log
-         WHERE tenant_id = ? AND customer_jid = ? AND created_at >= DATE_SUB(NOW(), INTERVAL 24 HOUR)`,
-        [id, customerJid]
+         WHERE tenant_id = ? AND customer_jid IN (?, ?) AND created_at >= DATE_SUB(NOW(), INTERVAL 24 HOUR)`,
+        [id, customerJid, rawCustomerJid]
       );
 
       let chatHadInsert = false;
@@ -4169,5 +4288,6 @@ module.exports = {
   createSaasBugTicket,
   listSaasBugTickets,
   updateSaasBugTicketStatus,
-  getTenantsAiUsageSummary
+  getTenantsAiUsageSummary,
+  findRecentlyDeliveredAudio
 };

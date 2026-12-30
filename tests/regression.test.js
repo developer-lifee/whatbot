@@ -918,6 +918,25 @@ test('guardias estáticos: index.js delega en paymentReceiptFlowService y adminC
   assert.ok(routesSrc.includes("path.resolve(__dirname, '..')"), 'adminChatRoutes.js debe resolver uploads/media desde ROOT_DIR');
 });
 
+// --- 15. Bugs SaaS #34, #35 y #36 (Kromex /mi-bot) ---
+test('saasBotManager (#34/#35/#36): canoniza @lid en sync, backfill pasivo de ciphertext y entrega parcial PTT', () => {
+  const src = fs.readFileSync(path.join(ROOT_DIR, 'services', 'saasBotManager.js'), 'utf8');
+  // #34: syncMissedTenantMessages debe resolver @lid -> @c.us y buscar por ambas claves
+  assert.ok(src.includes('const customerJid = await resolveCanonicalChatJid(id, client, rawCustomerJid)'), 'syncMissedTenantMessages debe canonizar @lid');
+  assert.ok(src.includes('customer_jid IN (?, ?)'), 'syncMissedTenantMessages debe deduplicar contra @lid y @c.us');
+  assert.ok(src.includes('Entrante @lid sin teléfono visible'), 'handleIncomingTenantMessage debe loggear @lid sin teléfono');
+  // #35: ciphertext debe programar backfill pasivo sin reactivar bienvenida
+  assert.ok(src.includes('function scheduleCiphertextBackfill'), 'Debe existir scheduleCiphertextBackfill');
+  assert.ok(src.includes('recoveredFromCiphertext: true'), 'Backfill ciphertext debe marcar origen pasivo');
+  // #36: timeout PTT verifica entrega previa y flujo automático marca partial cuando falla audio
+  assert.ok(src.includes('function findRecentlyDeliveredAudio'), 'Debe existir findRecentlyDeliveredAudio');
+  assert.ok(src.includes("decisionMeta.deliveryStatus = 'partial'"), 'Debe marcar deliveryStatus partial al fallar audio');
+  assert.ok(src.includes("sentType = audioFailed ? 'partial' : 'flow'"), 'No debe sobrescribir fallo de audio como flow completo');
+
+  const loggerSrc = fs.readFileSync(path.join(ROOT_DIR, 'messageLogger.js'), 'utf8');
+  assert.ok(loggerSrc.includes('GREATEST(COALESCE(last_message_time'), 'messageLogger.js debe preservar orden cronológico real');
+});
+
 async function main() {
   const startedAt = Date.now();
   let passed = 0;

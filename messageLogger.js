@@ -135,7 +135,10 @@ async function saveMessage(message, botIntent = null) {
             }
         }
 
+        const originalTimestamp = message.timestamp ? new Date(message.timestamp * 1000) : new Date();
+
         // Ensure customer and chat exist to avoid foreign key errors
+        // FIX Bug #35: preservar el orden cronológico real cuando un mensaje se inserta tarde (GREATEST)
         if (customerPhone) {
             const contactName = senderName || customerPhone;
             await pool.query(
@@ -145,22 +148,25 @@ async function saveMessage(message, botIntent = null) {
             
             await pool.query(
                 `INSERT INTO chats (chat_id, customer_phone, status, last_message_text, last_message_time)
-                 VALUES (?, ?, 'bot', ?, NOW())
-                 ON DUPLICATE KEY UPDATE last_message_text = VALUES(last_message_text), last_message_time = NOW(), customer_phone = VALUES(customer_phone)`,
-                [chatId, customerPhone, body.substring(0, 500)]
+                 VALUES (?, ?, 'bot', ?, ?)
+                 ON DUPLICATE KEY UPDATE
+                   last_message_text = IF(? >= COALESCE(last_message_time, '1970-01-01'), VALUES(last_message_text), last_message_text),
+                   last_message_time = GREATEST(COALESCE(last_message_time, '1970-01-01'), ?),
+                   customer_phone = VALUES(customer_phone)`,
+                [chatId, customerPhone, body.substring(0, 500), originalTimestamp, originalTimestamp, originalTimestamp]
             );
         } else if (chatId) {
             await pool.query(
                 `INSERT INTO chats (chat_id, status, last_message_text, last_message_time)
-                 VALUES (?, 'bot', ?, NOW())
-                 ON DUPLICATE KEY UPDATE last_message_text = VALUES(last_message_text), last_message_time = NOW()`,
-                [chatId, body.substring(0, 500)]
+                 VALUES (?, 'bot', ?, ?)
+                 ON DUPLICATE KEY UPDATE
+                   last_message_text = IF(? >= COALESCE(last_message_time, '1970-01-01'), VALUES(last_message_text), last_message_text),
+                   last_message_time = GREATEST(COALESCE(last_message_time, '1970-01-01'), ?)`,
+                [chatId, body.substring(0, 500), originalTimestamp, originalTimestamp, originalTimestamp]
             );
         }
 
         const columns = await getMessagesTableColumns();
-        
-        const originalTimestamp = message.timestamp ? new Date(message.timestamp * 1000) : new Date();
         
         let queryFields = ['message_id', 'chat_id', 'sender_id', 'sender_name', 'body', 'media_path', 'media_mime', 'bot_intent', 'created_at'];
         let queryValues = [messageId, chatId, senderId, senderName, body, mediaPath, mediaMime, botIntent, originalTimestamp];
