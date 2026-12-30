@@ -25,8 +25,79 @@ if (!fs.existsSync(SESSIONS_ROOT)) {
 const sessionCore = createScopedSessionCore();
 const sessions = new Map(); // tenantId -> { client, status, qrDataUrl, phone, lastError, isStarting, manualStop }
 const chatHistories = new Map(); // `${tenantId}:${chatId}` -> [{ role, content }]
+const chatBatchVersions = new Map(); // `${tenantId}:${chatId}` -> incrementing version counter
 const incomingBatches = new Map(); // `${tenantId}:${chatId}` -> { items: [], timer: Timeout }
 const tenantQueues = new Map(); // tenantId -> Promise chain
+
+const WELCOME_AUDIO_PATTERN = /\b(bienvenid\w*|saludo\s*inicial|primer\s*contacto|presentaci[oó]n)\b/i;
+
+function isWelcomeAudio(audio) {
+  if (!audio) return false;
+  return WELCOME_AUDIO_PATTERN.test(String(audio.title || '')) || WELCOME_AUDIO_PATTERN.test(String(audio.trigger_description || ''));
+}
+
+function userExplicitlyAsksToRepeat(text = '') {
+  return /\b(repite|repetir|otra vez|de nuevo|reenv[ií]a|manda(?:me)? de nuevo|no escuch[eé]|no me lleg[oó])\b/i.test(String(text || ''));
+}
+
+/**
+ * Hidrata el historial reciente desde saas_bot_messages_log y extrae hechos persistentes
+ * (si ya hubo atención previa incluso manual, y qué audio_ids ya fueron enviados).
+ */
+async function loadHydratedChatContext(tenantId, remoteJid, historyLimit = 24) {
+  const histKey = `${tenantId}:${remoteJid}`;
+  let history = chatHistories.get(histKey) || [];
+  let hasPriorOutbound = false;
+  const sentAudioIds = new Set();
+
+  try {
+    const [rows] = await pool.query(
+      `SELECT direction, message_type, body, decision_meta
+       FROM saas_bot_messages_log
+       WHERE tenant_id = ? AND customer_jid = ?
+       ORDER BY created_at DESC, id DESC
+       LIMIT 60`,
+      [tenantId, remoteJid]
+    );
+    if (Array.isArray(rows) && rows.length > 0) {
+      const ordered = [...rows].reverse();
+      for (const r of ordered) {
+        if (r.direction === 'out') {
+          hasPriorOutbound = true;
+          if (r.decision_meta) {
+            try {
+              const meta = typeof r.decision_meta === 'string' ? JSON.parse(r.decision_meta) : r.decision_meta;
+              if (Array.isArray(meta?.audioIds)) {
+                for (const id of meta.audioIds) {
+                  const n = Number(id);
+                  if (Number.isInteger(n) && n > 0) sentAudioIds.add(n);
+                }
+              }
+            } catch (_) { }
+          }
+        }
+      }
+      // Re-hidratar memoria si está vacía o tras reinicio/reconexión/pausa
+      if (history.length === 0) {
+        history = ordered.slice(-historyLimit).map(r => ({
+          role: r.direction === 'out' ? 'assistant' : 'user',
+          content: String(r.body || '').slice(0, 1200)
+        })).filter(m => m.content.trim().length > 0);
+        chatHistories.set(histKey, history);
+      }
+    }
+  } catch (err) {
+    console.warn(`[SaaS Bot #${tenantId}] Error hidratando historial de ${remoteJid}:`, err.message);
+  }
+
+  return { history, hasPriorOutbound, sentAudioIds };
+}
+
+function hasNewerIncomingMessage(batchKey, batchVersion) {
+  if ((chatBatchVersions.get(batchKey) || 0) > Number(batchVersion || 0)) return true;
+  if (incomingBatches.has(batchKey)) return true;
+  return false;
+}
 const humanPausedChats = sessionCore.humanPausedChats;
 const botSentMessageIds = sessionCore.botSentMessageIds;
 const canonicalToReplyJidCache = sessionCore.canonicalToReplyJidCache;
@@ -1281,10 +1352,16 @@ function safeParseLlmJson(raw) {
   }
 }
 
-async function decideTenantReplyWithAudioLibrary(tenant, activeAudios, history, incomingText, liveDataContext = '', usageSource = 'whatsapp') {
+async function decideTenantReplyWithAudioLibrary(tenant, activeAudios, history, incomingText, liveDataContext = '', usageSource = 'whatsapp', chatFacts = null) {
   const audioCatalog = activeAudios.map(a => (
     `- ID ${a.id} | Título: "${a.title}" (${a.duration_sec || 5}s) | Cuándo usarlo: ${a.trigger_description}`
   )).join('\n');
+
+  const priorSentIds = chatFacts?.sentAudioIds ? Array.from(chatFacts.sentAudioIds) : [];
+  const persistentContextBlock = chatFacts ? [
+    chatFacts.hasPriorOutbound ? '- ATENCIÓN PREVIA: ESTA CONVERSACIÓN YA FUE ATENDIDA ANTES (por el bot o un asesor manual). NO envíes audios de bienvenida, saludo inicial ni presentación nuevamente aunque el cliente solo salude.' : '',
+    priorSentIds.length > 0 ? `- AUDIOS YA ENVIADOS EN ESTA CONVERSACIÓN (NO REPETIR salvo solicitud explícita): [${priorSentIds.join(', ')}].` : ''
+  ].filter(Boolean).join('\n') : '';
 
   const systemInstruction = [
     tenant.system_prompt || `Eres el asistente virtual oficial de ${tenant.business_name}.`,
@@ -1293,6 +1370,7 @@ async function decideTenantReplyWithAudioLibrary(tenant, activeAudios, history, 
     tenant.business_description ? `Descripción del negocio: ${tenant.business_description}` : '',
     tenant.knowledge_base ? `BASE DE CONOCIMIENTO:\n${tenant.knowledge_base}` : '',
     liveDataContext || '',
+    persistentContextBlock ? `\nESTADO PERSISTENTE DEL CHAT (OBLIGATORIO RESPETAR):\n${persistentContextBlock}` : '',
     `\nBIBLIOTECA DE AUDIOS PREGRABADOS DISPONIBLES:\n${audioCatalog}`,
     `\nINSTRUCCIONES DEL DECIDIDOR DE RESPUESTA (OBLIGATORIO):
 Responde ÚNICAMENTE con un JSON válido con este formato exacto:
@@ -1307,7 +1385,7 @@ Reglas para decidir:
 2. Usa "mode": "audio_and_text" solo si además del audio hace falta dejar por escrito un dato puntual (un número de cuenta, un enlace o un valor exacto que esté en la base de conocimiento).
 3. Si ningún audio aplica a lo que preguntó el cliente, usa "mode": "text", deja "audio_ids": [] y redacta en "reply_text" una respuesta humana, natural y breve para WhatsApp.
 4. Si el cliente responde de forma breve afirmativa o negativa ("Sí", "Dale", "Sí, porfa", "Claro", "No"), interprétalo como respuesta directa a la pregunta o invitación descrita en la última nota de voz del historial y avanza al siguiente paso del flujo.
-5. No repitas un audio_id que ya fue enviado en el turno inmediatamente anterior del historial, salvo que el cliente vuelva a pedir explícitamente esa misma información.
+5. No repitas un audio_id que ya haya sido enviado antes en ESTA conversación (ni siquiera si hubo mensajes intermedios sobre pagos o dudas), salvo que el cliente pida explícitamente repetirlo. Si la descripción de un audio exige una condición (ej. ciudad conocida o dato ya entregado) y ese dato NO aparece en el historial, NO elijas ese audio.
 6. Si el cliente pide hablar con un asesor humano o el caso debe derivarse a revisión humana sin respuesta automática, usa "mode": "handoff", deja "audio_ids": [] y "reply_text": "".
 7. Conserva en memoria la cantidad o promoción elegida por el cliente en turnos anteriores (ej. "la promoción de los tres" = 3 unidades) y cotízala directamente sin reenviar audios de cobertura si no preguntó por cobertura. Si el precio/total ya fue informado y el cliente confirma la compra, pide únicamente los datos pendientes.
 8. VALIDACIÓN ESTRICTA DE CALENDARIO Y DÍAS SIN REPARTO: Antes de seleccionar un audio, contrasta lo que dice su título/descripción con la REFERENCIA DE CALENDARIO RELATIVO (HOY, MAÑANA, PASADO MAÑANA) y las reglas de operación del negocio. Si un audio dice "mañana", "pasado mañana", "hoy" o un día específico que coincida con un día NO hábil o sin reparto (ej. domingo), NO elijas ese audio: usa "mode": "text", deja "audio_ids": [] y responde aclarando con precisión el siguiente día hábil de entrega.`
@@ -1315,7 +1393,7 @@ Reglas para decidir:
 
   const llmMessages = [
     { role: 'system', content: systemInstruction },
-    ...history.slice(-8),
+    ...history.slice(-16),
     { role: 'user', content: incomingText }
   ];
 
@@ -1546,7 +1624,7 @@ function parseDecisionMeta(raw) {
   }
 }
 
-async function logTenantMessage(tenantId, customerJid, direction, messageType, body, decisionMeta = null) {
+async function logTenantMessage(tenantId, customerJid, direction, messageType, body, decisionMeta = null, options = null) {
   try {
     const cleanBody = String(body || '').slice(0, 4000);
     if (direction === 'out') {
@@ -1563,19 +1641,28 @@ async function logTenantMessage(tenantId, customerJid, direction, messageType, b
       }, 10500);
     }
     const metaJson = decisionMeta ? JSON.stringify(decisionMeta).slice(0, 4000) : null;
-    await pool.query(
-      'INSERT INTO saas_bot_messages_log (tenant_id, customer_jid, direction, message_type, body, decision_meta) VALUES (?, ?, ?, ?, ?, ?)',
-      [tenantId, customerJid, direction, messageType, cleanBody, metaJson]
-    );
+    const rawTs = options?.createdAt;
+    const validTs = rawTs ? new Date(rawTs) : null;
+    if (validTs && !Number.isNaN(validTs.getTime())) {
+      await pool.query(
+        'INSERT INTO saas_bot_messages_log (tenant_id, customer_jid, direction, message_type, body, decision_meta, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+        [tenantId, customerJid, direction, messageType, cleanBody, metaJson, validTs]
+      );
+    } else {
+      await pool.query(
+        'INSERT INTO saas_bot_messages_log (tenant_id, customer_jid, direction, message_type, body, decision_meta) VALUES (?, ?, ?, ?, ?, ?)',
+        [tenantId, customerJid, direction, messageType, cleanBody, metaJson]
+      );
+    }
   } catch (err) {
     console.warn(`[SaaS Bot #${tenantId}] Error guardando log:`, err.message);
   }
 }
 
-function enqueueTenantBatch(tenantId, remoteJid, items) {
+function enqueueTenantBatch(tenantId, remoteJid, items, batchVersion = 0) {
   const prev = tenantQueues.get(tenantId) || Promise.resolve();
   const next = prev
-    .then(() => processHumanTenantBatch(tenantId, remoteJid, items))
+    .then(() => processHumanTenantBatch(tenantId, remoteJid, items, batchVersion))
     .catch(err => {
       console.error(`[SaaS Bot #${tenantId}] Error en cola humana:`, err.message);
     })
@@ -1584,7 +1671,7 @@ function enqueueTenantBatch(tenantId, remoteJid, items) {
   tenantQueues.set(tenantId, next);
 }
 
-async function processHumanTenantBatch(tenantId, remoteJid, batchItems) {
+async function processHumanTenantBatch(tenantId, remoteJid, batchItems, batchVersion = 0) {
   const tenant = await getTenantById(tenantId);
   if (!tenant) return;
 
@@ -1610,8 +1697,22 @@ async function processHumanTenantBatch(tenantId, remoteJid, batchItems) {
   const incomingText = combinedText || (isVoiceMsg ? '[Nota de voz recibida (no se pudo transcribir)]' : '');
   if (!incomingText) return;
 
+  // FIX Bug #37: conservar el timestamp real de llegada de WhatsApp para el orden cronológico en Chats en Vivo
+  const arrivalTimestamps = resolvedItems
+    .map(x => Number(x.timestampMs || 0))
+    .filter(n => Number.isFinite(n) && n > 0);
+  const earliestArrivalMs = arrivalTimestamps.length > 0 ? Math.min(...arrivalTimestamps) : null;
+
   // Registrar SIEMPRE el mensaje entrante en Chats en Vivo, incluso si el bot está en pausa global o por chat
-  await logTenantMessage(tenantId, remoteJid, 'in', isVoiceMsg ? 'audio' : 'text', incomingText);
+  await logTenantMessage(
+    tenantId,
+    remoteJid,
+    'in',
+    isVoiceMsg ? 'audio' : 'text',
+    incomingText,
+    null,
+    earliestArrivalMs ? { createdAt: earliestArrivalMs } : null
+  );
 
   if (tenant.status !== 'active' || !tenant.is_bot_active) {
     console.log(`[SaaS Bot #${tenantId}] ⏸️ Bot pausado globalmente — mensaje de ${remoteJid} registrado en Chats en Vivo sin respuesta automática.`);
@@ -1695,7 +1796,9 @@ async function processHumanTenantBatch(tenantId, remoteJid, batchItems) {
   }
 
   const histKey = `${tenantId}:${remoteJid}`;
-  const history = chatHistories.get(histKey) || [];
+  // FIX Bug #38 / #39: hidratar historial persistente desde MariaDB y detectar atención previa + audios enviados
+  const chatCtx = await loadHydratedChatContext(tenantId, remoteJid, 24);
+  const history = chatCtx.history;
 
   const [activeAudios] = await pool.query(
     'SELECT id, title, trigger_description, file_path, image_path, image_filename, followup_text, duration_sec FROM saas_bot_audios WHERE tenant_id = ? AND is_active = 1 ORDER BY id ASC',
@@ -1717,10 +1820,38 @@ async function processHumanTenantBatch(tenantId, remoteJid, batchItems) {
   if (activeAudios.length > 0) {
     let decision;
     try {
-      decision = await decideTenantReplyWithAudioLibrary(tenant, activeAudios, history, aiIncomingText, liveDataContext);
+      decision = await decideTenantReplyWithAudioLibrary(tenant, activeAudios, history, aiIncomingText, liveDataContext, 'whatsapp', chatCtx);
     } catch (err) {
       console.error(`[SaaS Bot #${tenantId}] Error en decididor de audios:`, err.message);
       return;
+    }
+
+    // FIX Bug #38: si llegaron mensajes nuevos mientras la IA decidía, descartar respuesta obsoleta
+    if (hasNewerIncomingMessage(histKey, batchVersion)) {
+      console.log(`[SaaS Bot #${tenantId}] ⏭️ Respuesta obsoleta descartada en ${remoteJid} porque llegaron mensajes nuevos durante la preparación.`);
+      return;
+    }
+
+    // FIX Bug #39 / #37: bloqueo duro de bienvenida si ya hubo atención previa (incluso manual)
+    // y deduplicación de audios ya enviados en la conversación salvo pedido explícito.
+    if (Array.isArray(decision.pickedAudios) && decision.pickedAudios.length > 0 && !userExplicitlyAsksToRepeat(aiIncomingText)) {
+      const filtered = decision.pickedAudios.filter(a => {
+        if (chatCtx.hasPriorOutbound && isWelcomeAudio(a)) {
+          console.log(`[SaaS Bot #${tenantId}] 🛡️ Bloqueado audio de bienvenida #${a.id} (${a.title}) en ${remoteJid} por atención previa existente.`);
+          return false;
+        }
+        if (chatCtx.sentAudioIds.has(Number(a.id))) {
+          console.log(`[SaaS Bot #${tenantId}] 🛡️ Omitido audio repetido #${a.id} (${a.title}) en ${remoteJid}.`);
+          return false;
+        }
+        return true;
+      });
+      if (filtered.length !== decision.pickedAudios.length) {
+        decision.pickedAudios = filtered;
+        if (filtered.length === 0) {
+          decision.mode = decision.replyText ? 'text' : 'handoff';
+        }
+      }
     }
 
     decisionMeta = {
@@ -1813,7 +1944,7 @@ async function processHumanTenantBatch(tenantId, remoteJid, batchItems) {
     const richHistoryContent = buildRichAudioHistorySummary(decision.pickedAudios, decision.mode, decision.replyText, decision.reason) || logSummary;
     history.push({ role: 'user', content: aiIncomingText });
     history.push({ role: 'assistant', content: richHistoryContent });
-    chatHistories.set(histKey, history.slice(-12));
+    chatHistories.set(histKey, history.slice(-24));
   } else {
     // Flujo clásico (texto o ElevenLabs TTS) si el cliente no ha subido audios pregrabados
     const systemInstruction = [
@@ -1823,6 +1954,7 @@ async function processHumanTenantBatch(tenantId, remoteJid, batchItems) {
       tenant.business_description ? `Descripción del negocio: ${tenant.business_description}` : '',
       tenant.knowledge_base ? `BASE DE CONOCIMIENTO:\n${tenant.knowledge_base}` : '',
       liveDataContext || '',
+      chatCtx.hasPriorOutbound ? 'Regla de continuidad: ESTA conversación ya fue atendida anteriormente; NO repitas el saludo de bienvenida ni la presentación inicial.' : '',
       'Regla de WhatsApp: responde claro, conciso y natural en español sin inventar datos no confirmados.'
     ].filter(Boolean).join('\n\n');
 
@@ -1830,7 +1962,7 @@ async function processHumanTenantBatch(tenantId, remoteJid, batchItems) {
     try {
       replyText = await callLlmCompletion([
         { role: 'system', content: systemInstruction },
-        ...history.slice(-8),
+        ...history.slice(-16),
         { role: 'user', content: aiIncomingText }
       ], { temperature: 0.5, maxTokens: 550, tenantId: tenant.id, source: 'whatsapp' });
     } catch (err) {
@@ -1838,9 +1970,14 @@ async function processHumanTenantBatch(tenantId, remoteJid, batchItems) {
       return;
     }
 
+    if (hasNewerIncomingMessage(histKey, batchVersion)) {
+      console.log(`[SaaS Bot #${tenantId}] ⏭️ Respuesta de texto obsoleta descartada en ${remoteJid} porque llegaron mensajes nuevos durante la preparación.`);
+      return;
+    }
+
     history.push({ role: 'user', content: aiIncomingText });
     history.push({ role: 'assistant', content: replyText });
-    chatHistories.set(histKey, history.slice(-12));
+    chatHistories.set(histKey, history.slice(-24));
 
     const shouldReplyVoice = Boolean(
       tenant.elevenlabs_enabled &&
@@ -1988,20 +2125,25 @@ async function handleIncomingTenantMessage(tenantId, msg) {
 
   // Agrupa ráfagas de mensajes del mismo cliente durante 5.5s antes de procesar en la cola humana
   const batchKey = `${tenantId}:${remoteJid}`;
+  const nextVersion = (chatBatchVersions.get(batchKey) || 0) + 1;
+  chatBatchVersions.set(batchKey, nextVersion);
+
   let batch = incomingBatches.get(batchKey);
   if (!batch) {
-    batch = { items: [], timer: null };
+    batch = { items: [], timer: null, version: nextVersion };
     incomingBatches.set(batchKey, batch);
   }
+  batch.version = nextVersion;
+  const timestampMs = msg?.timestamp ? Number(msg.timestamp) * 1000 : Date.now();
   const voicePromise = isVoiceMsg ? transcribeIncomingVoiceMessage(tenantId, msg) : null;
-  batch.items.push({ text: rawText, isVoice: isVoiceMsg, voicePromise });
+  batch.items.push({ text: rawText, isVoice: isVoiceMsg, voicePromise, timestampMs });
 
   if (batch.timer) clearTimeout(batch.timer);
   batch.timer = setTimeout(() => {
     const done = incomingBatches.get(batchKey);
     incomingBatches.delete(batchKey);
     if (done && done.items.length > 0) {
-      enqueueTenantBatch(tenantId, remoteJid, done.items);
+      enqueueTenantBatch(tenantId, remoteJid, done.items, done.version);
     }
   }, 5500);
 }

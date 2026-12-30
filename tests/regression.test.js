@@ -937,6 +937,18 @@ test('saasBotManager (#34/#35/#36): canoniza @lid en sync, backfill pasivo de ci
   assert.ok(loggerSrc.includes('GREATEST(COALESCE(last_message_time'), 'messageLogger.js debe preservar orden cronológico real');
 });
 
+// --- 16. Bugs SaaS #37, #38 y #39 (Kromex /mi-bot) ---
+test('saasBotManager (#37/#38/#39): hidrata historial, bloquea bienvenida repetida, descarta obsoletas y preserva timestamp real', () => {
+  const src = fs.readFileSync(path.join(ROOT_DIR, 'services', 'saasBotManager.js'), 'utf8');
+  assert.ok(src.includes('async function loadHydratedChatContext'), 'Debe hidratar historial persistente desde MariaDB');
+  assert.ok(src.includes('function isWelcomeAudio'), 'Debe identificar audios de bienvenida');
+  assert.ok(src.includes('chatCtx.hasPriorOutbound && isWelcomeAudio(a)'), 'Debe bloquear bienvenida si ya hubo atención previa');
+  assert.ok(src.includes('chatCtx.sentAudioIds.has(Number(a.id))'), 'Debe evitar repetir audios ya enviados en la conversación');
+  assert.ok(src.includes('function hasNewerIncomingMessage'), 'Debe verificar mensajes nuevos antes de enviar');
+  assert.ok(src.includes('chatBatchVersions'), 'Debe versionar lotes entrantes para descartar respuestas obsoletas');
+  assert.ok(src.includes('earliestArrivalMs ? { createdAt: earliestArrivalMs } : null'), 'Debe guardar timestamp real de WhatsApp en Chats en Vivo');
+});
+
 async function main() {
   const startedAt = Date.now();
   let passed = 0;
