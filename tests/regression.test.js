@@ -1002,6 +1002,33 @@ test('saasBotManager: separa internal_diagnosis, persiste pausas en MariaDB y lo
   assert.ok(src.includes('replace(/,\\s*([}\\]])/g'), 'safeParseLlmJson debe tolerar comas finales inválidas');
 });
 
+// --- 19. Strangler Fig: routes/boldRoutes.js ---
+test('registerBoldRoutes registra las 3 rutas /api/bold/* y desacopla index.js', () => {
+  const { registerBoldRoutes } = require('../routes/boldRoutes');
+  const routes = [];
+  const mockApp = {
+    get: (p) => routes.push(`GET ${p}`),
+    post: (p) => routes.push(`POST ${p}`)
+  };
+  registerBoldRoutes(mockApp, {
+    getClient: () => null,
+    userStates: createUserStateStore({ autoSave: false })
+  });
+  for (const exp of [
+    'POST /api/bold/generate-token',
+    'POST /api/bold/webhook',
+    'GET /api/bold/check-status/:orderId'
+  ]) {
+    assert.ok(routes.includes(exp), `Falta ruta registrada en boldRoutes: ${exp}`);
+  }
+  const indexSrc = fs.readFileSync(path.join(ROOT_DIR, 'index.js'), 'utf8');
+  assert.ok(indexSrc.includes('./routes/boldRoutes'), 'index.js debe importar boldRoutes');
+  assert.equal(indexSrc.includes("app.post('/api/bold/webhook'"), false);
+  assert.equal(indexSrc.includes("app.post('/api/bold/generate-token'"), false);
+  const boldSrc = fs.readFileSync(path.join(ROOT_DIR, 'routes', 'boldRoutes.js'), 'utf8');
+  assert.equal(/(?<![.\w$])client(?![\w$])/.test(boldSrc.replace(/\/\/.*$/gm, '')), false, 'boldRoutes.js no debe tener referencias sueltas a client');
+});
+
 async function main() {
   const startedAt = Date.now();
   let passed = 0;
