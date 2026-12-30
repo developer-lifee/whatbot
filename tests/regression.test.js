@@ -994,8 +994,9 @@ test('registerAdminTicketRoutes registra las 11 rutas de tickets/métricas y des
 test('saasBotManager: separa internal_diagnosis, persiste pausas en MariaDB y loggea status Gemini', () => {
   const src = fs.readFileSync(path.join(ROOT_DIR, 'services', 'saasBotManager.js'), 'utf8');
   assert.ok(src.includes('internal_diagnosis TEXT NULL'), 'Debe existir columna internal_diagnosis en saas_bot_bug_tickets');
-  assert.ok(src.includes("CASE WHEN admin_notes LIKE '[Auto-diagnóstico CLI]%' THEN NULL ELSE admin_notes END"), 'listSaasBugTickets debe ocultar diagnóstico CLI crudo al tenant');
-  assert.ok(src.includes('SET internal_diagnosis = ?'), 'Auto-diagnóstico CLI debe guardarse en internal_diagnosis y no en admin_notes');
+  const btSrc = fs.readFileSync(path.join(ROOT_DIR, 'services', 'saasBugTicketService.js'), 'utf8');
+  assert.ok(btSrc.includes("CASE WHEN admin_notes LIKE '[Auto-diagnóstico CLI]%' THEN NULL ELSE admin_notes END"), 'listSaasBugTickets debe ocultar diagnóstico CLI crudo al tenant');
+  assert.ok(btSrc.includes('SET internal_diagnosis = ?'), 'Auto-diagnóstico CLI debe guardarse en internal_diagnosis y no en admin_notes');
   assert.ok(src.includes('CREATE TABLE IF NOT EXISTS saas_bot_chat_pauses'), 'Debe existir tabla saas_bot_chat_pauses');
   assert.ok(src.includes('async function persistChatPauseState'), 'setChatPauseState debe persistir en MariaDB');
   assert.ok(src.includes('async function hydrateChatPausesFromDb'), 'Debe restaurar pausas/handoffs al iniciar');
@@ -1312,6 +1313,23 @@ test('supportQueueService: filtra respuestas vacías/emoji, omite tardías y des
   const indexSrc = fs.readFileSync(path.join(ROOT_DIR, 'index.js'), 'utf8');
   assert.ok(indexSrc.includes('./services/jidResolutionService'));
   assert.ok(indexSrc.includes('./services/supportQueueService'));
+});
+
+// --- 29. Strangler Fig: saasBugTicketService + miscPublicAndAdminRoutes (0 rutas inline en index.js!) ---
+test('saasBugTicketService y miscPublicAndAdminRoutes dejan 0 rutas inline en index.js', () => {
+  const { createSaasBugTicketService } = require('../services/saasBugTicketService');
+  const { registerMiscPublicAndAdminRoutes } = require('../routes/miscPublicAndAdminRoutes');
+  const bt = createSaasBugTicketService({ ensureSaasBotTables: async () => {}, getTenantById: async () => null, ERRORS_BOT_GROUP_ID: 'g@g.us' });
+  for (const fn of ['createSaasBugTicket', 'attachCommentsToBugTickets', 'listSaasBugTickets', 'addSaasBugTicketComment', 'updateSaasBugTicketStatus']) {
+    assert.equal(typeof bt[fn], 'function', `Falta ${fn} en saasBugTicketService`);
+  }
+  const routes = [];
+  registerMiscPublicAndAdminRoutes({ get: (p) => routes.push(`GET ${p}`) });
+  assert.deepEqual(routes, ['GET /', 'GET /api/admin/clients', 'GET /l/:code']);
+
+  const indexSrc = fs.readFileSync(path.join(ROOT_DIR, 'index.js'), 'utf8');
+  const inlineRoutes = indexSrc.match(/^\s*app\.(get|post|put|delete|patch|all)\(/gm) || [];
+  assert.equal(inlineRoutes.length, 0, `Aún quedan rutas inline en index.js: ${inlineRoutes.join(', ')}`);
 });
 
 async function main() {
