@@ -989,6 +989,19 @@ test('registerAdminTicketRoutes registra las 11 rutas de tickets/métricas y des
   assert.equal(indexSrc.includes("app.get('/api/admin/tickets/metrics'"), false);
 });
 
+// --- 18. Endurecimiento SaaS: internal_diagnosis, pausas persistentes y logs LLM ---
+test('saasBotManager: separa internal_diagnosis, persiste pausas en MariaDB y loggea status Gemini', () => {
+  const src = fs.readFileSync(path.join(ROOT_DIR, 'services', 'saasBotManager.js'), 'utf8');
+  assert.ok(src.includes('internal_diagnosis TEXT NULL'), 'Debe existir columna internal_diagnosis en saas_bot_bug_tickets');
+  assert.ok(src.includes("CASE WHEN admin_notes LIKE '[Auto-diagnóstico CLI]%' THEN NULL ELSE admin_notes END"), 'listSaasBugTickets debe ocultar diagnóstico CLI crudo al tenant');
+  assert.ok(src.includes('SET internal_diagnosis = ?'), 'Auto-diagnóstico CLI debe guardarse en internal_diagnosis y no en admin_notes');
+  assert.ok(src.includes('CREATE TABLE IF NOT EXISTS saas_bot_chat_pauses'), 'Debe existir tabla saas_bot_chat_pauses');
+  assert.ok(src.includes('async function persistChatPauseState'), 'setChatPauseState debe persistir en MariaDB');
+  assert.ok(src.includes('async function hydrateChatPausesFromDb'), 'Debe restaurar pausas/handoffs al iniciar');
+  assert.ok(src.includes('Gemini (${model}) HTTP ${res.status}'), 'Debe loggear status HTTP cuando Gemini falla');
+  assert.ok(src.includes('replace(/,\\s*([}\\]])/g'), 'safeParseLlmJson debe tolerar comas finales inválidas');
+});
+
 async function main() {
   const startedAt = Date.now();
   let passed = 0;

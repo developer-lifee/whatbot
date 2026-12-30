@@ -188,9 +188,77 @@ async function resolveStoredChatLid(tenantId, chatId) {
   };
 }
 
+let chatPausesHydrated = false;
+
+async function persistChatPauseState(tenantId, chatId, pauseMinutes = 30, reason = 'manual', opts = {}) {
+  try {
+    const tId = Number(tenantId);
+    const jid = String(chatId || '').trim();
+    if (!Number.isInteger(tId) || tId <= 0 || !jid) return;
+    const isIndef = Boolean(opts?.indefinite);
+    const mins = Number(pauseMinutes || 0);
+    if (!isIndef && mins <= 0) {
+      await pool.query('DELETE FROM saas_bot_chat_pauses WHERE tenant_id = ? AND customer_jid = ?', [tId, jid]);
+      return;
+    }
+    const pausedUntil = isIndef ? null : Date.now() + mins * 60 * 1000;
+    await pool.query(
+      `INSERT INTO saas_bot_chat_pauses (tenant_id, customer_jid, paused_until, is_indefinite, reason)
+       VALUES (?, ?, ?, ?, ?)
+       ON DUPLICATE KEY UPDATE
+         paused_until = VALUES(paused_until),
+         is_indefinite = VALUES(is_indefinite),
+         reason = VALUES(reason)`,
+      [tId, jid, pausedUntil, isIndef ? 1 : 0, String(reason || 'manual').slice(0, 40)]
+    );
+  } catch (err) {
+    console.warn(`[SaaS Bot #${tenantId}] No se pudo persistir pausa de chat:`, err.message);
+  }
+}
+
+async function hydrateChatPausesFromDb() {
+  if (chatPausesHydrated) return;
+  try {
+    const now = Date.now();
+    await pool.query(
+      'DELETE FROM saas_bot_chat_pauses WHERE is_indefinite = 0 AND paused_until IS NOT NULL AND paused_until <= ?',
+      [now]
+    ).catch(() => { });
+    const [rows] = await pool.query(
+      'SELECT tenant_id, customer_jid, paused_until, is_indefinite, reason FROM saas_bot_chat_pauses'
+    );
+    let restored = 0;
+    for (const r of rows || []) {
+      const tId = Number(r.tenant_id);
+      const jid = String(r.customer_jid || '').trim();
+      if (!tId || !jid) continue;
+      if (Number(r.is_indefinite) === 1) {
+        sessionCore.setChatPauseState(tId, jid, 0, r.reason || 'handoff', { indefinite: true });
+        restored++;
+      } else {
+        const remMs = Number(r.paused_until || 0) - now;
+        if (remMs > 5000) {
+          sessionCore.setChatPauseState(tId, jid, remMs / 60000, r.reason || 'manual');
+          restored++;
+        }
+      }
+    }
+    chatPausesHydrated = true;
+    if (restored > 0) {
+      console.log(`[SaaS Bot] 🔄 Restauradas ${restored} pausas/handoffs de chat desde MariaDB.`);
+    }
+  } catch (err) {
+    console.warn('[SaaS Bot] Error hidratando pausas de chat:', err.message);
+  }
+}
+
 const getChatPauseState = (tenantId, chatId) => sessionCore.getChatPauseState(Number(tenantId), chatId);
-const setChatPauseState = (tenantId, chatId, pauseMinutes = 30, reason = 'manual', opts = {}) =>
-  sessionCore.setChatPauseState(Number(tenantId), chatId, pauseMinutes, reason, opts);
+const setChatPauseState = (tenantId, chatId, pauseMinutes = 30, reason = 'manual', opts = {}) => {
+  const res = sessionCore.setChatPauseState(Number(tenantId), chatId, pauseMinutes, reason, opts);
+  // Persistencia asíncrona en MariaDB para sobrevivir reinicios de sheerit-saas-worker
+  persistChatPauseState(tenantId, chatId, pauseMinutes, reason, opts).catch(() => { });
+  return res;
+};
 
 // Registra pausas humanas en chats fríos (sin entrante reciente) para revertirlas si llega un mensaje CTWA en <30s
 const recentColdHumanPauses = new Map();
@@ -491,11 +559,28 @@ async function ensureSaasBotTables() {
       steps_to_reproduce TEXT NULL,
       status ENUM('reported','in_review','in_progress','resolved','closed') NOT NULL DEFAULT 'reported',
       admin_notes TEXT NULL,
+      internal_diagnosis TEXT NULL,
       whatsapp_notified TINYINT(1) NOT NULL DEFAULT 0,
       created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
       updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
       resolved_at DATETIME NULL,
       INDEX idx_tenant_status (tenant_id, status)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+  `);
+
+  await pool.query(
+    'ALTER TABLE saas_bot_bug_tickets ADD COLUMN internal_diagnosis TEXT NULL AFTER admin_notes'
+  ).catch(() => { });
+
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS saas_bot_chat_pauses (
+      tenant_id INT NOT NULL,
+      customer_jid VARCHAR(120) NOT NULL,
+      paused_until BIGINT NULL,
+      is_indefinite TINYINT(1) NOT NULL DEFAULT 0,
+      reason VARCHAR(40) NOT NULL DEFAULT 'manual',
+      updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+      PRIMARY KEY (tenant_id, customer_jid)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
   `);
 
@@ -530,6 +615,7 @@ async function ensureSaasBotTables() {
   `);
 
   saasTablesReady = true;
+  await hydrateChatPausesFromDb().catch(() => { });
 }
 
 function getCurrentMonthKey() {
@@ -1248,6 +1334,9 @@ async function callLlmCompletion(messages, { temperature = 0.5, maxTokens = 700,
           }
           const text = data?.candidates?.[0]?.content?.parts?.[0]?.text;
           if (text && text.trim()) return text.trim();
+        } else {
+          const errPreview = await res.text().catch(() => '');
+          console.warn(`[SaaS Bot LLM] Gemini (${model}) HTTP ${res.status}: ${String(errPreview).slice(0, 180)}`);
         }
       } catch (err) {
         console.warn(`[SaaS Bot LLM] Gemini (${model}) fallo:`, err.message);
@@ -1333,8 +1422,7 @@ function getColombiaDateTimeContext() {
 
 function safeParseLlmJson(raw) {
   const cleaned = String(raw || '')
-    .replace(/^```json\s*/i, '')
-    .replace(/^```\s*/i, '')
+    .replace(/```(?:json)?\s*/gi, '')
     .replace(/```\s*$/i, '')
     .trim();
   if (!cleaned) return null;
@@ -1344,9 +1432,15 @@ function safeParseLlmJson(raw) {
     const firstBrace = cleaned.indexOf('{');
     const lastBrace = cleaned.lastIndexOf('}');
     if (firstBrace !== -1 && lastBrace > firstBrace) {
+      const candidate = cleaned.slice(firstBrace, lastBrace + 1);
       try {
-        return JSON.parse(cleaned.slice(firstBrace, lastBrace + 1));
-      } catch (_) { }
+        return JSON.parse(candidate);
+      } catch (_) {
+        // Último intento: limpiar comas finales inválidas antes de } o ]
+        try {
+          return JSON.parse(candidate.replace(/,\s*([}\]])/g, '$1'));
+        } catch (_) { }
+      }
     }
     return null;
   }
@@ -4296,7 +4390,7 @@ async function createSaasBugTicket(tenantId, payload = {}, waClient = null) {
             ).catch(() => { });
             await pool.query(
               `UPDATE saas_bot_bug_tickets
-               SET admin_notes = COALESCE(NULLIF(admin_notes, ''), ?),
+               SET internal_diagnosis = ?,
                    status = IF(status = 'reported', 'in_review', status)
                WHERE id = ?`,
               [`[Auto-diagnóstico CLI]\n${cleanDiag}`, insRes.insertId]
@@ -4354,8 +4448,15 @@ async function listSaasBugTickets(tenantId = null) {
   await ensureSaasBotTables();
   let rows;
   if (tenantId) {
+    // Nunca exponer internal_diagnosis al cliente/tenant; admin_notes queda solo para notas limpias
     [rows] = await pool.query(
-      'SELECT * FROM saas_bot_bug_tickets WHERE tenant_id = ? ORDER BY id DESC LIMIT 100',
+      `SELECT id, tenant_id, title, category, description, steps_to_reproduce, status,
+              CASE WHEN admin_notes LIKE '[Auto-diagnóstico CLI]%' THEN NULL ELSE admin_notes END AS admin_notes,
+              whatsapp_notified, created_at, updated_at, resolved_at
+       FROM saas_bot_bug_tickets
+       WHERE tenant_id = ?
+       ORDER BY id DESC
+       LIMIT 100`,
       [tenantId]
     );
   } else {
