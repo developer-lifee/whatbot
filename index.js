@@ -1706,8 +1706,8 @@ registerWhatsappControlRoutes(app, {
     addSseClient: (res) => { activeSseClients.push(res); },
     removeSseClient: (res) => { activeSseClients = activeSseClients.filter(c => c !== res); },
     broadcastSseEvent,
-    SESSION_BACKUP_ROOT,
-    EXPLICIT_LOGOUT_FLAG,
+    getSessionBackupRoot: () => SESSION_BACKUP_ROOT,
+    getExplicitLogoutFlag: () => EXPLICIT_LOGOUT_FLAG,
     userStates
 });
 

@@ -22,8 +22,8 @@ function registerWhatsappControlRoutes(app, ctx = {}) {
         addSseClient,
         removeSseClient,
         broadcastSseEvent,
-        SESSION_BACKUP_ROOT,
-        EXPLICIT_LOGOUT_FLAG,
+        getSessionBackupRoot,
+        getExplicitLogoutFlag,
         userStates
     } = ctx;
 
@@ -270,8 +270,8 @@ app.post('/api/whatsapp/reset-session', express.json(), async (req, res) => {
 
         console.log('🔄 [WhatsApp Reset] Desvinculando y respaldando sesión anterior...');
         try {
-            fs.mkdirSync(SESSION_BACKUP_ROOT, { recursive: true });
-            fs.writeFileSync(EXPLICIT_LOGOUT_FLAG, JSON.stringify({ at: Date.now(), reason: 'admin_reset_session' }, null, 2));
+            fs.mkdirSync(getSessionBackupRoot(), { recursive: true });
+            fs.writeFileSync(getExplicitLogoutFlag(), JSON.stringify({ at: Date.now(), reason: 'admin_reset_session' }, null, 2));
         } catch (_) {}
         if (getClient()) {
             await Promise.race([

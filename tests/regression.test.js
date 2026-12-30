@@ -1120,8 +1120,8 @@ test('registerWhatsappControlRoutes registra las 10 rutas /api/whatsapp/* y desa
     addSseClient: () => {},
     removeSseClient: () => {},
     broadcastSseEvent: () => {},
-    SESSION_BACKUP_ROOT: '/tmp',
-    EXPLICIT_LOGOUT_FLAG: '/tmp/logout.flag',
+    getSessionBackupRoot: () => '/tmp',
+    getExplicitLogoutFlag: () => '/tmp/logout.flag',
     userStates: createUserStateStore({ autoSave: false })
   });
   for (const exp of [
