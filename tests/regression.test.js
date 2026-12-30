@@ -1222,6 +1222,22 @@ test('accountVerificationService exporta processAccountVerificationCode y desaco
   assert.equal(indexSrc.includes('async function processAccountVerificationCode('), false);
 });
 
+// --- 25. Strangler Fig: services/paymentConfirmationHandler.js ---
+test('paymentConfirmationHandler exporta factory limpia y desacopla index.js', () => {
+  const { createPaymentConfirmationHandler } = require('../services/paymentConfirmationHandler');
+  const handler = createPaymentConfirmationHandler({
+    getClient: () => null,
+    userStates: createUserStateStore({ autoSave: false }),
+    GROUP_ID: '120363102144405222@g.us'
+  });
+  assert.equal(typeof handler.handleAwaitingPaymentConfirmation, 'function');
+  const indexSrc = fs.readFileSync(path.join(ROOT_DIR, 'index.js'), 'utf8');
+  assert.ok(indexSrc.includes('./services/paymentConfirmationHandler'));
+  assert.equal(indexSrc.includes('async function handleAwaitingPaymentConfirmation('), false);
+  const src = fs.readFileSync(path.join(ROOT_DIR, 'services', 'paymentConfirmationHandler.js'), 'utf8');
+  assert.equal(/(?<![.\w$])client(?![\w$:])/.test(src.replace(/\/\/.*$/gm, '')), false, 'paymentConfirmationHandler no debe tener referencias sueltas a client');
+});
+
 async function main() {
   const startedAt = Date.now();
   let passed = 0;
