@@ -123,35 +123,6 @@ app.all('/api/whatsapp/scan-unread', async (req, res) => {
     }
 });
 
-app.post('/api/whatsapp/eval', express.json(), async (req, res) => {
-    try {
-        if (!getClient()|| !getClient().pupPage) return res.status(503).json({ error: 'No pupPage' });
-        const { code } = req.body;
-        const result = await getClient().pupPage.evaluate(async (codeStr) => {
-            try {
-                const evaluated = await eval(codeStr);
-                return { ok: true, val: evaluated };
-            } catch (err) {
-                return { ok: false, err: err.message, stack: err.stack };
-            }
-        }, code);
-        res.json(result);
-    } catch (e) {
-        res.status(500).json({ error: e.message });
-    }
-});
-
-app.post('/api/whatsapp/node-eval', express.json(), async (req, res) => {
-    try {
-        const { code } = req.body;
-        const fn = new Function('client', 'userStates', 'processIncomingMessage', 'require', code);
-        const result = await fn(client, userStates, processIncomingMessage, require);
-        res.json({ ok: true, val: result });
-    } catch (e) {
-        res.status(500).json({ ok: false, err: e.message, stack: e.stack });
-    }
-});
-
 app.get('/api/whatsapp/status-stream', (req, res) => {
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');

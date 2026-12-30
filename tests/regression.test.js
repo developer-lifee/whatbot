@@ -1130,8 +1130,6 @@ test('registerWhatsappControlRoutes registra las 10 rutas /api/whatsapp/* y desa
     'GET /api/whatsapp/debug',
     'GET /api/whatsapp/screenshot',
     'POST /api/whatsapp/sync',
-    'POST /api/whatsapp/eval',
-    'POST /api/whatsapp/node-eval',
     'GET /api/whatsapp/status-stream',
     'POST /api/whatsapp/request-pairing-code',
     'POST /api/whatsapp/restart',
@@ -1139,6 +1137,8 @@ test('registerWhatsappControlRoutes registra las 10 rutas /api/whatsapp/* y desa
   ]) {
     assert.ok(routes.includes(exp), `Falta ruta en whatsappControlRoutes: ${exp}`);
   }
+  assert.equal(routes.includes('POST /api/whatsapp/eval'), false, '/api/whatsapp/eval debe permanecer removido');
+  assert.equal(routes.includes('POST /api/whatsapp/node-eval'), false, '/api/whatsapp/node-eval debe permanecer removido');
   const indexSrc = fs.readFileSync(path.join(ROOT_DIR, 'index.js'), 'utf8');
   assert.ok(indexSrc.includes('./routes/whatsappControlRoutes'), 'index.js debe importar whatsappControlRoutes');
   assert.equal(indexSrc.includes("app.get('/api/whatsapp/status'"), false);
@@ -1191,7 +1191,7 @@ test('messageClassificationService: pruebas unitarias de pagos explícitos y pre
   assert.equal(isAdvisorAwaitingReplyQuestion('listo ya quedó'), false);
 });
 
-test('registerPublicCatalogAndMusicRoutes registra las 4 rutas públicas y desacopla index.js', () => {
+test('registerPublicCatalogAndMusicRoutes registra recommended-combo y no expone /api/music/*', () => {
   const { registerPublicCatalogAndMusicRoutes } = require('../routes/publicCatalogAndMusicRoutes');
   const routes = [];
   const mockApp = {
@@ -1199,14 +1199,7 @@ test('registerPublicCatalogAndMusicRoutes registra las 4 rutas públicas y desac
     all: (p) => routes.push(`ALL ${p}`)
   };
   registerPublicCatalogAndMusicRoutes(mockApp);
-  for (const exp of [
-    'ALL /api/music/search',
-    'ALL /api/music/link',
-    'GET /api/music/play',
-    'GET /api/public/recommended-combo'
-  ]) {
-    assert.ok(routes.includes(exp), `Falta ruta registrada: ${exp}`);
-  }
+  assert.deepEqual(routes, ['GET /api/public/recommended-combo']);
   const indexSrc = fs.readFileSync(path.join(ROOT_DIR, 'index.js'), 'utf8');
   assert.ok(indexSrc.includes('./routes/publicCatalogAndMusicRoutes'));
   assert.ok(indexSrc.includes('./services/messageClassificationService'));
