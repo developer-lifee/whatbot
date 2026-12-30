@@ -955,7 +955,8 @@ test('registerAdminTicketRoutes registra las 11 rutas de tickets/métricas y des
   const routes = [];
   const mockApp = {
     get: (p) => routes.push(`GET ${p}`),
-    post: (p) => routes.push(`POST ${p}`)
+    post: (p) => routes.push(`POST ${p}`),
+    all: (p) => routes.push(`ALL ${p}`)
   };
   registerAdminTicketRoutes(mockApp, {
     getClient: () => null,
@@ -1010,7 +1011,8 @@ test('registerBoldRoutes registra las 3 rutas /api/bold/* y desacopla index.js',
   const routes = [];
   const mockApp = {
     get: (p) => routes.push(`GET ${p}`),
-    post: (p) => routes.push(`POST ${p}`)
+    post: (p) => routes.push(`POST ${p}`),
+    all: (p) => routes.push(`ALL ${p}`)
   };
   registerBoldRoutes(mockApp, {
     getClient: () => null,
@@ -1094,6 +1096,52 @@ test('saasDecisionService: pruebas unitarias reales de JSON, bienvenida, repetic
   // Si el cliente pide explícitamente repetir, permite todos
   const repeated = filterPickedAudios({ pickedAudios: audios, chatFacts: facts, incomingText: 'reenvía de nuevo' });
   assert.deepEqual(repeated.map(a => a.id), [1, 2, 3]);
+});
+
+// --- 21. Strangler Fig: routes/whatsappControlRoutes.js ---
+test('registerWhatsappControlRoutes registra las 10 rutas /api/whatsapp/* y desacopla index.js', () => {
+  const { registerWhatsappControlRoutes } = require('../routes/whatsappControlRoutes');
+  const routes = [];
+  const mockApp = {
+    get: (p) => routes.push(`GET ${p}`),
+    post: (p) => routes.push(`POST ${p}`),
+    all: (p) => routes.push(`ALL ${p}`)
+  };
+  registerWhatsappControlRoutes(mockApp, {
+    getClient: () => null,
+    isAdminAuthorized: () => false,
+    getCurrentWhatsappStatus: () => 'INITIALIZING',
+    setCurrentWhatsappStatus: () => {},
+    getLatestQrCode: () => null,
+    setLatestQrCode: () => {},
+    getLatestQrDataUrl: () => null,
+    getLatestPairingCode: () => null,
+    setLatestPairingCode: () => {},
+    addSseClient: () => {},
+    removeSseClient: () => {},
+    broadcastSseEvent: () => {},
+    SESSION_BACKUP_ROOT: '/tmp',
+    EXPLICIT_LOGOUT_FLAG: '/tmp/logout.flag',
+    userStates: createUserStateStore({ autoSave: false })
+  });
+  for (const exp of [
+    'GET /api/whatsapp/status',
+    'GET /api/whatsapp/debug',
+    'GET /api/whatsapp/screenshot',
+    'POST /api/whatsapp/sync',
+    'POST /api/whatsapp/eval',
+    'POST /api/whatsapp/node-eval',
+    'GET /api/whatsapp/status-stream',
+    'POST /api/whatsapp/request-pairing-code',
+    'POST /api/whatsapp/restart',
+    'POST /api/whatsapp/reset-session'
+  ]) {
+    assert.ok(routes.includes(exp), `Falta ruta en whatsappControlRoutes: ${exp}`);
+  }
+  const indexSrc = fs.readFileSync(path.join(ROOT_DIR, 'index.js'), 'utf8');
+  assert.ok(indexSrc.includes('./routes/whatsappControlRoutes'), 'index.js debe importar whatsappControlRoutes');
+  assert.equal(indexSrc.includes("app.get('/api/whatsapp/status'"), false);
+  assert.equal(indexSrc.includes("app.post('/api/whatsapp/reset-session'"), false);
 });
 
 async function main() {
