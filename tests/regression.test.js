@@ -1213,6 +1213,15 @@ test('registerPublicCatalogAndMusicRoutes registra las 4 rutas públicas y desac
   assert.equal(indexSrc.includes("app.get('/api/public/recommended-combo'"), false);
 });
 
+// --- 24. Strangler Fig: services/accountVerificationService.js ---
+test('accountVerificationService exporta processAccountVerificationCode y desacopla index.js', () => {
+  const svc = require('../services/accountVerificationService');
+  assert.equal(typeof svc.processAccountVerificationCode, 'function');
+  const indexSrc = fs.readFileSync(path.join(ROOT_DIR, 'index.js'), 'utf8');
+  assert.ok(indexSrc.includes('./services/accountVerificationService'));
+  assert.equal(indexSrc.includes('async function processAccountVerificationCode('), false);
+});
+
 async function main() {
   const startedAt = Date.now();
   let passed = 0;
