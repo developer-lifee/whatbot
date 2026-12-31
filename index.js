@@ -9843,7 +9843,8 @@ const { handleAwaitingPaymentConfirmation } = createPaymentConfirmationHandler({
     downloadMediaWithRetry: (...args) => downloadMediaWithRetry(...args),
     safeReply: (...args) => safeReply(...args),
     validatePaymentReceiptFreshnessAndRef: (...args) => validatePaymentReceiptFreshnessAndRef(...args),
-    getDurationMonths: (...args) => getDurationMonths(...args)
+    getDurationMonths: (...args) => getDurationMonths(...args),
+    markPaymentReferenceUsed: (...args) => markPaymentReferenceUsed(...args)
 });
 
 

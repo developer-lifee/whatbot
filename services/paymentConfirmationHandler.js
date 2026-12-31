@@ -5,7 +5,7 @@
  */
 const { applyLabelToChat, executePaymentValidation } = require('../adminService');
 const { detectPaymentMethod, isPaymentReceipt } = require('../aiService');
-const { findMatchingPayment, markPaymentReferenceUsed } = require('../gmailService');
+const { findMatchingPayment } = require('../gmailService');
 const { getAccountsByPhone } = require('../apiService');
 const { getChatHistoryText, handleSubscriptionInterest } = require('../salesService');
 const paymentDecisionService = require('./paymentDecisionService');
@@ -23,10 +23,11 @@ function createPaymentConfirmationHandler(ctx = {}) {
         downloadMediaWithRetry,
         safeReply,
         validatePaymentReceiptFreshnessAndRef,
-        getDurationMonths
+        getDurationMonths,
+        markPaymentReferenceUsed
     } = ctx;
     void applyLabelToChat; void executePaymentValidation; void detectPaymentMethod;
-    void isPaymentReceipt; void findMatchingPayment; void markPaymentReferenceUsed;
+    void isPaymentReceipt; void findMatchingPayment;
     void getAccountsByPhone; void getChatHistoryText; void handleSubscriptionInterest;
     void paymentDecisionService; void paymentReceiptFlowService;
 
