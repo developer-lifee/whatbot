@@ -5577,6 +5577,24 @@ REGLAS:
                 const mailHint = matchedAcc && matchedAcc.correo
                     ? `\n📧 *Tu cuenta registrada:* \`${String(matchedAcc.correo).trim().toLowerCase()}\``
                     : '';
+                const clearResidualPaymentState = () => {
+                    if (userStates && typeof userStates.set === 'function') {
+                        const latestState = userStates.get(userId) || currentStateData || {};
+                        const residualPaymentStates = [
+                            'awaiting_payment_confirmation',
+                            'waiting_admin_confirmation',
+                            'awaiting_payment_autofill_confirmation',
+                            'awaiting_payment_renewal_confirmation',
+                            'awaiting_payment_multi_renewal_selection',
+                            'awaiting_netflix_operator_post_payment'
+                        ];
+                        if (!latestState.state || residualPaymentStates.includes(latestState.state)) {
+                            userStates.set(userId, { ...latestState, state: 'idle', lastCodePromptAt: Date.now() });
+                        } else {
+                            userStates.set(userId, { ...latestState, lastCodePromptAt: Date.now() });
+                        }
+                    }
+                };
 
                 if (prePlat === 'netflix' || preDesc.includes('netflix') || preDesc.includes('ver temporalmente') || preDesc.includes('hogar')) {
                     const phoneDigits = String(realPhone || '').replace(/\D/g, '');
@@ -5588,6 +5606,7 @@ REGLAS:
                         `2️⃣ En la siguiente pantalla, elige *"Enviar email"* o *"Enviar código"*.\n` +
                         `3️⃣ Apenas lo envíes, entra aquí para recibir tu código/enlace al instante: ${portalLink} (o escríbeme *"ya lo envié"* / *"código"*). 📲✨`
                     );
+                    clearResidualPaymentState();
                     return true;
                 }
 
@@ -5598,6 +5617,7 @@ REGLAS:
                         `2️⃣ Presiona *"Enviar código"* al correo.\n` +
                         `3️⃣ Apenas te muestre la casilla para digitar el código, escríbeme *"código disney"* (o *"ya lo envié"*) y te lo entrego al instante. 📲✨`
                     );
+                    clearResidualPaymentState();
                     return true;
                 }
 
@@ -5607,6 +5627,7 @@ REGLAS:
                     `1️⃣ Presiona *"Enviar código"* / *"Enviar correo"* / *"Continuar"* en tu pantalla.\n` +
                     `2️⃣ Apenas lo presiones, escríbeme aquí *"código${prePlat ? ' ' + prePlat : ''}"* y validamos el buzón al instante para entregártelo. 📲✨`
                 );
+                clearResidualPaymentState();
                 return true;
             } catch (preErr) {
                 console.warn('[Code Interceptor pre_otp_action] Error guiando paso a paso:', preErr.message);
@@ -5844,7 +5865,8 @@ REGLAS:
         'waiting_admin_confirmation'
     ];
     const inActivePaymentState = currentStateData && activePaymentStates.includes(currentStateData.state) && (!currentStateData.timestamp || (Date.now() - currentStateData.timestamp < 4 * 3600 * 1000));
-    if (!isMedia && !inActivePaymentState && await tryHandleVerificationCodeRequest(cleanBody, Boolean(message.hasMedia))) {
+    const isExplicitCodeTextRequest = /\b(c[oó]dig[oó]+|code|2fa|token)\b/i.test(cleanBody) && !/\b(comprobante|recibo|pago|pagu[eé]|abono|transferencia|qr|barras)\b/i.test(cleanBody);
+    if (!isMedia && (!inActivePaymentState || isExplicitCodeTextRequest) && await tryHandleVerificationCodeRequest(cleanBody, Boolean(message.hasMedia))) {
         return;
     }
 
@@ -7822,6 +7844,14 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
                 userStates.set(userId, { ...preservedCartData, ...prevAdvisorMeta, state: detection.recoveredState, nombre: recoveredName, ...metadata });
 
                 if (detection.recoveredState === 'waiting_human') {
+                    const recoveryCodeText = String(inputToUse || message.body || '').trim();
+                    const isExplicitRecoveryCodeRequest = Boolean(metadata.is2faScreen) || (/\b(c[oó]dig[oó]+|code|2fa|token)\b/i.test(recoveryCodeText) && !/\b(comprobante|recibo|pago|pagu[eé]|abono|transferencia|qr|barras)\b/i.test(recoveryCodeText));
+                    if (isExplicitRecoveryCodeRequest && !message.hasMedia) {
+                        console.log(`[Flow Recovery] 🔑 Intentando entregar código antes de silenciar para @${userId.replace('@c.us', '')} ("${recoveryCodeText}").`);
+                        if (await tryHandleVerificationCodeRequest(recoveryCodeText, false, Boolean(metadata.is2faScreen), null)) {
+                            return;
+                        }
+                    }
                     if (['renovar', 'pagar'].includes(detection.intent) && !message.hasMedia) {
                         if (await tryHandlePaymentPromise(message, userId, userStates, inputToUse || message.body, userAccounts)) {
                             return;
