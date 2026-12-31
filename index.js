@@ -5803,12 +5803,34 @@ REGLAS:
                 }
 
                 if (targetAccount) {
-                    await processAccountVerificationCode(message, userId, targetAccount, realPhone, client, userStates, codeOptions);
+                    const verificationOptions = {
+                        ...(codeOptions || {}),
+                        safeReply: typeof safeReply === 'function' ? safeReply : undefined
+                    };
+                    await processAccountVerificationCode(message, userId, targetAccount, realPhone, client, userStates, verificationOptions);
                     return true;
                 }
             }
         } catch (e) {
             console.error("Error en interceptor general de códigos:", e);
+            try {
+                const fallbackMsg = "🤖 Tuve un inconveniente técnico al consultar tu código automáticamente. Ya notifiqué a un asesor para que te lo envíe manualmente en un momento. ¡Gracias por tu paciencia! 😊";
+                if (typeof safeReply === 'function') {
+                    await safeReply(message, fallbackMsg, userId);
+                } else if (message && typeof message.reply === 'function') {
+                    await message.reply(fallbackMsg);
+                }
+                if (userStates && typeof userStates.set === 'function') {
+                    userStates.set(userId, {
+                        ...(userStates.get(userId) || {}),
+                        state: 'waiting_human',
+                        waiting_human_mode: 'advisor',
+                        advisorReason: `Error técnico enviando código automático: ${e && e.message ? e.message : 'desconocido'}`,
+                        waitingTimestamp: Date.now()
+                    });
+                }
+                return true;
+            } catch (_) {}
         }
         return false;
     }
@@ -5947,7 +5969,8 @@ REGLAS:
                 'selecciona tu perfil', 'pantalla de perfiles', 'perfiles de usuario',
                 'cuál es el mío', 'cual es el mio', 'cuál es mi perfil', 'cual es mi perfil'
             ].some(kw => combinedProfileOcrText.includes(kw));
-            const isCredentialOrNonOtpScreen = Boolean(credentialErrorCheck) || isProfileSelectionScreen || ['iptv', 'magis'].includes(String(codeScreenPlatform || '').toLowerCase());
+            const hasExplicitConfirmedCodeStage = Boolean(rawCodeScreenCheck && (rawCodeScreenCheck.screenStage === 'pre_otp_action' || rawCodeScreenCheck.screenStage === 'awaiting_code_input'));
+            const isCredentialOrNonOtpScreen = Boolean(credentialErrorCheck) || (isProfileSelectionScreen && !hasExplicitConfirmedCodeStage) || ['iptv', 'magis'].includes(String(codeScreenPlatform || '').toLowerCase());
             const codeScreenCheck = !isCredentialOrNonOtpScreen ? rawCodeScreenCheck : null;
             const confirmedStage = codeScreenCheck && (codeScreenCheck.screenStage === 'pre_otp_action' || codeScreenCheck.screenStage === 'awaiting_code_input') ? codeScreenCheck.screenStage : null;
             const hasCodeScreenImage = Boolean(codeScreenCheck && confirmedStage);

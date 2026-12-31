@@ -8,7 +8,39 @@ const path = require('path');
 const ROOT_DIR = path.resolve(__dirname, '..');
 const GROUP_ID = '120363102144405222@g.us';
 
+// Mapas de deduplicación y enfriamiento compartidos a nivel de módulo
+const RECENT_CODE_TTL_MS = 90 * 1000;
+const recentlySentCodes = new Map();
+const recentNotFoundNotices = new Map();
+const totpFailureAlertCooldowns = new Map();
+
+async function defaultSafeReply(message, text, targetUserId = null, client = null) {
+    try {
+        if (message && !message.isWebRequest && typeof message.reply === 'function') {
+            await message.reply(text);
+            return true;
+        }
+    } catch (replyErr) {
+        console.warn('[accountVerificationService] message.reply falló, intentando fallback client.sendMessage:', replyErr.message);
+    }
+    const activeClient = client || (typeof global !== 'undefined' ? global.client : null);
+    const fallbackTarget = targetUserId || (message && message.from) || null;
+    if (activeClient && typeof activeClient.sendMessage === 'function' && fallbackTarget && !String(fallbackTarget).startsWith('web_')) {
+        try {
+            await activeClient.sendMessage(fallbackTarget, text, { sendSeen: false });
+            return true;
+        } catch (sendErr) {
+            console.error('[accountVerificationService] Fallback client.sendMessage falló:', sendErr.message);
+            return false;
+        }
+    }
+    return false;
+}
+
 async function processAccountVerificationCode(message, userId, targetAccount, realPhone, client, userStates, options = {}) {
+    const safeReply = typeof options.safeReply === 'function'
+        ? options.safeReply
+        : (msg, text, targetId) => defaultSafeReply(msg, text, targetId || userId, client);
     const accountEmail = (targetAccount.correo || "").trim().toLowerCase();
     const streamingName = (targetAccount.Streaming || "").toUpperCase();
     const isChatGpt = streamingName.includes('GPT') || streamingName.includes('CHATGPT');
@@ -565,6 +597,7 @@ async function processAccountVerificationCode(message, userId, targetAccount, re
                         : subRows[0].recipe_json;
 
                     const { getRpaProviderVariables } = require('../routes/adminAgentsAndPayrollRoutes');
+                    const { runRpaRecipe } = require('../rpaService');
                     const recipePlatform = (recipeJson && recipeJson.platform) || streamingName;
                     const rpaVariables = await getRpaProviderVariables(recipePlatform, { CUSTOMER_EMAIL: accountEmail });
                     console.log(`[RPA Auto] Ejecutando receta #${subRows[0].rpa_recipe_id} ("${subRows[0].recipe_name}") para ${accountEmail}`);
@@ -657,5 +690,10 @@ async function processAccountVerificationCode(message, userId, targetAccount, re
 }
 
 module.exports = {
-    processAccountVerificationCode
+    processAccountVerificationCode,
+    safeReply: defaultSafeReply,
+    recentlySentCodes,
+    recentNotFoundNotices,
+    totpFailureAlertCooldowns,
+    RECENT_CODE_TTL_MS
 };
