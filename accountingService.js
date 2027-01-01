@@ -1744,6 +1744,40 @@ async function calculateDailyAccounting() {
     console.error('[Accounting Service] Error al consultar reembolsos del mes:', errRef.message);
   }
 
+  // 3.5 Incluir ingresos reales de productos no-Excel (ej. BOT SAAS / Kromex) de los últimos 30 días
+  try {
+    const [saasCashRows] = await pool.query(
+      `SELECT UPPER(TRIM(platform)) AS platform,
+              COALESCE(SUM(CASE WHEN type = 'income' THEN amount ELSE 0 END), 0) AS inc,
+              COALESCE(SUM(CASE WHEN type = 'expense' THEN amount ELSE 0 END), 0) AS exp,
+              COUNT(CASE WHEN type = 'income' THEN 1 END) AS inc_cnt
+       FROM cash_flow_entries
+       WHERE UPPER(platform) LIKE '%SAAS%'
+         AND entry_date >= DATE_SUB(CURDATE(), INTERVAL 30 DAY)
+       GROUP BY UPPER(TRIM(platform))`
+    );
+    (saasCashRows || []).forEach(sr => {
+      const platName = String(sr.platform || 'BOT SAAS').trim();
+      const inc = Number(sr.inc || 0);
+      const exp = Number(sr.exp || 0);
+      if (inc <= 0 && exp <= 0) return;
+      if (!dailyAccounting[platName]) {
+        dailyAccounting[platName] = {
+          platform: platName,
+          ingreso_total: inc / 30,
+          egreso_total: exp / 30,
+          monthly_client_income: inc,
+          monthly_inventory_cost: exp,
+          active_clients: Number(sr.inc_cnt || 0),
+          active_accounts: 0,
+          is_cash_flow_only: true
+        };
+      }
+    });
+  } catch (errSaas) {
+    console.error('[Accounting Service] Error al consultar ingresos BOT SAAS:', errSaas.message);
+  }
+
   // 4. Calcular Totales, Ganancia %, Egreso % y Utilidades
   const rows = Object.values(dailyAccounting);
   let globalIngresoTotal = 0;
