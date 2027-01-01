@@ -369,7 +369,7 @@ async function handleBaileysCodeRequest({ rawText, remoteJid, cleanPhone, storag
     await sendAndLog(
       '🤖 No encontré servicios activos vinculados a este número para buscar el código.\n\n' +
       'Si la cuenta está a nombre de *otro número o persona*, ¿el titular de ese número *ya te autorizó como número invitado*? 🤔\n' +
-      '• El titular puede autorizarte en segundos entrando con su número en https://sheerit.co/actualizar/ (botón *"Agregar número invitado"*) o escribiéndonos desde su WhatsApp.\n' +
+      '• El titular puede autorizarte en segundos entrando con su número en https://sheerit.co/verificar (botón *"Agregar número invitado"*) o escribiéndonos desde su WhatsApp.\n' +
       '• Si nos compartes ese número o ya te autorizó, también pasé tu solicitud a un asesor en la ticketera.',
       true
     );
@@ -389,7 +389,7 @@ async function handleBaileysCodeRequest({ rawText, remoteJid, cleanPhone, storag
     const plats = [...new Set(userAccounts.map(a => String(a.Streaming || a.streaming || '').trim()).filter(Boolean))];
     await sendAndLog(
       `🤖 No encontré *${detectedPlatform}* activo en este número. Tus servicios activos son: *${plats.join(', ')}*.\n\n` +
-      `Si la cuenta de *${detectedPlatform}* está a nombre de *otro número o persona*, ¿el titular *ya te autorizó como número invitado*? Puede agregarte en https://sheerit.co/actualizar/ (*"Agregar número invitado"*) o dime para cuál de tus servicios activos necesitas el código.`,
+      `Si la cuenta de *${detectedPlatform}* está a nombre de *otro número o persona*, ¿el titular *ya te autorizó como número invitado*? Puede agregarte en https://sheerit.co/verificar (*"Agregar número invitado"*) o dime para cuál de tus servicios activos necesitas el código.`,
       false
     );
     return true;

@@ -257,7 +257,7 @@ function loadSourceDocuments() {
 1. Si en el TV sale el aviso "¿Entendimos mal? Si estás de viaje o fuera de casa, puedes obtener un código para ver Netflix temporalmente en este dispositivo", NO significa que la sesión se cerró ni que la clave esté mal.
 2. El usuario debe seleccionar "Ver temporalmente" (o "Actualizar Hogar") con el control de su TV.
 3. En la siguiente pantalla debe seleccionar "Enviar correo" o "Enviar código".
-4. En cuanto le dé enviar, el usuario escribe la palabra "código" o entra a https://sheerit.co/actualizar y el sistema le entrega su código de 4 dígitos en segundos.`
+4. En cuanto le dé enviar, el usuario escribe la palabra "código" o entra a https://sheerit.co/verificar y el sistema le entrega su código de 4 dígitos en segundos.`
   });
 
   chunks.push({

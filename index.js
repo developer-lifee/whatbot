@@ -5598,7 +5598,7 @@ REGLAS:
 
                 if (prePlat === 'netflix' || preDesc.includes('netflix') || preDesc.includes('ver temporalmente') || preDesc.includes('hogar')) {
                     const phoneDigits = String(realPhone || '').replace(/\D/g, '');
-                    const portalLink = phoneDigits ? `https://sheerit.co/actualizar?tel=${phoneDigits}` : 'https://sheerit.co/actualizar';
+                    const portalLink = phoneDigits ? `https://sheerit.co/verificar?tel=${phoneDigits}` : 'https://sheerit.co/verificar';
                     await message.reply(
                         `🤖 ¡Hola! Veo en tu captura que todavía falta solicitar el código/enlace en pantalla (no es que tu clave esté mal 😉).${mailHint}\n\n` +
                         `Sigue estos pasos primero:\n` +
