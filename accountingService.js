@@ -17,6 +17,33 @@ const FIXED_INFRA_ITEMS = [
 ];
 const FIXED_INFRA_MONTHLY = Object.values(FIXED_INFRA_BREAKDOWN).reduce((sum, val) => sum + val, 0);
 
+// Tasas legales Colombia independiente (ARL Riesgo I) sobre IBC = 40% del ingreso neto
+const PILA_RATES = {
+  ibcFactor: 0.40,
+  salud: 0.125,
+  pension: 0.16,
+  arl: 0.00522
+};
+
+function calculatePilaEstimate(netIncomeBeforePila) {
+  const baseNet = Math.max(0, Math.round(Number(netIncomeBeforePila || 0)));
+  const ibc40 = Math.round(baseNet * PILA_RATES.ibcFactor);
+  const salud = Math.round(ibc40 * PILA_RATES.salud);
+  const pension = Math.round(ibc40 * PILA_RATES.pension);
+  const arl = Math.round(ibc40 * PILA_RATES.arl);
+  const total = salud + pension + arl;
+  return {
+    alias: 'Manejo Empresarial y CCB',
+    base_net_income: baseNet,
+    ibc_40: ibc40,
+    salud,
+    pension,
+    arl,
+    total,
+    rate_total: Number((PILA_RATES.salud + PILA_RATES.pension + PILA_RATES.arl).toFixed(5))
+  };
+}
+
 // --- Cifrado AES-256-GCM para datos completos de tarjetas virtuales en account_renewals ---
 function getVirtualCardAesKey() {
   const secret = process.env.CLAUDE_KEY_ENCRYPTION_SECRET || process.env.ADMIN_SESSION_SECRET || 'sheerit-admin-session-secret-2026';
@@ -1775,9 +1802,29 @@ async function calculateDailyAccounting() {
   }
 
   const projectedSalariesAmount = salariesProjection ? salariesProjection.projected_monthly : 2600000;
-  const fixedInfraBreakdown = FIXED_INFRA_BREAKDOWN;
-  const fixedInfraItems = FIXED_INFRA_ITEMS;
-  const fixedInfraMonthly = FIXED_INFRA_MONTHLY;
+  const otherFixedInfra =
+    FIXED_INFRA_BREAKDOWN.deudas_proyectos +
+    FIXED_INFRA_BREAKDOWN.vps +
+    FIXED_INFRA_BREAKDOWN.deepseek;
+  const netBeforePila = Math.max(
+    0,
+    globalMonthlyProfit - projectedSalariesAmount - otherFixedInfra - monthlyRefunds
+  );
+  const pilaEstimate = calculatePilaEstimate(netBeforePila);
+  const fixedInfraBreakdown = {
+    ...FIXED_INFRA_BREAKDOWN,
+    manejo_empresarial_ccb: pilaEstimate.total
+  };
+  const fixedInfraItems = FIXED_INFRA_ITEMS.map(item =>
+    item.key === 'manejo_empresarial_ccb'
+      ? {
+          ...item,
+          label: `Manejo Empresarial y CCB (IBC 40%: $${pilaEstimate.ibc_40.toLocaleString('es-CO')})`,
+          amount: pilaEstimate.total
+        }
+      : item
+  );
+  const fixedInfraMonthly = Object.values(fixedInfraBreakdown).reduce((sum, val) => sum + val, 0);
   const monthlyProfitPostSalaries = globalMonthlyProfit - projectedSalariesAmount - fixedInfraMonthly - monthlyRefunds;
   const dailyProfitPostSalaries = monthlyProfitPostSalaries / 30;
 
@@ -1878,6 +1925,7 @@ async function calculateDailyAccounting() {
       diario_utilidad_neta_cartera: (globalMonthlyProfit - monthlyRefunds) / 30,
       fixed_infra_monthly: fixedInfraMonthly,
       fixed_infra_breakdown: fixedInfraBreakdown,
+      pila_estimate: pilaEstimate,
       fixed_infra_items: fixedInfraItems,
       monthly_refunds: monthlyRefunds,
       monthly_refunds_count: monthlyRefundsCount,
@@ -2301,6 +2349,8 @@ module.exports = {
   FIXED_INFRA_BREAKDOWN,
   FIXED_INFRA_ITEMS,
   FIXED_INFRA_MONTHLY,
+  PILA_RATES,
+  calculatePilaEstimate,
   getPrices,
   savePrice,
   getPriceHistory,
