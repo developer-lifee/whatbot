@@ -2,6 +2,21 @@ const crypto = require('crypto');
 const { pool } = require('./database');
 const { fetchCustomersData, getJsDateFromExcel } = require('./apiService');
 
+// Costos fijos mensuales de infraestructura y operación (fuente única de verdad)
+const FIXED_INFRA_BREAKDOWN = {
+  deudas_proyectos: 1500000,         // Amortización deudas por proyectos grandes Sheerit
+  manejo_empresarial_ccb: 465000,    // Manejo empresarial y CCB (cotización independiente sobre $4.000.000 -> IBC $1.600.000)
+  vps: 20000,                        // VPS Hostinger anual ($20.000/mes)
+  deepseek: 26000                    // DeepSeek API (~$26.000/mes)
+};
+const FIXED_INFRA_ITEMS = [
+  { key: 'deudas_proyectos', label: 'Amortización Deudas / Proyectos Sheerit', amount: 1500000 },
+  { key: 'manejo_empresarial_ccb', label: 'Manejo Empresarial y CCB', amount: 465000 },
+  { key: 'vps', label: 'Infraestructura VPS', amount: 20000 },
+  { key: 'deepseek', label: 'API Inteligencia Artificial', amount: 26000 }
+];
+const FIXED_INFRA_MONTHLY = Object.values(FIXED_INFRA_BREAKDOWN).reduce((sum, val) => sum + val, 0);
+
 // --- Cifrado AES-256-GCM para datos completos de tarjetas virtuales en account_renewals ---
 function getVirtualCardAesKey() {
   const secret = process.env.CLAUDE_KEY_ENCRYPTION_SECRET || process.env.ADMIN_SESSION_SECRET || 'sheerit-admin-session-secret-2026';
@@ -1760,19 +1775,9 @@ async function calculateDailyAccounting() {
   }
 
   const projectedSalariesAmount = salariesProjection ? salariesProjection.projected_monthly : 2600000;
-  const fixedInfraBreakdown = {
-    deudas_proyectos: 1500000,         // Amortización deudas por proyectos grandes Sheerit
-    manejo_empresarial_ccb: 465000,    // Manejo empresarial y CCB (cotización independiente sobre $4.000.000 -> IBC $1.600.000)
-    vps: 20000,                        // VPS Hostinger anual ($20.000/mes)
-    deepseek: 26000                    // DeepSeek API (~$26.000/mes)
-  };
-  const fixedInfraItems = [
-    { key: 'deudas_proyectos', label: 'Amortización Deudas / Proyectos Sheerit', amount: 1500000 },
-    { key: 'manejo_empresarial_ccb', label: 'Manejo Empresarial y CCB', amount: 465000 },
-    { key: 'vps', label: 'Infraestructura VPS', amount: 20000 },
-    { key: 'deepseek', label: 'API Inteligencia Artificial', amount: 26000 }
-  ];
-  const fixedInfraMonthly = Object.values(fixedInfraBreakdown).reduce((sum, val) => sum + val, 0);
+  const fixedInfraBreakdown = FIXED_INFRA_BREAKDOWN;
+  const fixedInfraItems = FIXED_INFRA_ITEMS;
+  const fixedInfraMonthly = FIXED_INFRA_MONTHLY;
   const monthlyProfitPostSalaries = globalMonthlyProfit - projectedSalariesAmount - fixedInfraMonthly - monthlyRefunds;
   const dailyProfitPostSalaries = monthlyProfitPostSalaries / 30;
 
@@ -2123,7 +2128,16 @@ async function getEstimatedSalariesProjection() {
         [prevMonthStr]
       );
       const [[abPrev]] = await pool.query(
-        `SELECT COALESCE(SUM(ABS(amount)), 0) AS advances_paid FROM agent_bonuses WHERE bonus_month = ? AND amount < 0`,
+        `SELECT COALESCE(SUM(ABS(amount)), 0) AS advances_paid
+         FROM agent_bonuses
+         WHERE bonus_month = ?
+           AND amount < 0
+           AND LOWER(reason) NOT LIKE '%ajuste sobre bono%'
+           AND LOWER(reason) NOT LIKE '%ajuste de bono%'
+           AND LOWER(reason) NOT LIKE '%descuento sobre bono%'
+           AND LOWER(reason) NOT LIKE '%descuento bono%'
+           AND LOWER(reason) NOT LIKE '%bono negativo%'
+           AND LOWER(reason) NOT LIKE '%penaliz%'`,
         [prevMonthStr]
       );
       lastMonthActual = Math.round(Number(mpPrev?.net_paid || 0) + Number(abPrev?.advances_paid || 0));
@@ -2284,6 +2298,9 @@ async function calculateRealCashFlow() {
 }
 
 module.exports = {
+  FIXED_INFRA_BREAKDOWN,
+  FIXED_INFRA_ITEMS,
+  FIXED_INFRA_MONTHLY,
   getPrices,
   savePrice,
   getPriceHistory,

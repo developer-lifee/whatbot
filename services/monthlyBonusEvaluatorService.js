@@ -11,10 +11,45 @@
  *   node services/monthlyBonusEvaluatorService.js 2026-12 --apply # aplica el monto sugerido en agent_bonuses
  */
 
+const fs = require('fs');
+const path = require('path');
 const { pool } = require('../database');
+const { FIXED_INFRA_MONTHLY } = require('../accountingService');
 
 const DEFAULT_MAX_BONUS_COP = 200000;
+const DEFAULT_FIXED_INFRA_COP = Number(FIXED_INFRA_MONTHLY || 2011000);
 const JUNTA_PRINCIPAL_GID = '120363161345379149@g.us';
+const ERRORS_BOT_GID = '120363427163636523@g.us';
+const BONUS_DATA_DIR = path.join(__dirname, '..', 'data');
+const ESTIMATED_MONTHLY_PAYROLL_FALLBACK = 1530000;
+
+function isDeepSeekOffPeakUtc(now = new Date()) {
+  // DeepSeek off-peak: 16:30–00:30 UTC (11:30 a.m.–7:30 p.m. COT)
+  const minsUtc = now.getUTCHours() * 60 + now.getUTCMinutes();
+  return minsUtc >= (16 * 60 + 30) || minsUtc <= 30;
+}
+
+function getQualitativeCachePath(monthStr) {
+  return path.join(BONUS_DATA_DIR, `bonus_qualitative_${monthStr}.json`);
+}
+
+function readQualitativeCache(monthStr) {
+  try {
+    const raw = fs.readFileSync(getQualitativeCachePath(monthStr), 'utf8');
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
+function writeQualitativeCache(monthStr, payload) {
+  try {
+    fs.mkdirSync(BONUS_DATA_DIR, { recursive: true });
+    fs.writeFileSync(getQualitativeCachePath(monthStr), JSON.stringify(payload, null, 2));
+  } catch (e) {
+    console.warn('[BonusReport] No se pudo guardar caché cualitativo:', e.message);
+  }
+}
 
 function getCurrentMonthBogota() {
   const bogota = new Date(Date.now() - 5 * 3600 * 1000);
@@ -36,7 +71,8 @@ function roundTo10k(n) {
 }
 
 /**
- * Calcula presupuesto máximo disponible para bonos según Contabilidad (nunca > $200.000).
+ * Calcula presupuesto máximo disponible para bonos según utilidad real
+ * (descontando costos fijos de infraestructura y nómina estimada/real, tope estricto $200.000).
  */
 async function getAvailableBonusBudget(monthStr, maxCapCop = DEFAULT_MAX_BONUS_COP) {
   const { start, end } = getMonthBounds(monthStr);
@@ -44,23 +80,35 @@ async function getAvailableBonusBudget(monthStr, maxCapCop = DEFAULT_MAX_BONUS_C
     const [rows] = await pool.query(
       `SELECT
          COALESCE(SUM(CASE WHEN type = 'income' THEN amount ELSE 0 END), 0) AS income,
-         COALESCE(SUM(CASE WHEN type = 'expense' THEN amount ELSE 0 END), 0) AS expense
+         COALESCE(SUM(CASE WHEN type = 'expense' THEN amount ELSE 0 END), 0) AS expense,
+         COALESCE(SUM(CASE WHEN type = 'expense' AND UPPER(platform) LIKE 'NOMINA%' THEN amount ELSE 0 END), 0) AS nomina_in_cash
        FROM cash_flow_entries
        WHERE entry_date BETWEEN ? AND ?`,
       [start, end]
     );
     const income = Number(rows[0]?.income || 0);
     const expense = Number(rows[0]?.expense || 0);
-    const netCash = income - expense;
+    const nominaInCash = Number(rows[0]?.nomina_in_cash || 0);
+    const grossCashNet = income - expense;
+    const fixedInfra = DEFAULT_FIXED_INFRA_COP;
+    const estimatedRemainingPayroll = nominaInCash < 500000
+      ? Math.max(0, ESTIMATED_MONTHLY_PAYROLL_FALLBACK - nominaInCash)
+      : 0;
+    const realNetProfit = grossCashNet - fixedInfra - estimatedRemainingPayroll;
 
-    // Presupuesto prudente: hasta 10% del flujo neto positivo del mes, tope estricto $200.000
-    const prudentBudget = netCash > 0 ? Math.floor((netCash * 0.1) / 10000) * 10000 : 0;
+    // Presupuesto prudente: hasta 10% de la utilidad real neta después de fijos y nómina, tope estricto $200.000
+    const prudentBudget = realNetProfit > 0 ? Math.floor((realNetProfit * 0.1) / 10000) * 10000 : 0;
     const cap = Math.max(0, Math.min(maxCapCop, prudentBudget));
 
     return {
       income,
       expense,
-      netCash,
+      nominaInCash,
+      grossCashNet,
+      fixedInfra,
+      estimatedRemainingPayroll,
+      netCash: realNetProfit,
+      realNetProfit,
       prudentBudget,
       capCop: cap,
     };
@@ -68,12 +116,159 @@ async function getAvailableBonusBudget(monthStr, maxCapCop = DEFAULT_MAX_BONUS_C
     return {
       income: 0,
       expense: 0,
+      nominaInCash: 0,
+      grossCashNet: 0,
+      fixedInfra: DEFAULT_FIXED_INFRA_COP,
+      estimatedRemainingPayroll: 0,
       netCash: 0,
+      realNetProfit: 0,
       prudentBudget: 0,
       capCop: maxCapCop,
       error: err.message,
     };
   }
+}
+
+function safeParseJsonObject(rawText) {
+  const s = String(rawText || '').trim();
+  const fenced = s.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const candidate = fenced ? fenced[1].trim() : s;
+  const first = candidate.indexOf('{');
+  const last = candidate.lastIndexOf('}');
+  if (first === -1 || last === -1 || last <= first) return null;
+  try {
+    return JSON.parse(candidate.slice(first, last + 1));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Análisis cualitativo mensual usando DeepSeek (ideal en horas no pico: 11:30–19:30 COT).
+ * Lee mensajes reales de Junta Principal y Errors bot para evaluar mentalidad de dueño:
+ * ponerse la 10, control de gastos innecesarios, ejecución/calidad y carga de coaching.
+ */
+async function runQualitativeDeepSeekReview(agent, monthStr, { force = false } = {}) {
+  const cached = readQualitativeCache(monthStr);
+  const agentKey = String(agent.id);
+  if (!force && cached && cached.agents && cached.agents[agentKey]) {
+    return cached.agents[agentKey];
+  }
+
+  const apiKey = process.env.DEEPSEEK_API_KEY;
+  if (!apiKey) {
+    return { ok: false, skipped: true, reason: 'DEEPSEEK_API_KEY no configurada' };
+  }
+
+  const { start, end } = getMonthBounds(monthStr);
+  const [msgs] = await pool.query(
+    `SELECT chat_id, sender_name, body, created_at
+     FROM messages
+     WHERE chat_id IN (?, ?)
+       AND created_at BETWEEN ? AND ?
+       AND body IS NOT NULL
+       AND TRIM(body) <> ''
+     ORDER BY created_at DESC
+     LIMIT 180`,
+    [JUNTA_PRINCIPAL_GID, ERRORS_BOT_GID, `${start} 00:00:00`, `${end} 23:59:59`]
+  );
+
+  if (!msgs || msgs.length === 0) {
+    return { ok: false, skipped: true, reason: 'Sin mensajes en Junta Principal / Errors bot' };
+  }
+
+  const transcript = msgs
+    .reverse()
+    .map(m => {
+      const grp = m.chat_id === ERRORS_BOT_GID ? 'ERRORS' : 'JUNTA';
+      const dt = new Date(m.created_at).toISOString().slice(5, 16).replace('T', ' ');
+      const who = String(m.sender_name || 'Miembro').slice(0, 24);
+      const txt = String(m.body || '').replace(/\s+/g, ' ').slice(0, 260);
+      return `[${dt}][${grp}] ${who}: ${txt}`;
+    })
+    .join('\n');
+
+  const prompt = `Eres un auditor de desempeño operativo para un negocio de streaming (Sheerit).
+Analiza estos mensajes del mes ${monthStr} de los grupos internos (JUNTA = Junta Principal, ERRORS = Errors bot) para evaluar a la persona "${agent.fullname}".
+
+Enfócate en lo que REALMENTE impacta la contabilidad y operación (NO solo cantidad de tickets):
+1. ponerse_la_10 (0-100): iniciativa, sentido de pertenencia, anticipar problemas o vencimientos, cerrar pendientes antes de días libres, apoyar en urgencias sin esperar que le digan.
+2. control_gastos (0-100): detectar gastos innecesarios, cobros dobles, cuentas vencidas/ociosas, precios raros en renovaciones, proteger margen.
+3. ejecucion_y_calidad (0-100): precisión al registrar renovaciones, seguir reglas (ej. Errors bot antes de editar), evitar errores de copy o descuidos con clientes.
+4. coaching_recibido (0-100, donde 100 = muy autónoma / poco coaching necesario; 0 = requiere mucho acompañamiento en lo básico).
+
+Responde SOLO JSON válido con esta forma exacta:
+{
+  "ponerse_la_10": 0,
+  "control_gastos": 0,
+  "ejecucion_y_calidad": 0,
+  "coaching_recibido": 0,
+  "bonus_adjustment_pct": 0,
+  "pros_cualitativos": ["max 3 bullets cortos con fecha si aplica"],
+  "contras_cualitativos": ["max 3 bullets cortos con fecha si aplica"],
+  "resumen_ejecutivo": "max 2 frases directas"
+}
+(bonus_adjustment_pct entre -50 y 25; positivo solo si hay evidencia real de iniciativa/ahorro).
+
+MENSAJES:
+${transcript}`;
+
+  const apiBase = (process.env.DEEPSEEK_API_BASE || 'https://api.deepseek.com').replace(/\/$/, '');
+  const model = process.env.DEEPSEEK_MODEL || 'deepseek-chat';
+  const res = await fetch(`${apiBase}/chat/completions`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${apiKey}`,
+    },
+    body: JSON.stringify({
+      model,
+      temperature: 0.15,
+      max_tokens: 700,
+      messages: [
+        { role: 'system', content: 'Devuelve únicamente JSON válido, sin markdown adicional.' },
+        { role: 'user', content: prompt },
+      ],
+    }),
+  });
+
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    return { ok: false, error: `HTTP ${res.status}: ${errText.slice(0, 160)}` };
+  }
+
+  const data = await res.json();
+  const content = data?.choices?.[0]?.message?.content || '';
+  const parsed = safeParseJsonObject(content);
+  if (!parsed) {
+    return { ok: false, error: 'Respuesta DeepSeek no fue JSON válido', raw: content.slice(0, 200) };
+  }
+
+  const clamp100 = (n) => Math.max(0, Math.min(100, Math.round(Number(n || 0))));
+  const result = {
+    ok: true,
+    model,
+    analyzedAt: new Date().toISOString(),
+    messagesAnalyzed: msgs.length,
+    offPeak: isDeepSeekOffPeakUtc(),
+    ponerse_la_10: clamp100(parsed.ponerse_la_10),
+    control_gastos: clamp100(parsed.control_gastos),
+    ejecucion_y_calidad: clamp100(parsed.ejecucion_y_calidad),
+    coaching_recibido: clamp100(parsed.coaching_recibido),
+    bonus_adjustment_pct: Math.max(-50, Math.min(25, Math.round(Number(parsed.bonus_adjustment_pct || 0)))),
+    pros_cualitativos: Array.isArray(parsed.pros_cualitativos) ? parsed.pros_cualitativos.slice(0, 3) : [],
+    contras_cualitativos: Array.isArray(parsed.contras_cualitativos) ? parsed.contras_cualitativos.slice(0, 3) : [],
+    resumen_ejecutivo: String(parsed.resumen_ejecutivo || '').slice(0, 400),
+  };
+
+  const nextCache = cached && typeof cached === 'object' ? cached : { month: monthStr, agents: {} };
+  nextCache.month = monthStr;
+  nextCache.updatedAt = new Date().toISOString();
+  nextCache.agents = nextCache.agents || {};
+  nextCache.agents[agentKey] = result;
+  writeQualitativeCache(monthStr, nextCache);
+
+  return result;
 }
 
 /**
@@ -190,6 +385,7 @@ async function evaluateAgentForMonth(agent, monthStr, budgetCapCop = DEFAULT_MAX
   const finalScore = Math.max(0, Math.min(100, basePoints - penaltyPoints));
   const rawSuggested = roundTo10k((finalScore / 100) * budgetCapCop);
   const suggestedBonus = Math.min(DEFAULT_MAX_BONUS_COP, budgetCapCop, rawSuggested);
+  const cachedQual = readQualitativeCache(monthStr)?.agents?.[String(agent.id)] || null;
 
   return {
     agentId: agent.id,
@@ -211,6 +407,7 @@ async function evaluateAgentForMonth(agent, monthStr, budgetCapCop = DEFAULT_MAX
     suggestedBonus,
     pros,
     cons,
+    qualitative: cachedQual,
   };
 }
 
@@ -270,19 +467,33 @@ async function evaluateMonthlyBonuses(monthStr = getCurrentMonthBogota(), { maxB
 }
 
 function formatBonusReportWhatsApp(report) {
+  const b = report.budget || {};
   const header =
     `📊 *EVALUACIÓN MENSUAL DE BONOS (${report.month}) — SOLO PROPUESTA*\n` +
-    `Flujo neto: *$${Math.round(report.budget.netCash).toLocaleString('es-CO')}* ` +
-    `(Ing $${Math.round(report.budget.income).toLocaleString('es-CO')} − Egr $${Math.round(report.budget.expense).toLocaleString('es-CO')})\n` +
-    `Tope bono disponible: *$${report.budget.capCop.toLocaleString('es-CO')}* (máx. $${DEFAULT_MAX_BONUS_COP.toLocaleString('es-CO')})\n`;
+    `Ingresos: *$${Math.round(b.income || 0).toLocaleString('es-CO')}* | Egresos: *$${Math.round(b.expense || 0).toLocaleString('es-CO')}*\n` +
+    `Costos fijos: *−$${Math.round(b.fixedInfra || DEFAULT_FIXED_INFRA_COP).toLocaleString('es-CO')}*` +
+    (b.estimatedRemainingPayroll > 0 ? ` | Nómina est. pend.: *−$${Math.round(b.estimatedRemainingPayroll).toLocaleString('es-CO')}*` : '') + `\n` +
+    `Utilidad real estimada: *$${Math.round(b.realNetProfit ?? b.netCash ?? 0).toLocaleString('es-CO')}*\n` +
+    `Tope bono disponible (10%): *$${Number(b.capCop || 0).toLocaleString('es-CO')}* (máx. $${DEFAULT_MAX_BONUS_COP.toLocaleString('es-CO')})\n`;
 
   const blocks = (report.evaluations || []).map(ev => {
     const pros = ev.pros.length ? ev.pros.map(p => `  ✅ ${p}`).join('\n') : '  • Sin pros registrados';
     const cons = ev.cons.length ? ev.cons.map(c => `  ⚠️ ${c}`).join('\n') : '  • Sin contras registrados';
+    let qualBlock = '';
+    if (ev.qualitative && ev.qualitative.ok) {
+      const q = ev.qualitative;
+      qualBlock =
+        `\n  🧠 *Análisis cualitativo (DeepSeek, ${q.messagesAnalyzed} msgs):*\n` +
+        `  • Ponerse la 10: *${q.ponerse_la_10}/100* | Control gastos: *${q.control_gastos}/100*\n` +
+        `  • Ejecución: *${q.ejecucion_y_calidad}/100* | Autonomía: *${q.coaching_recibido}/100*\n` +
+        (q.resumen_ejecutivo ? `  • _${q.resumen_ejecutivo}_\n` : '') +
+        (q.pros_cualitativos?.length ? `  • + ${q.pros_cualitativos.join(' | ')}\n` : '') +
+        (q.contras_cualitativos?.length ? `  • − ${q.contras_cualitativos.join(' | ')}\n` : '');
+    }
     return (
-      `\n👤 *${ev.fullname}* — Score: *${ev.finalScore}/100* (base ${ev.basePoints} − pen ${ev.penaltyPoints})\n` +
-      `${pros}\n${cons}\n` +
-      `💰 *Bono sugerido:* *$${ev.suggestedBonus.toLocaleString('es-CO')} COP*`
+      `\n👤 *${ev.fullname}* — Score cuantitativo: *${ev.finalScore}/100* (base ${ev.basePoints} − pen ${ev.penaltyPoints})\n` +
+      `${pros}\n${cons}${qualBlock}` +
+      `💰 *Bono sugerido (cuantitativo):* *$${ev.suggestedBonus.toLocaleString('es-CO')} COP*`
     );
   });
 
@@ -329,9 +540,29 @@ function initMonthlyBonusReportScheduler(getClient, getStatus, notifyJid) {
     const hour = bogota.getUTCHours();
     const monthStr = `${bogota.getUTCFullYear()}-${String(bogota.getUTCMonth() + 1).padStart(2, '0')}`;
 
-    // En febrero no existe día 30; enviar el último día (28/29). Resto de meses: día 30 desde las 9:00 a.m. COT.
+    // Días 27-29 (o últimos 3 días antes de cierre en febrero) en horario no pico de DeepSeek:
+    // pre-calcula y cachea el análisis cualitativo sin esperar al día 30.
     const lastDay = new Date(Date.UTC(bogota.getUTCFullYear(), bogota.getUTCMonth() + 1, 0)).getUTCDate();
     const targetDay = Math.min(30, lastDay);
+    if (day >= targetDay - 3 && day < targetDay && isDeepSeekOffPeakUtc()) {
+      const qualCache = readQualitativeCache(monthStr);
+      const alreadyToday = qualCache?.updatedAt && qualCache.updatedAt.slice(0, 10) === new Date().toISOString().slice(0, 10);
+      if (!alreadyToday) {
+        try {
+          const [agents] = await pool.query(
+            `SELECT id, fullname, role FROM agents WHERE status = 'active' AND exclude_from_payroll = 0`
+          );
+          for (const ag of agents) {
+            await runQualitativeDeepSeekReview(ag, monthStr, { force: true });
+          }
+          console.log(`[BonusReport] 🧠 Pre-análisis cualitativo DeepSeek (off-peak) guardado para ${monthStr}.`);
+        } catch (qErr) {
+          console.warn('[BonusReport] Error en pre-análisis cualitativo off-peak:', qErr.message);
+        }
+      }
+    }
+
+    // En febrero no existe día 30; enviar el último día (28/29). Resto de meses: día 30 desde las 9:00 a.m. COT.
     if (day !== targetDay || hour < 9) return;
     if (readLastSent() === monthStr) return;
 
@@ -361,7 +592,9 @@ function initMonthlyBonusReportScheduler(getClient, getStatus, notifyJid) {
 
 module.exports = {
   DEFAULT_MAX_BONUS_COP,
+  isDeepSeekOffPeakUtc,
   getAvailableBonusBudget,
+  runQualitativeDeepSeekReview,
   evaluateAgentForMonth,
   evaluateMonthlyBonuses,
   formatBonusReportWhatsApp,
@@ -373,25 +606,39 @@ if (require.main === module) {
   const args = process.argv.slice(2);
   const monthArg = args.find(a => /^\d{4}-\d{2}$/.test(a)) || getCurrentMonthBogota();
   const shouldApply = args.includes('--apply');
+  const shouldQualitative = args.includes('--qualitative');
 
-  evaluateMonthlyBonuses(monthArg, { apply: shouldApply })
-    .then(report => {
-      console.log(`\n=== EVALUACIÓN DE BONOS (${report.month}) ${report.applied ? '[APLICADO]' : '[SOLO PROPUESTA]'} ===`);
-      console.log(
-        `Flujo neto mes: $${Math.round(report.budget.netCash).toLocaleString('es-CO')} ` +
-        `(Ingresos $${Math.round(report.budget.income).toLocaleString('es-CO')} - Egresos $${Math.round(report.budget.expense).toLocaleString('es-CO')}) | ` +
-        `Tope bono disponible: $${report.budget.capCop.toLocaleString('es-CO')} (máx. $${DEFAULT_MAX_BONUS_COP.toLocaleString('es-CO')})\n`
+  (async () => {
+    if (shouldQualitative) {
+      const [agents] = await pool.query(
+        `SELECT id, fullname, role FROM agents WHERE status = 'active' AND exclude_from_payroll = 0`
       );
-      for (const ev of report.evaluations) {
-        console.log(`👤 ${ev.fullname} — Score: ${ev.finalScore}/100 (base ${ev.basePoints} - deducciones ${ev.penaltyPoints})`);
-        console.log(`   ✅ Pros: ${ev.pros.join(' | ') || 'Ninguno registrado'}`);
-        console.log(`   ⚠️ Contras: ${ev.cons.join(' | ') || 'Ninguno registrado'}`);
-        console.log(`   💰 Bono sugerido: $${ev.suggestedBonus.toLocaleString('es-CO')} COP\n`);
+      for (const ag of agents) {
+        const res = await runQualitativeDeepSeekReview(ag, monthArg, { force: true });
+        console.log(`\n🧠 ${ag.fullname} (${monthArg}):`, JSON.stringify(res, null, 2));
       }
-      process.exit(0);
-    })
-    .catch(err => {
-      console.error('Error evaluando bonos:', err.message);
-      process.exit(1);
-    });
+    }
+    const report = await evaluateMonthlyBonuses(monthArg, { apply: shouldApply });
+    console.log(`\n=== EVALUACIÓN DE BONOS (${report.month}) ${report.applied ? '[APLICADO]' : '[SOLO PROPUESTA]'} ===`);
+    console.log(
+      `Utilidad real estimada: $${Math.round(report.budget.realNetProfit ?? report.budget.netCash).toLocaleString('es-CO')} ` +
+      `(Ing $${Math.round(report.budget.income).toLocaleString('es-CO')} - Egr $${Math.round(report.budget.expense).toLocaleString('es-CO')} - Fijos $${Math.round(report.budget.fixedInfra || DEFAULT_FIXED_INFRA_COP).toLocaleString('es-CO')}) | ` +
+      `Tope bono disponible: $${report.budget.capCop.toLocaleString('es-CO')} (máx. $${DEFAULT_MAX_BONUS_COP.toLocaleString('es-CO')})\n`
+    );
+    for (const ev of report.evaluations) {
+      console.log(`👤 ${ev.fullname} — Score: ${ev.finalScore}/100 (base ${ev.basePoints} - deducciones ${ev.penaltyPoints})`);
+      console.log(`   ✅ Pros: ${ev.pros.join(' | ') || 'Ninguno registrado'}`);
+      console.log(`   ⚠️ Contras: ${ev.cons.join(' | ') || 'Ninguno registrado'}`);
+      if (ev.qualitative && ev.qualitative.ok) {
+        const q = ev.qualitative;
+        console.log(`   🧠 Cualitativo: 10=${q.ponerse_la_10} | Gastos=${q.control_gastos} | Ejec=${q.ejecucion_y_calidad} | Auto=${q.coaching_recibido}`);
+        console.log(`      ${q.resumen_ejecutivo}`);
+      }
+      console.log(`   💰 Bono sugerido: $${ev.suggestedBonus.toLocaleString('es-CO')} COP\n`);
+    }
+    process.exit(0);
+  })().catch(err => {
+    console.error('Error evaluando bonos:', err.message);
+    process.exit(1);
+  });
 }
