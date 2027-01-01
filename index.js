@@ -331,7 +331,7 @@ function classifyNetflixIspInput(rawText) {
         .toLowerCase();
     const foreignCountryRegex = /\b(estados\s+unidos|ee\s*\.?\s*uu|usa|u\.s\.a|extranjero|exterior|fuera\s+de\s+colombia|otro\s+pais|espana|mexico|chile|peru|argentina|ecuador|venezuela|panama|canada|europa|miami|florida|nueva\s+york|new\s+york|california|texas)\b/;
     if (foreignCountryRegex.test(normalized)) return { status: 'foreign', cleaned };
-    const knownIspRegex = /\b(claro|movistar|tigo|etb|wom|somos|starlink|une|directv|hv|netpais|win|celernet|cablemas|legon|fibramax|hvtv|telebucaramanga|metrotel|emcali|fibra|internet)\b/;
+    const knownIspRegex = /\b(claro|movistar|tigo|etb|wom|somos|starlink|une|directv|hv|netpais|win|celernet|cablemas|legon|fibramax|hvtv|telebucaramanga|metrotel|emcali|fibra|internet|otro|otros|datos|movil|celular|local|wifi|ninguno)\b/;
     const hasKnownIsp = knownIspRegex.test(normalized);
     const hasSeparator = /[-/,]/.test(normalized) && normalized.split(/[-/,]+/).filter(p => p.trim().length >= 2).length >= 2;
     const words = normalized.replace(/[^a-z0-9\s]/g, ' ').split(/\s+/).filter(w => w.length >= 2);
@@ -9148,7 +9148,8 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
             }
 
             if (ispClassification.status !== 'valid') {
-                if (st.partialNetflixLocation && ispClassification.status === 'operator_only') {
+                const isFallbackOperatorReply = st.partialNetflixLocation && ispClassification.status === 'location_only' && ispInfo.length >= 2 && ispInfo.length <= 40 && !/[?¿]/.test(ispInfo);
+                if (st.partialNetflixLocation && (ispClassification.status === 'operator_only' || isFallbackOperatorReply)) {
                     resolvedIspInfo = `${st.partialNetflixLocation}-${ispInfo}`;
                 } else if (st.partialNetflixOperator && ispClassification.status === 'location_only') {
                     resolvedIspInfo = `${ispInfo}-${st.partialNetflixOperator}`;
@@ -9258,7 +9259,7 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
                     : `Auto-OCR Llave (${st.paymentMethod || 'Transferencia'})`;
                 const validationResult = await executePaymentValidation(
                     userId,
-                    { ...st, isRenewal: st.isRenewal === true, netflixIsp: ispInfo, total: retryAmount, paymentMethod: methodLabel },
+                    { ...st, isRenewal: st.isRenewal === true, netflixIsp: resolvedIspInfo, total: retryAmount, paymentMethod: methodLabel },
                     client,
                     userStates,
                     null,
