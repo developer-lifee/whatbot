@@ -272,10 +272,11 @@ ${transcript}`;
     return { ok: false, error: cliError || 'Ni agy CLI ni DeepSeek estuvieron disponibles' };
   }
 
-  // Extraer JSON incluso si agy CLI envuelve la salida en {"result": "..."}
+  // Extraer JSON incluso si agy CLI envuelve la salida en {"response": "..."} o {"result": "..."}
   let parsed = safeParseJsonObject(rawContent);
-  if (parsed && typeof parsed.result === 'string' && parsed.ponerse_la_10 === undefined) {
-    const inner = safeParseJsonObject(parsed.result);
+  const innerRaw = parsed && (typeof parsed.response === 'string' ? parsed.response : (typeof parsed.result === 'string' ? parsed.result : null));
+  if (innerRaw && parsed.ponerse_la_10 === undefined) {
+    const inner = safeParseJsonObject(innerRaw);
     if (inner) parsed = inner;
   }
   if (!parsed || parsed.ponerse_la_10 === undefined) {
