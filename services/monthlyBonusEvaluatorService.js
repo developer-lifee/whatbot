@@ -166,8 +166,8 @@ async function runQualitativeBonusReview(agent, monthStr, { force = false } = {}
        AND created_at BETWEEN ? AND ?
        AND body IS NOT NULL
        AND TRIM(body) <> ''
-     ORDER BY created_at DESC
-     LIMIT 180`,
+     ORDER BY created_at ASC
+     LIMIT 2500`,
     [JUNTA_PRINCIPAL_GID, ERRORS_BOT_GID, `${start} 00:00:00`, `${end} 23:59:59`]
   );
 
@@ -176,12 +176,13 @@ async function runQualitativeBonusReview(agent, monthStr, { force = false } = {}
   }
 
   const transcript = msgs
-    .reverse()
     .map(m => {
-      const grp = m.chat_id === ERRORS_BOT_GID ? 'ERRORS' : 'JUNTA';
+      const isErrors = m.chat_id === ERRORS_BOT_GID;
+      const grp = isErrors ? 'ERRORS' : 'JUNTA';
       const dt = new Date(m.created_at).toISOString().slice(5, 16).replace('T', ' ');
       const who = String(m.sender_name || 'Miembro').slice(0, 24);
-      const txt = String(m.body || '').replace(/\s+/g, ' ').slice(0, 260);
+      const maxChars = isErrors ? 160 : 280;
+      const txt = String(m.body || '').replace(/\s+/g, ' ').slice(0, maxChars);
       return `[${dt}][${grp}] ${who}: ${txt}`;
     })
     .join('\n');
