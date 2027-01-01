@@ -744,7 +744,7 @@ app.get('/api/bold/check-status/:orderId', async (req, res) => {
     }
 });
 
-    return { approveBoldOrder };
+    return { approveBoldOrder, ensureWebSalesRenewalColumns };
 }
 
 module.exports = {

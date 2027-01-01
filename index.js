@@ -703,7 +703,7 @@ const { registerClaudeWorkspaceRoutes } = require('./routes/claudeWorkspaceRoute
 const { registerAdminChatRoutes, ensureMessageReactionsTable: ensureReactionsTable } = require('./routes/adminChatRoutes');
 const { registerAdminTicketRoutes } = require('./routes/adminTicketRoutes');
 const { registerBoldRoutes } = require('./routes/boldRoutes');
-const { approveBoldOrder } = registerBoldRoutes(app, {
+const { approveBoldOrder, ensureWebSalesRenewalColumns } = registerBoldRoutes(app, {
     getClient: () => client,
     userStates
 });
