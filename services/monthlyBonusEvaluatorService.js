@@ -144,20 +144,18 @@ function safeParseJsonObject(rawText) {
 }
 
 /**
- * Análisis cualitativo mensual usando DeepSeek (ideal en horas no pico: 11:30–19:30 COT).
+ * Análisis cualitativo mensual usando Antigravity CLI (`agy`) con **Gemini Neon**
+ * (ejecutado automáticamente con `nice -n 10` en Linux via cliAgentService.js),
+ * con fallback opcional a DeepSeek si la CLI no está disponible.
+ *
  * Lee mensajes reales de Junta Principal y Errors bot para evaluar mentalidad de dueño:
  * ponerse la 10, control de gastos innecesarios, ejecución/calidad y carga de coaching.
  */
-async function runQualitativeDeepSeekReview(agent, monthStr, { force = false } = {}) {
+async function runQualitativeBonusReview(agent, monthStr, { force = false } = {}) {
   const cached = readQualitativeCache(monthStr);
   const agentKey = String(agent.id);
   if (!force && cached && cached.agents && cached.agents[agentKey]) {
     return cached.agents[agentKey];
-  }
-
-  const apiKey = process.env.DEEPSEEK_API_KEY;
-  if (!apiKey) {
-    return { ok: false, skipped: true, reason: 'DEEPSEEK_API_KEY no configurada' };
   }
 
   const { start, end } = getMonthBounds(monthStr);
@@ -188,13 +186,17 @@ async function runQualitativeDeepSeekReview(agent, monthStr, { force = false } =
     })
     .join('\n');
 
-  const prompt = `Eres un auditor de desempeño operativo para un negocio de streaming (Sheerit).
-Analiza estos mensajes del mes ${monthStr} de los grupos internos (JUNTA = Junta Principal, ERRORS = Errors bot) para evaluar a la persona "${agent.fullname}".
+  const systemInstruction = 'Eres un auditor justo y objetivo de desempeño operativo. Devuelve únicamente JSON válido, sin markdown ni texto adicional.';
+  const prompt = `Analiza estos mensajes del mes ${monthStr} de los grupos internos (JUNTA = Junta Principal, ERRORS = Errors bot) para evaluar a la persona "${agent.fullname}" en Sheerit.
 
-Enfócate en lo que REALMENTE impacta la contabilidad y operación (NO solo cantidad de tickets):
+REGLAS ESTRICTAS DE JUSTICIA (NO VIOLAR):
+- NO culpes ni penalices a "${agent.fullname}" por **errores técnicos del bot, caídas de sesión, bugs de código ni commits correctivos automáticos** en el grupo ERRORS (esos commits los lanza la CLI/ingeniería, NO el asesor). Solo evalúa si siguió las reglas (ej. reportar en Errors bot antes de editar fechas manualmente).
+- NO penalices a "${agent.fullname}" por **códigos 2FA/SMS a los que NO tiene acceso** (por ejemplo, códigos de Apple TV / Apple ID que llegan únicamente a la eSIM personal del líder).
+
+Enfócate en lo que REALMENTE depende de ella e impacta la contabilidad/operación:
 1. ponerse_la_10 (0-100): iniciativa, sentido de pertenencia, anticipar problemas o vencimientos, cerrar pendientes antes de días libres, apoyar en urgencias sin esperar que le digan.
 2. control_gastos (0-100): detectar gastos innecesarios, cobros dobles, cuentas vencidas/ociosas, precios raros en renovaciones, proteger margen.
-3. ejecucion_y_calidad (0-100): precisión al registrar renovaciones, seguir reglas (ej. Errors bot antes de editar), evitar errores de copy o descuidos con clientes.
+3. ejecucion_y_calidad (0-100): precisión al registrar renovaciones, seguir reglas operativas, evitar errores de copy o descuidos con clientes (EXCLUYENDO bugs del bot y códigos 2FA sin acceso).
 4. coaching_recibido (0-100, donde 100 = muy autónoma / poco coaching necesario; 0 = requiere mucho acompañamiento en lo básico).
 
 Responde SOLO JSON válido con esta forma exacta:
@@ -205,7 +207,7 @@ Responde SOLO JSON válido con esta forma exacta:
   "coaching_recibido": 0,
   "bonus_adjustment_pct": 0,
   "pros_cualitativos": ["max 3 bullets cortos con fecha si aplica"],
-  "contras_cualitativos": ["max 3 bullets cortos con fecha si aplica"],
+  "contras_cualitativos": ["max 3 bullets cortos con fecha si aplica, solo hechos bajo control de la asesora"],
   "resumen_ejecutivo": "max 2 frases directas"
 }
 (bonus_adjustment_pct entre -50 y 25; positivo solo si hay evidencia real de iniciativa/ahorro).
@@ -213,41 +215,78 @@ Responde SOLO JSON válido con esta forma exacta:
 MENSAJES:
 ${transcript}`;
 
-  const apiBase = (process.env.DEEPSEEK_API_BASE || 'https://api.deepseek.com').replace(/\/$/, '');
-  const model = process.env.DEEPSEEK_MODEL || 'deepseek-chat';
-  const res = await fetch(`${apiBase}/chat/completions`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${apiKey}`,
-    },
-    body: JSON.stringify({
-      model,
-      temperature: 0.15,
-      max_tokens: 700,
-      messages: [
-        { role: 'system', content: 'Devuelve únicamente JSON válido, sin markdown adicional.' },
-        { role: 'user', content: prompt },
-      ],
-    }),
-  });
+  let rawContent = '';
+  let usedEngine = '';
+  let usedModel = '';
+  let cliError = null;
 
-  if (!res.ok) {
-    const errText = await res.text().catch(() => '');
-    return { ok: false, error: `HTTP ${res.status}: ${errText.slice(0, 160)}` };
+  // 1) Motor principal: Antigravity CLI (agy) con Gemini Neon + nice -n 10
+  try {
+    const cliAgent = require('../cliAgentService');
+    const cliModels = ['Gemini Neon (Medium)', 'Gemini Neon (Low)', 'Gemini Helium (Medium)'];
+    const cliOut = await cliAgent.callAgyCli(prompt, systemInstruction, null, {
+      models: cliModels,
+      timeoutMs: 120000,
+    });
+    if (cliOut) {
+      rawContent = cliOut;
+      usedEngine = 'agy-cli';
+      usedModel = 'Gemini Neon (Medium/Low)';
+    }
+  } catch (err) {
+    cliError = err?.message || String(err);
+    console.warn('[BonusReport] agy CLI falló, evaluando fallback a DeepSeek:', cliError);
   }
 
-  const data = await res.json();
-  const content = data?.choices?.[0]?.message?.content || '';
-  const parsed = safeParseJsonObject(content);
-  if (!parsed) {
-    return { ok: false, error: 'Respuesta DeepSeek no fue JSON válido', raw: content.slice(0, 200) };
+  // 2) Fallback opcional: DeepSeek (si agy no devolvió salida)
+  if (!rawContent && process.env.DEEPSEEK_API_KEY) {
+    const apiBase = (process.env.DEEPSEEK_API_BASE || 'https://api.deepseek.com').replace(/\/$/, '');
+    const model = process.env.DEEPSEEK_MODEL || 'deepseek-chat';
+    const res = await fetch(`${apiBase}/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${process.env.DEEPSEEK_API_KEY}`,
+      },
+      body: JSON.stringify({
+        model,
+        temperature: 0.15,
+        max_tokens: 700,
+        messages: [
+          { role: 'system', content: systemInstruction },
+          { role: 'user', content: prompt },
+        ],
+      }),
+    });
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      return { ok: false, error: `agy: ${cliError || 'vacío'} | DeepSeek HTTP ${res.status}: ${errText.slice(0, 140)}` };
+    }
+    const data = await res.json();
+    rawContent = data?.choices?.[0]?.message?.content || '';
+    usedEngine = 'deepseek-fallback';
+    usedModel = model;
+  }
+
+  if (!rawContent) {
+    return { ok: false, error: cliError || 'Ni agy CLI ni DeepSeek estuvieron disponibles' };
+  }
+
+  // Extraer JSON incluso si agy CLI envuelve la salida en {"result": "..."}
+  let parsed = safeParseJsonObject(rawContent);
+  if (parsed && typeof parsed.result === 'string' && parsed.ponerse_la_10 === undefined) {
+    const inner = safeParseJsonObject(parsed.result);
+    if (inner) parsed = inner;
+  }
+  if (!parsed || parsed.ponerse_la_10 === undefined) {
+    return { ok: false, error: `Respuesta de ${usedEngine} no contenía JSON válido`, raw: String(rawContent).slice(0, 220) };
   }
 
   const clamp100 = (n) => Math.max(0, Math.min(100, Math.round(Number(n || 0))));
   const result = {
     ok: true,
-    model,
+    engine: usedEngine,
+    model: usedModel,
     analyzedAt: new Date().toISOString(),
     messagesAnalyzed: msgs.length,
     offPeak: isDeepSeekOffPeakUtc(),
@@ -270,6 +309,8 @@ ${transcript}`;
 
   return result;
 }
+
+const runQualitativeDeepSeekReview = runQualitativeBonusReview;
 
 /**
  * Evalúa un asesor activo con pros, contras, score (0–100) y bono sugerido.
@@ -483,7 +524,7 @@ function formatBonusReportWhatsApp(report) {
     if (ev.qualitative && ev.qualitative.ok) {
       const q = ev.qualitative;
       qualBlock =
-        `\n  🧠 *Análisis cualitativo (DeepSeek, ${q.messagesAnalyzed} msgs):*\n` +
+        `\n  🧠 *Análisis cualitativo (${q.model || q.engine || 'agy-cli'}, ${q.messagesAnalyzed} msgs):*\n` +
         `  • Ponerse la 10: *${q.ponerse_la_10}/100* | Control gastos: *${q.control_gastos}/100*\n` +
         `  • Ejecución: *${q.ejecucion_y_calidad}/100* | Autonomía: *${q.coaching_recibido}/100*\n` +
         (q.resumen_ejecutivo ? `  • _${q.resumen_ejecutivo}_\n` : '') +
@@ -540,11 +581,11 @@ function initMonthlyBonusReportScheduler(getClient, getStatus, notifyJid) {
     const hour = bogota.getUTCHours();
     const monthStr = `${bogota.getUTCFullYear()}-${String(bogota.getUTCMonth() + 1).padStart(2, '0')}`;
 
-    // Días 27-29 (o últimos 3 días antes de cierre en febrero) en horario no pico de DeepSeek:
-    // pre-calcula y cachea el análisis cualitativo sin esperar al día 30.
+    // Días 27-29 (o últimos 3 días antes de cierre en febrero):
+    // pre-calcula y cachea el análisis cualitativo usando agy CLI (Gemini Neon, nice -n 10).
     const lastDay = new Date(Date.UTC(bogota.getUTCFullYear(), bogota.getUTCMonth() + 1, 0)).getUTCDate();
     const targetDay = Math.min(30, lastDay);
-    if (day >= targetDay - 3 && day < targetDay && isDeepSeekOffPeakUtc()) {
+    if (day >= targetDay - 3 && day < targetDay) {
       const qualCache = readQualitativeCache(monthStr);
       const alreadyToday = qualCache?.updatedAt && qualCache.updatedAt.slice(0, 10) === new Date().toISOString().slice(0, 10);
       if (!alreadyToday) {
@@ -553,11 +594,11 @@ function initMonthlyBonusReportScheduler(getClient, getStatus, notifyJid) {
             `SELECT id, fullname, role FROM agents WHERE status = 'active' AND exclude_from_payroll = 0`
           );
           for (const ag of agents) {
-            await runQualitativeDeepSeekReview(ag, monthStr, { force: true });
+            await runQualitativeBonusReview(ag, monthStr, { force: true });
           }
-          console.log(`[BonusReport] 🧠 Pre-análisis cualitativo DeepSeek (off-peak) guardado para ${monthStr}.`);
+          console.log(`[BonusReport] 🧠 Pre-análisis cualitativo (agy CLI Neon, nice -n 10) guardado para ${monthStr}.`);
         } catch (qErr) {
-          console.warn('[BonusReport] Error en pre-análisis cualitativo off-peak:', qErr.message);
+          console.warn('[BonusReport] Error en pre-análisis cualitativo:', qErr.message);
         }
       }
     }
@@ -594,6 +635,7 @@ module.exports = {
   DEFAULT_MAX_BONUS_COP,
   isDeepSeekOffPeakUtc,
   getAvailableBonusBudget,
+  runQualitativeBonusReview,
   runQualitativeDeepSeekReview,
   evaluateAgentForMonth,
   evaluateMonthlyBonuses,
