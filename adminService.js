@@ -41,6 +41,24 @@ function isCriticalBrowserError(err) {
         msg.includes('evaluate');
 }
 
+function formatRenewalConfirmationBody(items) {
+    if (!Array.isArray(items) || items.length === 0) {
+        return 'Tu suscripción ha sido renovada exitosamente.';
+    }
+    if (items.length === 1) {
+        const plat = (items[0].name || '').toUpperCase() || 'tu servicio';
+        const venc = items[0].vencimiento ? formatVencimientoDate(items[0].vencimiento) : '';
+        const vencLine = venc ? `\n📅 *Nueva fecha de vencimiento:* ${venc}` : '';
+        return `Tu suscripción de *${plat}* ha sido renovada exitosamente.${vencLine}`;
+    }
+    const lines = items.map(item => {
+        const plat = (item.name || '').toUpperCase() || 'SERVICIO';
+        const venc = item.vencimiento ? formatVencimientoDate(item.vencimiento) : '';
+        return venc ? `• *${plat}*: vence el *${venc}*` : `• *${plat}*`;
+    });
+    return `Tus suscripciones han sido renovadas exitosamente:\n${lines.join('\n')}`;
+}
+
 function formatVencimientoDate(vencimiento) {
     if (!vencimiento) return "";
     try {
@@ -696,10 +714,8 @@ async function executePaymentValidation(userId, userState, client, userStates, a
             const newSaleItems = results.filter(res => !isRenewalSuccess(res));
 
             if (renewalItems.length > 0 && newSaleItems.length === 0) {
-                const renewalPlats = renewalItems.map(item => (item.name || '').toUpperCase()).filter(Boolean).join(', ') || 'tu servicio';
-                const venc = renewalItems[0].vencimiento ? formatVencimientoDate(renewalItems[0].vencimiento) : "";
-                const vencLine = venc ? `\n📅 *Nueva fecha de vencimiento:* ${venc}` : "";
-                let renewalMsg = `🤖 ¡Tu pago ha sido verificado con éxito! 🎉\n\nTu suscripción de *${renewalPlats}* ha sido renovada exitosamente.${vencLine}\n\nPuedes seguir disfrutando de tu servicio con tus mismas credenciales y perfil habitual. ¡Muchas gracias por tu fidelidad! 😊🎬`;
+                const renewalSummary = formatRenewalConfirmationBody(renewalItems);
+                let renewalMsg = `🤖 ¡Tu pago ha sido verificado con éxito! 🎉\n\n${renewalSummary}\n\nPuedes seguir disfrutando de tu servicio con tus mismas credenciales y perfil habitual. ¡Muchas gracias por tu fidelidad! 😊🎬`;
                 if (userState.leftoverAmount && userState.leftoverAmount >= 2000) {
                     renewalMsg += `\n\n💰 *Nota:* Tienes un saldo a favor de *$${userState.leftoverAmount.toLocaleString('es-CO')}* COP. Un asesor lo revisará con calma. 😊`;
                 }
@@ -907,10 +923,8 @@ async function executePaymentValidation(userId, userState, client, userStates, a
                     await applyLabelToChat(userId, client, ['pago', 'revisión', 'manual']);
                     return { success: true };
                 } else if (successfulRenewals.length > 0) {
-                    const renewalPlats = successfulRenewals.map(item => (item.name || '').toUpperCase()).filter(Boolean).join(', ') || 'tu servicio';
-                    const venc = successfulRenewals[0].vencimiento ? formatVencimientoDate(successfulRenewals[0].vencimiento) : "";
-                    const vencLine = venc ? `\n📅 *Nueva fecha de vencimiento:* ${venc}` : "";
-                    const successMsg = `🤖 ¡Tu pago ha sido verificado con éxito! 🎉\n\nTu suscripción de *${renewalPlats}* ha sido renovada exitosamente.${vencLine}\n\n¡Gracias por renovar con Sheerit! 😊`;
+                    const renewalSummary = formatRenewalConfirmationBody(successfulRenewals);
+                    const successMsg = `🤖 ¡Tu pago ha sido verificado con éxito! 🎉\n\n${renewalSummary}\n\n¡Gracias por renovar con Sheerit! 😊`;
                     console.log(`[Payment Auto-Validate] 📤 Enviando confirmación de renovación inmediata a ${targetJid}...`);
                     await client.sendMessage(targetJid, successMsg);
                     console.log(`[Payment Auto-Validate] ✅ Confirmación de renovación enviada a ${targetJid}.`);
