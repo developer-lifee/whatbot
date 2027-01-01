@@ -1332,6 +1332,13 @@ test('saasBugTicketService y miscPublicAndAdminRoutes dejan 0 rutas inline en in
   assert.equal(inlineRoutes.length, 0, `Aún quedan rutas inline en index.js: ${inlineRoutes.join(', ')}`);
 });
 
+// --- 30. Fix Hugo Avila: custom_price con account_email coincidente NO debe ponerse en $0 en cuentas OWNER ---
+test('billingService: custom_price con account_email coincidente no se anula por isOwnerCoveredByRule', () => {
+  const src = fs.readFileSync(path.join(ROOT_DIR, 'billingService.js'), 'utf8');
+  const matches = src.match(/!ruleEmailMatchesAcc/g) || [];
+  assert.ok(matches.length >= 2, 'Ambos puntos de cobro (resumen y recordatorio automático) deben respetar !ruleEmailMatchesAcc');
+});
+
 async function main() {
   const startedAt = Date.now();
   let passed = 0;

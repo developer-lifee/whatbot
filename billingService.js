@@ -1670,7 +1670,11 @@ async function processCheckPrices(message, userId, userStates, inputToUse = "", 
             const accMailStr = String(acc.correo || acc.Correo || '').trim();
             const matchedRule = findMatchingCustomRule(customRules, acc.Streaming || '', accMailStr);
             const isManualAgreement = matchedRule && (matchedRule.mode === 'manual_only' || matchedRule.mode === 'owner_settlement');
-            const isOwnerCoveredByRule = accStreamUpper.includes('OWNER') && matchedRule && matchedRule.mode === 'custom_price' && !String(matchedRule.platform || '').toUpperCase().includes('OWNER');
+            const ruleEmailMatchesAcc = Boolean(
+                matchedRule && matchedRule.account_email &&
+                String(matchedRule.account_email).trim().toLowerCase() === accMailStr.toLowerCase()
+            );
+            const isOwnerCoveredByRule = accStreamUpper.includes('OWNER') && matchedRule && matchedRule.mode === 'custom_price' && !String(matchedRule.platform || '').toUpperCase().includes('OWNER') && !ruleEmailMatchesAcc;
             let price = isOwnerCoveredByRule ? 0 : getPlatformPriceFromExcel(acc, platforms, inputToUse);
             if (!isOwnerCoveredByRule && matchedRule && matchedRule.mode === 'custom_price' && Number(matchedRule.custom_amount) > 0) {
                 price = Number(matchedRule.custom_amount);
@@ -2177,7 +2181,12 @@ async function sendBulkCharges(client, records, requesterId = null, userStates =
           const streaming = (acc.Streaming || "").toUpperCase();
           if (streaming) billedServicesList.push(streaming);
           const effectiveRule = rule || findMatchingCustomRule(customRules, acc.Streaming || '', acc.correo || acc.Correo || '');
-          const isOwnerCoveredByRule = streaming.includes('OWNER') && effectiveRule && effectiveRule.mode === 'custom_price' && !String(effectiveRule.platform || '').toUpperCase().includes('OWNER');
+          const accEmailLower = String(acc.correo || acc.Correo || '').trim().toLowerCase();
+          const ruleEmailMatchesAcc = Boolean(
+              effectiveRule && effectiveRule.account_email &&
+              String(effectiveRule.account_email).trim().toLowerCase() === accEmailLower
+          );
+          const isOwnerCoveredByRule = streaming.includes('OWNER') && effectiveRule && effectiveRule.mode === 'custom_price' && !String(effectiveRule.platform || '').toUpperCase().includes('OWNER') && !ruleEmailMatchesAcc;
           let price = isOwnerCoveredByRule ? 0 : getPlatformPriceFromExcel(acc, platforms);
           if (!isOwnerCoveredByRule && effectiveRule && effectiveRule.mode === 'custom_price' && Number(effectiveRule.custom_amount) > 0) {
               price = Number(effectiveRule.custom_amount);
