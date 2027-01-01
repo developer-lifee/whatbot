@@ -2149,6 +2149,84 @@ function scheduleCiphertextBackfill(tenantId, rawJid, msgId, originalTs, attempt
   if (typeof timer.unref === 'function') timer.unref();
 }
 
+const pendingManualInboundBackfills = new Set();
+const MANUAL_INBOUND_RETRY_DELAYS_MS = [10000, 35000, 90000];
+
+/**
+ * FIX Bug #35 (seguimiento Johann): Cuando se envía una respuesta/archivo manual en un chat
+ * nuevo de anuncio que aún no tiene mensajes entrantes en saas_bot_messages_log, ejecuta
+ * recuperación pasiva de los mensajes entrantes (!fromMe) desde WhatsApp Web con su
+ * timestamp real para que aparezcan antes del archivo manual SIN reactivar bienvenida ni bot.
+ */
+function scheduleIncomingBackfillAfterManual(tenantId, targetChat, rawTargetChat, attempt = 0) {
+  const id = Number(tenantId);
+  const key = `${id}:${targetChat}`;
+  if (!targetChat || pendingManualInboundBackfills.has(key) || attempt >= MANUAL_INBOUND_RETRY_DELAYS_MS.length) {
+    return;
+  }
+  const delayMs = MANUAL_INBOUND_RETRY_DELAYS_MS[attempt];
+  pendingManualInboundBackfills.add(key);
+  const timer = setTimeout(async () => {
+    pendingManualInboundBackfills.delete(key);
+    const sess = sessions.get(id);
+    if (!sess || !sess.client || typeof sess.client.getChatById !== 'function') return;
+    try {
+      const candidateJids = Array.from(new Set([rawTargetChat, targetChat].filter(Boolean)));
+      const [existingIn] = await pool.query(
+        `SELECT id, decision_meta FROM saas_bot_messages_log
+         WHERE tenant_id = ? AND customer_jid IN (?) AND direction = 'in'
+         ORDER BY created_at DESC LIMIT 20`,
+        [id, candidateJids]
+      );
+      if (existingIn.length > 0 && attempt > 0) return;
+
+      let inserted = 0;
+      for (const jid of candidateJids) {
+        const chat = await withTimeout(sess.client.getChatById(jid), 8000, 'Timeout getChatById manual backfill').catch(() => null);
+        if (!chat || typeof chat.fetchMessages !== 'function') continue;
+        const msgs = await withTimeout(chat.fetchMessages({ limit: 20 }), 8000, 'Timeout fetchMessages manual backfill').catch(() => []);
+        const inbound = (Array.isArray(msgs) ? msgs : []).filter(m => {
+          if (!m || m.fromMe) return false;
+          const mType = String(m.type || '').toLowerCase();
+          if (mType === 'ciphertext' || mType === 'e2e_notification' || mType === 'notification_template') return false;
+          return Boolean(String(m.body || '').trim() || m.hasMedia);
+        });
+
+        for (const m of inbound) {
+          const waMsgId = m?.id?._serialized || null;
+          const already = existingIn.some(r => waMsgId && r.decision_meta && String(r.decision_meta).includes(waMsgId));
+          if (already) continue;
+          const bodyText = String(m.body || '').trim() || '[Archivo multimedia]';
+          const mType = String(m.type || '').toLowerCase();
+          const logType = (mType === 'ptt' || mType === 'audio') ? 'audio' : (m.hasMedia ? 'media' : 'text');
+          const msgTs = Number(m.timestamp || Math.floor(Date.now() / 1000));
+          const metaJson = JSON.stringify({
+            syncedFromHistory: true,
+            recoveredFromManualReply: true,
+            waMessageId: waMsgId
+          });
+          await pool.query(
+            `INSERT INTO saas_bot_messages_log (tenant_id, customer_jid, direction, message_type, body, decision_meta, created_at)
+             VALUES (?, ?, 'in', ?, ?, ?, FROM_UNIXTIME(?))`,
+            [id, targetChat, logType, bodyText.slice(0, 4000), metaJson, msgTs]
+          );
+          existingIn.push({ id: -1, decision_meta: metaJson });
+          inserted++;
+        }
+      }
+
+      if (inserted > 0) {
+        console.log(`[SaaS Bot #${id}] 🧩 Recuperados ${inserted} entrante(s) tras respuesta manual en ${targetChat} (sin reactivar bienvenida).`);
+      } else if (existingIn.length === 0) {
+        scheduleIncomingBackfillAfterManual(id, targetChat, rawTargetChat, attempt + 1);
+      }
+    } catch (err) {
+      console.warn(`[SaaS Bot #${id}] ⚠️ Error en backfill entrante tras respuesta manual (${targetChat}):`, err.message);
+    }
+  }, delayMs);
+  if (typeof timer.unref === 'function') timer.unref();
+}
+
 async function handleIncomingTenantMessage(tenantId, msg) {
   const rawJid = msg?.from;
   if (!rawJid || rawJid.endsWith('@g.us') || rawJid === 'status@broadcast' || rawJid.includes('@newsletter') || msg.fromMe) {
@@ -2658,11 +2736,17 @@ async function startTenantSession(tenantId, options = {}) {
 
         const manualBody = String(msg.body || '').trim() || (msg.hasMedia ? '[Archivo enviado manualmente]' : '[Mensaje manual]');
 
+        const manualTsMs = msg?.timestamp ? Number(msg.timestamp) * 1000 : null;
+        const manualLogOpts = manualTsMs ? { createdAt: manualTsMs } : null;
+
         // Capa 1 CTWA: ignorar saludos automáticos de anuncios Clic a WhatsApp o mensajes de bienvenida automáticos
         const greetingCheck = await detectAutomatedOutboundGreeting(id, targetChat, msg, manualBody);
         if (greetingCheck.isAutomated) {
           console.log(`[SaaS Bot #${id}] 📣 Saludo automático de anuncio/bienvenida detectado en ${targetChat} (${greetingCheck.reason}) -> chat permanece en Auto.`);
-          await logTenantMessage(id, targetChat, 'out', 'ad_greeting', manualBody);
+          await logTenantMessage(id, targetChat, 'out', 'ad_greeting', manualBody, null, manualLogOpts);
+          if (!greetingCheck.hasRecentInbound) {
+            scheduleIncomingBackfillAfterManual(id, targetChat, rawTargetChat);
+          }
           return;
         }
 
@@ -2676,7 +2760,10 @@ async function startTenantSession(tenantId, options = {}) {
           console.log(`[SaaS Bot #${id}] 👤 Intervención humana detectada en ${targetChat} -> bot pausado ${pauseMins} min.`);
         }
 
-        await logTenantMessage(id, targetChat, 'out', 'human', manualBody);
+        await logTenantMessage(id, targetChat, 'out', 'human', manualBody, null, manualLogOpts);
+        if (!greetingCheck.hasRecentInbound) {
+          scheduleIncomingBackfillAfterManual(id, targetChat, rawTargetChat);
+        }
         if (manualBody && !manualBody.startsWith('[') && manualBody.length >= 18) {
           proposeLearningFromManualReply(id, { customerJid: targetChat, manualText: manualBody }).catch((learnErr) => {
             console.warn(`[SaaS Bot #${id}] Error en aprendizaje automático desde WhatsApp manual:`, learnErr.message);

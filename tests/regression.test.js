@@ -1072,6 +1072,13 @@ test('saasDecisionService: pruebas unitarias reales de JSON, bienvenida, repetic
 
   assert.equal(isWelcomeAudio({ title: 'Bienvenida clientes nuevos', trigger_description: '' }), true);
   assert.equal(isWelcomeAudio({ title: 'Cotización 3 unidades', trigger_description: 'Cuando pide precios' }), false);
+  // #39 seguimiento Johann: referencias negadas o de seguimiento NO deben clasificarse como bienvenida
+  assert.equal(isWelcomeAudio({ title: 'Explicación precios', trigger_description: 'Usar sin bienvenida si el cliente ya escribió' }), false);
+  assert.equal(isWelcomeAudio({ title: 'Seguimiento oferta', trigger_description: 'Enviar tras la bienvenida cuando pide precio' }), false);
+  assert.equal(isWelcomeAudio({ title: 'Cierre pago', trigger_description: 'Después de la bienvenida y cotización' }), false);
+  assert.equal(isWelcomeAudio({ title: 'Info producto', trigger_description: 'No repetir bienvenida en este paso' }), false);
+  const bmSrc = fs.readFileSync(path.join(ROOT_DIR, 'services', 'saasBotManager.js'), 'utf8');
+  assert.ok(bmSrc.includes('function scheduleIncomingBackfillAfterManual'), '#35 seguimiento: debe recuperar entrantes tras respuesta manual');
   assert.equal(userExplicitlyAsksToRepeat('me puedes repetir el audio porfa?'), true);
   assert.equal(userExplicitlyAsksToRepeat('quiero comprar 3'), false);
 

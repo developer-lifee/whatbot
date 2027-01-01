@@ -6,12 +6,22 @@
 
 const WELCOME_AUDIO_PATTERN = /\b(bienvenid\w*|saludo\s*inicial|primer\s*contacto|presentaci[oó]n)\b/i;
 
+// FIX Bug #39 (seguimiento Johann): frases referenciales o negadas en la descripción
+// de audios de seguimiento ("sin bienvenida", "tras la bienvenida", "después de la bienvenida",
+// "no repetir bienvenida") NO deben clasificar el audio como un audio de bienvenida.
+const NON_WELCOME_REFERENCE_PATTERN = /\b(sin|tras|despu[eé]s\s+de|luego\s+de|ya\s+(?:enviad[ao]|mandad[ao]|dad[ao])|no\s+(?:repetir|enviar|mandar|incluir|usar)|omitir|evitar|aparte\s+de|una\s+vez\s+(?:enviad[ao]|mandad[ao]|dad[ao]))\s+(?:la\s+|el\s+|un\s+|una\s+)?(?:audio\s+de\s+)?(bienvenid\w*|saludo\s*inicial|primer\s*contacto|presentaci[oó]n)\b/gi;
+
 function isWelcomeAudio(audio) {
   if (!audio) return false;
-  return (
-    WELCOME_AUDIO_PATTERN.test(String(audio.title || '')) ||
-    WELCOME_AUDIO_PATTERN.test(String(audio.trigger_description || ''))
-  );
+  const title = String(audio.title || '').replace(NON_WELCOME_REFERENCE_PATTERN, ' ').trim();
+  if (WELCOME_AUDIO_PATTERN.test(title)) return true;
+
+  const desc = String(audio.trigger_description || '')
+    .replace(NON_WELCOME_REFERENCE_PATTERN, ' ')
+    .replace(/\b(no\s+es\s+(?:una?\s+)?bienvenid\w*)\b/gi, ' ')
+    .trim();
+  if (!desc) return false;
+  return WELCOME_AUDIO_PATTERN.test(desc);
 }
 
 function userExplicitlyAsksToRepeat(text = '') {
