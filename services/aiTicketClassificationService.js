@@ -14,6 +14,9 @@ function createAiTicketClassifier(ctx = {}) {
     } = ctx;
     void getClient;
 
+    let lastAiClassificationTime = 0;
+    const AI_CLASSIFICATION_INTERVAL = 10 * 60 * 1000; // run classification every 10 minutes to protect LLM quotas
+
 async function updateAiTicketsClassification() {
     try {
         if (!getClient() || (typeof getCurrentWhatsappStatus === 'function' && getCurrentWhatsappStatus() !== 'CONNECTED')) {
