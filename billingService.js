@@ -2092,13 +2092,48 @@ async function sendBulkCharges(client, records, requesterId = null, userStates =
       const customRules = await getCustomBillingRulesByPhone(r.phone);
 
       const userAccounts = await getAccountsByPhone(r.phone);
-      if (userAccounts && userAccounts.length > 0) {
+      let claudeWorkspaceDue = [];
+      try {
+        if (p10) {
+          const { pool } = require('./database');
+          const todayCheck = getTodayInBogota();
+          const [cwRows] = await pool.query(
+            `SELECT id, username, display_name, phone, plan_name, monthly_price, status, expires_at, notes
+             FROM claude_workspace_users
+             WHERE status IN ('active', 'expired')
+               AND monthly_price > 0
+               AND phone IS NOT NULL
+               AND expires_at IS NOT NULL
+               AND LOWER(COALESCE(plan_name, '')) NOT LIKE '%demo%'
+               AND RIGHT(REGEXP_REPLACE(phone, '[^0-9]', ''), 10) = ?`,
+            [p10]
+          );
+          claudeWorkspaceDue = (cwRows || []).filter(cu => {
+            const obsLower = String(cu.notes || '').toLowerCase();
+            if (['cortado', 'cancelado', 'no renovo', 'no renovó', 'retirado', 'baja', 'casilla virgen', 'libre'].some(k => obsLower.includes(k))) {
+              return false;
+            }
+            const expDateRaw = cu.expires_at ? new Date(cu.expires_at) : null;
+            if (!expDateRaw || isNaN(expDateRaw.getTime())) return false;
+            const expIso = getBogotaTodayIso(expDateRaw.getTime());
+            const expDate = getJsDateFromExcel(expIso);
+            if (!expDate) return false;
+            const isExpired = expDate < todayCheck;
+            const diffDays = Math.ceil((expDate.getTime() - todayCheck.getTime()) / (1000 * 3600 * 24));
+            return isExpired || diffDays <= 1;
+          });
+        }
+      } catch (cwErr) {
+        console.warn('[Billing Auto] Error cargando claude_workspace_users para total:', cwErr.message);
+      }
+
+      if ((userAccounts && userAccounts.length > 0) || claudeWorkspaceDue.length > 0) {
         // Match only services that are specifically due in this notice (from r.services)
         // or strictly expired / due tomorrow (diffDays <= 1). NEVER grab accounts 2-5 days in advance.
         const today = getTodayInBogota();
         const dueServicesRaw = (r.services || []).map(s => (s || '').toString().toLowerCase().split('(')[0].trim()).filter(Boolean);
         
-        const expiredOrExpiring = userAccounts.filter(acc => {
+        const expiredOrExpiring = (userAccounts || []).filter(acc => {
             const vencimientoRaw = acc.deben || acc.vencimiento;
             const vencimientoDate = getJsDateFromExcel(vencimientoRaw);
             if (!vencimientoDate) return false;
@@ -2172,7 +2207,7 @@ async function sendBulkCharges(client, records, requesterId = null, userStates =
             }
         }
 
-        if (manualBlockedAccounts.length > 0 && targetAccounts.length === 0) {
+        if (manualBlockedAccounts.length > 0 && targetAccounts.length === 0 && claudeWorkspaceDue.length === 0) {
             console.log(`[Billing Auto] ⚖️ Cobro automático omitido para ${r.name} (${r.phone}) por acuerdo especial.`);
             continue;
         }
@@ -2192,6 +2227,12 @@ async function sendBulkCharges(client, records, requesterId = null, userStates =
               price = Number(effectiveRule.custom_amount);
           }
           totalSum += price;
+        });
+
+        claudeWorkspaceDue.forEach(cu => {
+          const planLabel = String(cu.plan_name || 'CLAUDE PERSONAL').trim().toUpperCase();
+          billedServicesList.push(`${planLabel} (${cu.username || 'PERSONAL'})`);
+          totalSum += Number(cu.monthly_price || 0);
         });
 
         // Apply combo discount in automatic charging notice ONLY if accounts share the same expiration cycle (excluding custom_price agreements)
@@ -2657,6 +2698,79 @@ async function handleAutoCobros(message, userId, userStates, pendingConfirmation
           wasSuspendedNow // Bandera para enviar mensaje de corte hoy
         });
       }
+    }
+
+    // Incluir suscripciones de Claude Personal (MariaDB claude_workspace_users)
+    try {
+      const { pool } = require('./database');
+      const [claudeRows] = await pool.query(
+        `SELECT id, username, display_name, phone, plan_name, monthly_price, status, expires_at, notes
+         FROM claude_workspace_users
+         WHERE status IN ('active', 'expired')
+           AND monthly_price > 0
+           AND phone IS NOT NULL
+           AND TRIM(phone) <> ''
+           AND expires_at IS NOT NULL
+           AND LOWER(COALESCE(plan_name, '')) NOT LIKE '%demo%'`
+      );
+      for (const cu of (claudeRows || [])) {
+        const expDateRaw = cu.expires_at ? new Date(cu.expires_at) : null;
+        if (!expDateRaw || isNaN(expDateRaw.getTime())) continue;
+        const expIso = getBogotaTodayIso(expDateRaw.getTime());
+        const accountDate = getJsDateFromExcel(expIso);
+        if (!accountDate || accountDate.getTime() > tomorrow.getTime()) continue;
+
+        let phone = String(cu.phone || '').replace(/\D/g, '');
+        if (!phone) continue;
+        if (!phone.startsWith('57') && phone.length === 10) phone = '57' + phone;
+
+        const obsText = String(cu.notes || '').trim();
+        const obsLower = obsText.toLowerCase();
+        const isAlreadyHandled = [
+          'cortado', 'cancelado', 'no renovo', 'no renovó', 'retirado', 'baja', 'casilla virgen', 'libre'
+        ].some(keyword => obsLower.includes(keyword));
+        if (isAlreadyHandled) continue;
+
+        const destId = phone + '@c.us';
+        const currentState = userStates.get(destId);
+        const stateStr = (typeof currentState === 'object') ? currentState.state : currentState;
+
+        let dateStr = accountDate.toLocaleDateString('es-ES');
+        if (accountDate.getTime() === tomorrow.getTime()) {
+          dateStr = "MAÑANA";
+        }
+        const planLabel = String(cu.plan_name || 'Claude Personal').trim();
+        const serviceLabel = `${planLabel} (${cu.username || 'Claude Personal'})`;
+
+        if (stateStr === 'waiting_admin_confirmation') {
+          records.push({
+            name: cu.display_name || cu.username || 'Cliente',
+            phone,
+            service: serviceLabel,
+            dateStr,
+            observacion: `Ya hay actividad o pago en este chat (${stateStr}).`,
+            isSkip: true,
+            isClaudeWorkspace: true,
+            monthlyPrice: Number(cu.monthly_price || 0),
+            claudeUserId: cu.id
+          });
+          continue;
+        }
+
+        records.push({
+          name: cu.display_name || cu.username || 'Cliente',
+          phone,
+          service: serviceLabel,
+          dateStr,
+          observacion: obsText,
+          wasSuspendedNow: false,
+          isClaudeWorkspace: true,
+          monthlyPrice: Number(cu.monthly_price || 0),
+          claudeUserId: cu.id
+        });
+      }
+    } catch (claudeErr) {
+      console.warn('[Auto-Billing] Error consultando claude_workspace_users:', claudeErr.message);
     }
 
     if (records.length === 0) {

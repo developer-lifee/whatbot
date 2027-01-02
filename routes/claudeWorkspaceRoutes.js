@@ -1818,6 +1818,9 @@ function registerClaudeWorkspaceRoutes(app) {
   app.get('/api/admin/claude-workspace/users', requireAdminAgent, async (req, res) => {
     try {
       await ensureClaudeWorkspaceTables();
+      await pool.query(
+        "UPDATE claude_workspace_users SET status = 'expired' WHERE status = 'active' AND expires_at IS NOT NULL AND expires_at < NOW()"
+      ).catch(() => {});
       const [users] = await pool.query(`
         SELECT
           u.id, u.username, u.display_name, u.phone, u.plan_name, u.monthly_price,
