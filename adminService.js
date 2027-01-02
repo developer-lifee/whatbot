@@ -722,7 +722,8 @@ async function executePaymentValidation(userId, userState, client, userStates, a
                 console.log(`[Payment Auto-Validate] 📤 Enviando confirmación de renovación inmediata a ${targetJid}...`);
                 await client.sendMessage(targetJid, renewalMsg);
                 console.log(`[Payment Auto-Validate] ✅ Confirmación de renovación enviada a ${targetJid}.`);
-                syncUserStateAcrossKeys(userStates, userId, targetJid, userState, { state: 'main_menu', nombre: userState.nombre, chatJid: targetJid, lastPaymentValidated: Date.now() });
+                const renewalResolvedAt = Date.now();
+                syncUserStateAcrossKeys(userStates, userId, targetJid, userState, { state: 'resolved', resolvedAt: renewalResolvedAt, nombre: userState.nombre, chatJid: targetJid, lastPaymentValidated: renewalResolvedAt, lastPaymentWasRenewal: true });
                 return { success: true };
             }
 

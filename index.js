@@ -7823,8 +7823,31 @@ Un asesor ya está notificado y revisará tu transferencia lo más pronto posibl
                 /localidad\s+o\s+municipio|operador\s+de\s+internet|suba-movistar/i.test(quotedContextText)
             );
 
-            if (isReplyingLocationOrIspQuestion || (hasRecentPaymentValidation && (detection.intent === 'pagar' || detection.recoveredState === 'awaiting_payment_confirmation'))) {
-                console.log(`[Flow Recovery Guard] 🛡️ Respuesta de localidad/operador o pago recién validado para @${userId.replace('@c.us', '')}. Evitando reenviar resumen de cobro.`);
+            const isRecentAutoRenewal = Boolean(
+                (currentStateData && currentStateData.lastPaymentWasRenewal) ||
+                (cachedState && cachedState.lastPaymentWasRenewal)
+            );
+
+            if (isReplyingLocationOrIspQuestion) {
+                console.log(`[Flow Recovery Guard] 🛡️ Respuesta de localidad/operador para @${userId.replace('@c.us', '')}. Escalando a asesor sin reenviar cobro.`);
+                detection.recoveredState = 'waiting_human';
+                detection.intent = 'soporte';
+            } else if (hasRecentPaymentValidation && (detection.intent === 'pagar' || detection.recoveredState === 'awaiting_payment_confirmation')) {
+                if (isRecentAutoRenewal) {
+                    console.log(`[Flow Recovery Guard] ✅ Renovación automática recién completada para @${userId.replace('@c.us', '')}. Preservando estado 'resolved' sin abrir ticket.`);
+                    const resolvedAtTs = (currentStateData && currentStateData.resolvedAt) || (cachedState && cachedState.resolvedAt) || Date.now();
+                    const keptName = foundName || (preservedCartData && preservedCartData.nombre) || (currentStateData && currentStateData.nombre) || (cachedState && cachedState.nombre) || null;
+                    userStates.set(userId, {
+                        state: 'resolved',
+                        resolvedAt: resolvedAtTs,
+                        nombre: keptName,
+                        chatJid: (currentStateData && currentStateData.chatJid) || (cachedState && cachedState.chatJid) || userId,
+                        lastPaymentValidated: recentPaymentValidatedTs,
+                        lastPaymentWasRenewal: true
+                    });
+                    return;
+                }
+                console.log(`[Flow Recovery Guard] 🛡️ Pago recién validado para @${userId.replace('@c.us', '')}. Evitando reenviar resumen de cobro.`);
                 detection.recoveredState = 'waiting_human';
                 detection.intent = 'soporte';
             }
