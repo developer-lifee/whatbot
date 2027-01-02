@@ -1445,7 +1445,7 @@ function registerSaasBotRoutes(app, routeContext = {}) {
         return res.status(503).json({ success: false, message: 'WhatsApp principal no está conectado todavía.' });
       }
 
-      const rawPhone = String(req.body?.phone || tenant.wa_phone || '').replace(/\D/g, '');
+      const rawPhone = String(req.body?.phone || tenant.owner_phone || tenant.wa_phone || '').replace(/\D/g, '');
       if (rawPhone.length < 10) {
         return res.status(400).json({ success: false, message: 'Este cliente aún no tiene número de WhatsApp registrado; ingrésalo manualmente.' });
       }

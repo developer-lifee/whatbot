@@ -377,6 +377,7 @@ async function ensureSaasBotTables() {
       reply_mode VARCHAR(30) DEFAULT 'text',
       wa_status VARCHAR(30) DEFAULT 'DISCONNECTED',
       wa_phone VARCHAR(40) NULL,
+      owner_phone VARCHAR(40) NULL,
       last_connected_at DATETIME NULL,
       created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
       updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
@@ -450,6 +451,9 @@ async function ensureSaasBotTables() {
   }
   if (!colNames.has('store_slug')) {
     await pool.query('ALTER TABLE saas_bot_tenants ADD COLUMN store_slug VARCHAR(120) NULL AFTER enabled_modules').catch(() => { });
+  }
+  if (!colNames.has('owner_phone')) {
+    await pool.query('ALTER TABLE saas_bot_tenants ADD COLUMN owner_phone VARCHAR(40) NULL AFTER wa_phone').catch(() => { });
   }
 
   const [audioCols] = await pool.query('SHOW COLUMNS FROM saas_bot_audios');
@@ -4271,7 +4275,7 @@ async function runSaasBillingCheck(waClient = null) {
     if (shouldRemindToday && waClient && typeof waClient.sendMessage === 'function') {
       const lastSent = saasBillingLastReminderDate.get(t.id);
       if (lastSent === bogotaTodayStr) continue;
-      const rawPhone = String(t.wa_phone || '').replace(/\D/g, '');
+      const rawPhone = String(t.owner_phone || t.wa_phone || '').replace(/\D/g, '');
       if (rawPhone.length < 10) continue;
       const targetJid = rawPhone.length === 10 && rawPhone.startsWith('3') ? `57${rawPhone}@c.us` : `${rawPhone}@c.us`;
       try {
